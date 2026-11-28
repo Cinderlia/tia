@@ -17,7 +17,7 @@ from typing import Any
 
 from tia.inf.pair_cache import fingerprint
 
-RUBRIC_VERSION = "slice-score-v2"
+RUBRIC_VERSION = "slice-score-v3"
 MAX_ITEMS = 25
 MAX_CHARS = 30_000
 MAX_RECORD_CHARS = 6_000
@@ -55,6 +55,23 @@ What the score steers:
 - Therefore never lower a second-order slice because its request has no parameter, because the
   read line has no probe, or because no pairing candidate exists yet. Those are the trigger's
   job to prove, not a property of the slice.
+
+Second-order anchors (judge the read side):
+- 85-95: the read page prints a stored database column into HTML (a SELECT row field echoed
+  into the page), needs no account and no parameter for the application to display it.
+- 60-80: the same, but the page needs a login, a moderator action, or a branch before it
+  renders the stored value.
+- below 50: the read site does not render stored data, is dead code, or the output is safely
+  encoded by the template.
+
+Contrast: on one page, a slice that echoes a database row and a slice that echoes a request
+parameter are not equal. The row-echo slice is judged by whether the rows are reachable, not
+by whether a write form exists on that page. A page that shows stored content is strong even
+when the current request carries no payload.
+
+Never write any of these as a reason to lower a second-order score: "no write path", "no
+pairing candidate", "no request parameter", "no probe on the read line", "write side unknown".
+They describe downstream work, not this slice.
 
 Rules:
 - Judge the evidence only. Never add or remove points because a slice is first-order or
