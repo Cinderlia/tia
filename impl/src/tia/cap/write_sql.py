@@ -38,6 +38,7 @@ Rules:
 - {{ROW_ID}} may be used at most once for a primary key; it is replaced by one of
   the RETURNED ROWS below. Prefer an UPDATE of a row the executed read returned,
   so the read path will show the change; use INSERT when no row is usable.
+  If no RETURNED ROWS are listed below, do not use {{ROW_ID}}; write an INSERT.
 - UPDATE must have a WHERE clause. One statement only. No DDL, comments,
   semicolons inside the statement, or multiple statements.
 - The sink expression uses $rows[N]; N is a 0-based index into READ COLUMN
@@ -137,6 +138,7 @@ def _prompt(
     payload: str,
     tag: str,
     error: str = "",
+    pk: str = "id",
 ) -> str:
     lines = [
         f"SINK: {sink}",
@@ -166,7 +168,10 @@ def _prompt(
         )
         lines.extend(f"  {index}: {name}" for index, name in enumerate(order))
     if rows:
-        lines.append(f"RETURNED ROWS (for {{{{ROW_ID}}}}): {json.dumps(_rows_view(rows), ensure_ascii=False, default=str)[:2000]}")
+        lines.append(
+            f"RETURNED ROWS (primary key `{pk}`, for {{{{ROW_ID}}}}): "
+            + json.dumps(_rows_view(rows), ensure_ascii=False, default=str)[:2000]
+        )
     if error:
         lines.append(f"THE PREVIOUS ATTEMPT FAILED: {error[:800]}")
     return "\n".join(lines)
@@ -208,6 +213,62 @@ async def _raw_json(model: Any, system: str, user: str) -> tuple[dict[str, Any],
     return _parse_object(text), f"raw: {text[:200]}"
 
 
+def _tree(value: str) -> list[str]:
+    """Split a parenthesized column/value list on top-level commas."""
+    parts: list[str] = []
+    current: list[str] = []
+    quote = ""
+    depth = 0
+    for char in value:
+        if quote:
+            current.append(char)
+            if char == quote:
+                quote = ""
+            continue
+        if char in "'\"`":
+            quote = char
+            current.append(char)
+        elif char == "(":
+            depth += 1
+            current.append(char)
+        elif char == ")":
+            depth = max(0, depth - 1)
+            current.append(char)
+        elif char == "," and depth == 0:
+            parts.append("".join(current).strip())
+            current = []
+        else:
+            current.append(char)
+    if current:
+        parts.append("".join(current).strip())
+    return parts
+
+
+_SET_PAYLOAD = re.compile(
+    r"\bset\s+[`\"]?([A-Za-z_][A-Za-z0-9_]*)[`\"]?\s*=\s*\{\{PAYLOAD\}\}", re.IGNORECASE
+)
+_INSERT_PAYLOAD = re.compile(
+    r"\(\s*(?P<cols>[^()]+?)\s*\)\s*values\s*\(\s*(?P<vals>.+?)\s*\)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def derive_column(template: str) -> str:
+    """The column a template writes the payload into, read from the statement itself."""
+    match = _SET_PAYLOAD.search(template)
+    if match is not None:
+        return str(match.group(1))
+    match = _INSERT_PAYLOAD.search(template)
+    if match is None:
+        return ""
+    cols = [part.strip().strip("`\"") for part in _tree(match.group("cols"))]
+    vals = _tree(match.group("vals"))
+    for name, value in zip(cols, vals, strict=False):
+        if PAYLOAD_MARK in value:
+            return name
+    return ""
+
+
 async def plan_write_sql(
     model: Any,
     *,
@@ -220,51 +281,74 @@ async def plan_write_sql(
     payload: str,
     tag: str,
     error: str = "",
+    pk: str = "id",
 ) -> dict[str, Any]:
     """Ask the model for one write statement with a payload placeholder."""
     if model is None:
         raise _bad("no model is configured for the write statement")
-    prompt = _prompt(
-        sink=sink,
-        table=table,
-        schema=schema,
-        observed=observed,
-        rows=rows,
-        payload=payload,
-        tag=tag,
-        error=error,
-    )
-
-    reply = await model.complete_json(WRITE_PROMPT + "\n" + prompt, {})
-    detail = ""
-    if not (isinstance(reply, dict) and reply.get("sql")):
-        # The endpoint occasionally returns an empty body under load; one direct
-        # retry with the same prompt is cheaper than a failed write.
-        reply, detail = await _raw_json(model, WRITE_PROMPT, prompt)
-    template = ""
-    if isinstance(reply, dict):
-        template = str(reply.get("sql") or "").strip()
-    if not template:
-        raise _bad(f"the model returned no SQL: {str(reply)[:300]} {detail[:300]}")
-    if len(template) > MAX_SQL_CHARS:
-        raise _bad("the SQL template is too long")
-    column = str(reply.get("column") or "").strip() if isinstance(reply, dict) else ""
-    if not column or column not in columns:
-        raise _bad("the model did not name the column that receives the payload")
-    if column not in template:
-        raise _bad("the SQL does not write the declared payload column")
-    row_values = [row.get("id") for row in rows if row.get("id") is not None]
-    rendered, _ = compile(
-        template,
-        table=table,
-        columns=columns,
-        payload=payload,
-        row_id=row_values[0] if row_values else None,
-    )
-    return {
-        "template": template,
-        "sql": rendered,
-        "column": column,
-        "row_id": row_values[0] if row_values else None,
-        "reason": str(reply.get("reason") or "") if isinstance(reply, dict) else "",
-    }
+    row_values = [row.get(pk) for row in rows if row.get(pk) is not None]
+    if not row_values and pk != "id":
+        row_values = [row.get("id") for row in rows if row.get("id") is not None]
+    row_id = row_values[0] if row_values else None
+    feedback = error
+    attempt_error = ""
+    for _ in range(2):
+        prompt = _prompt(
+            sink=sink,
+            table=table,
+            schema=schema,
+            observed=observed,
+            rows=rows,
+            payload=payload,
+            tag=tag,
+            error=feedback,
+            pk=pk,
+        )
+        reply = await model.complete_json(WRITE_PROMPT + "\n" + prompt, {})
+        detail = ""
+        if not (isinstance(reply, dict) and reply.get("sql")):
+            reply, detail = await _raw_json(model, WRITE_PROMPT, prompt)
+        template = str(reply.get("sql") or "").strip() if isinstance(reply, dict) else ""
+        if not template:
+            attempt_error = f"the model returned no SQL: {str(reply)[:300]} {detail[:300]}"
+            feedback = attempt_error
+            continue
+        if len(template) > MAX_SQL_CHARS:
+            attempt_error = "the SQL template is too long"
+            feedback = attempt_error
+            continue
+        declared = str(reply.get("column") or "").strip() if isinstance(reply, dict) else ""
+        column = declared or derive_column(template)
+        if not column or column not in columns:
+            attempt_error = "the SQL template does not say which column receives the payload"
+            feedback = attempt_error + "; use one of: " + ", ".join(columns)
+            continue
+        if ROW_MARK in template and row_id is None:
+            attempt_error = "no row was returned by the read; write an INSERT without {{ROW_ID}}"
+            feedback = attempt_error
+            continue
+        try:
+            rendered, statement = compile(
+                template,
+                table=table,
+                columns=columns,
+                payload=payload,
+                row_id=row_id,
+            )
+        except ToolError as exc:
+            attempt_error = f"{exc.code.value}: {exc.message}"
+            feedback = attempt_error
+            continue
+        written = [str(name).lower() for name in statement.columns]
+        if column.lower() not in written:
+            attempt_error = f"the SQL does not write the payload column {column!r}"
+            feedback = attempt_error + "; put {{PAYLOAD}} in that column"
+            continue
+        return {
+            "template": template,
+            "sql": rendered,
+            "column": column,
+            "row_id": row_id,
+            "reason": str(reply.get("reason") or "") if isinstance(reply, dict) else "",
+        }
+    raise _bad(attempt_error or "the model did not produce a usable write statement")

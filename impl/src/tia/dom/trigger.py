@@ -803,6 +803,7 @@ async def _run_trigger(
             rows=list(notes.get("read_rows") or []),
             payload=payloads[0][1] if payloads else f"{payload_base}{tag}",
             tag=tag,
+            pk=str((table_meta.get("primary_key") or ["id"])[0]),
         )
     except (ToolCallError, ToolError) as exc:
         notes["write_plan_error"] = f"{exc.code.value}: {exc.message}"

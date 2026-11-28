@@ -102,8 +102,33 @@ async def test_plan_write_sql_feeds_the_executed_read_to_the_model() -> None:
     assert "{{PAYLOAD}}" in prompt
 
 
-async def test_plan_write_sql_requires_a_known_column() -> None:
+async def test_plan_write_sql_derives_the_column_from_the_template() -> None:
     model = FakeModel({"sql": "UPDATE `comments` SET `comment` = {{PAYLOAD}} WHERE `id` = 1"})
+    plan = await write_sql.plan_write_sql(
+        model,
+        sink="home.php:14",
+        table="comments",
+        columns=["id", "comment"],
+        schema="",
+        observed=[],
+        rows=[],
+        payload="x",
+        tag="ab12",
+    )
+    assert plan["column"] == "comment"
+
+
+def test_derive_column_reads_an_insert_list() -> None:
+    template = "INSERT INTO `t` (`a`, `b`) VALUES ('x', {{PAYLOAD}})"
+    assert write_sql.derive_column(template) == "b"
+    assert write_sql.derive_column("UPDATE `t` SET `b` = {{PAYLOAD}} WHERE `id` = 1") == "b"
+    assert write_sql.derive_column("UPDATE `t` SET `b` = 'x'") == ""
+
+
+async def test_plan_write_sql_retries_without_row_id_when_no_row_came_back() -> None:
+    model = FakeModel(
+        {"sql": "UPDATE `comments` SET `comment` = {{PAYLOAD}} WHERE `id` = {{ROW_ID}}"}
+    )
     with pytest.raises(ToolError):
         await write_sql.plan_write_sql(
             model,
@@ -111,11 +136,13 @@ async def test_plan_write_sql_requires_a_known_column() -> None:
             table="comments",
             columns=["id", "comment"],
             schema="",
-            observed=[],
+            observed=[{"sql": "select comment from comments", "line": 5, "rows": []}],
             rows=[],
             payload="x",
             tag="ab12",
         )
+    assert len(model.prompts) == 2
+    assert "no row was returned" in model.prompts[1]
 
 
 def test_column_order_follows_the_executed_select_list() -> None:
@@ -157,3 +184,26 @@ async def test_plan_write_sql_numbers_the_read_columns() -> None:
     assert "0: user" in prompt
     assert "1: comment" in prompt
     assert "2: date" in prompt
+
+
+async def test_plan_write_sql_uses_the_table_primary_key() -> None:
+    model = FakeModel(
+        {
+            "sql": "UPDATE `caffaine` SET `itemname` = {{PAYLOAD}} WHERE `itemid` = {{ROW_ID}}",
+            "column": "itemname",
+        }
+    )
+    plan = await write_sql.plan_write_sql(
+        model,
+        sink="home.php:34",
+        table="caffaine",
+        columns=["itemid", "itemname"],
+        schema="",
+        observed=[{"sql": "select itemid from caffaine", "line": 34, "rows": [{"itemid": 7}]}],
+        rows=[{"itemid": 7}],
+        payload="<script>alert(1)</script>ab12",
+        tag="ab12",
+        pk="itemid",
+    )
+    assert "itemid` = 7" in str(plan["sql"])
+    assert plan["row_id"] == 7
