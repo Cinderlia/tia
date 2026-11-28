@@ -53,11 +53,14 @@ async def test_failed_trigger_skips_downstream_but_loop_continues(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
     store = Store(tmp_path / "tia.db")
-    verdicts = iter(["READ_NOT_REFLECTED", "EXECUTED", "EXECUTED"])
+    verdicts = ["READ_NOT_REFLECTED", "EXECUTED", "EXECUTED"]
     injected: list[str] = []
 
     async def fake_trigger(raw: dict[str, Any], **kwargs: Any) -> _Result:
-        return _Result(next(verdicts))
+        if kwargs.get("feedback"):
+            # A rollback retry keeps the same verdict here; the loop still moves on.
+            return _Result("READ_NOT_REFLECTED")
+        return _Result(verdicts.pop(0) if verdicts else "EXECUTED")
 
     async def fake_inject(raw: dict[str, Any], **kwargs: Any) -> _Result:
         injected.append("inject")

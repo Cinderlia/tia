@@ -63,6 +63,8 @@ async def run_direct(
     budget: int = 40,
     client: ToolClient | None = None,
     slice_id: str | None = None,
+    feedback: str = "",
+    shape_hint: str = "",
 ) -> TriggerResult:
     """D0–D6: case, entry, candidates, delivery, verification, report."""
     del payload_base  # shapes come from the observed context, not a template
@@ -158,6 +160,14 @@ async def run_direct(
     hints = hints_for(get_runtime().store, raw)
     notes["learning"] = hints
     constraints = f"max payload length {allowed} characters" if allowed else ""
+    if shape_hint:
+        constraints = (
+            f"{constraints}; the previous attempt failed, put the tag in a {shape_hint} "
+            "payload (html_tag needs a real tag such as <script>; attr_breakout must close "
+            "the current attribute and then open a tag or event handler)"
+        ).strip("; ")
+    if feedback:
+        notes["feedback"] = feedback
 
     async def _send(
         method: str,
@@ -221,7 +231,9 @@ async def run_direct(
         constraints=constraints,
         fallback_fields={item.name: item.value for item in form.fields},
         fallback_method=form.method.upper(),
-        observation="\n".join(kernel.tool_errors[-3:]),
+        observation="\n".join(
+            part for part in (feedback, "\n".join(kernel.tool_errors[-3:])) if part
+        ),
         max_rounds=_attempts(),
         send=_send,
         accounts=public_catalog(get_runtime().settings.accounts_path),

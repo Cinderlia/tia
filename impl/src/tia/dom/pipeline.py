@@ -33,6 +33,7 @@ from tia.dom.inject import run_inject
 from tia.dom.lanes import publish_pairing, start_workers
 from tia.dom.main import seed_queue
 from tia.dom.pairing_agent import PairingConfig, build_pairing_queue, respond
+from tia.dom.rollback import classify_direct, classify_trigger
 from tia.dom.trigger import normalize_slice, run_trigger
 from tia.inf.findings import finding_db_only, finding_first_order
 from tia.inf.queue_probe import QUEUE_LOG_ENV, QueueProbe
@@ -483,6 +484,35 @@ async def _run_second_order_round(
             }
         )
         return
+    rollback_note: dict[str, Any] | None = None
+    if trigger.verdict != "EXECUTED" or (trigger.residue or 0) != 0:
+        failure = classify_trigger(trigger)
+        if failure is not None:
+            try:
+                retried = await run_trigger(
+                    normalize_slice(raw),
+                    base_url=trigger_url,
+                    payload_base=payload_base,
+                    budget=min(budget, 40),
+                    client=trigger_client,
+                    slice_id=str(leased["id"]),
+                    feedback=failure.feedback(),
+                    shape_hint=failure.shape_hint,
+                )
+            except ToolCallError:
+                retried = None
+            if retried is not None:
+                rollback_note = {
+                    "target": failure.stage,
+                    "reason": failure.reason,
+                    "attempt": 1,
+                    "shape_hint": failure.shape_hint,
+                    "previous_verdict": trigger.verdict,
+                    "retry_verdict": retried.verdict,
+                    "feedback": failure.feedback(),
+                }
+                retried.notes["rollback"] = rollback_note
+                trigger = retried
     store.archive_slice(str(leased["id"]), trigger.verdict, case_id=trigger.case_id)
     result.outcomes.append(
         CaseOutcome(
@@ -973,6 +1003,35 @@ async def _run_first_order_round(
             }
         )
         return
+    rollback_note: dict[str, Any] | None = None
+    if direct.verdict != "EXECUTED" and sink_class.writes_database():
+        failure = classify_direct(direct)
+        if failure is not None:
+            try:
+                retried = await run_direct(
+                    normalize_slice(raw),
+                    base_url=page_url,
+                    payload_base=payload_base,
+                    budget=min(budget, 40),
+                    client=client,
+                    slice_id=str(leased["id"]),
+                    feedback=failure.feedback(),
+                    shape_hint=failure.shape_hint,
+                )
+            except ToolCallError:
+                retried = None
+            if retried is not None:
+                rollback_note = {
+                    "target": failure.stage,
+                    "reason": failure.reason,
+                    "attempt": 1,
+                    "shape_hint": failure.shape_hint,
+                    "previous_verdict": direct.verdict,
+                    "retry_verdict": retried.verdict,
+                    "feedback": failure.feedback(),
+                }
+                retried.notes["rollback"] = rollback_note
+                direct = retried
     store.archive_slice(str(leased["id"]), direct.verdict, case_id=direct.case_id)
     reports.add(direct.case_id, "direct", direct.verdict, _slice_label(raw))
     if direct.verdict == "EXECUTED":

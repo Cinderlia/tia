@@ -511,6 +511,8 @@ async def run_trigger(
     client: ToolClient | None = None,
     slice_id: str | None = None,
     flow: dict[str, Any] | None = None,
+    feedback: str = "",
+    shape_hint: str = "",
 ) -> TriggerResult:
     """Run the trigger agent and always revert the rows it wrote directly.
 
@@ -528,6 +530,8 @@ async def run_trigger(
             slice_id=slice_id,
             flow=flow,
             case=case,
+            feedback=feedback,
+            shape_hint=shape_hint,
         )
     finally:
         case_id = str(case.get("case_id") or "")
@@ -586,6 +590,8 @@ async def _run_trigger(
     slice_id: str | None = None,
     flow: dict[str, Any] | None = None,
     case: dict[str, Any] | None = None,
+    feedback: str = "",
+    shape_hint: str = "",
 ) -> TriggerResult:
     rt = get_runtime()
     slice_doc = normalize_slice(raw_slice)
@@ -738,6 +744,14 @@ async def _run_trigger(
         sink_class=sink_class,
         site=slice_doc,
     )
+    if shape_hint:
+        forced = sink_class.render(shape_hint, tag)
+        payloads = [(f"rollback:{shape_hint}", forced)] + [
+            item for item in payloads if item[1] != forced
+        ]
+        notes["rollback_shape"] = shape_hint
+    if feedback:
+        notes["feedback"] = feedback
     notes.update({"tag": tag, "context_hint": context_hint, "sink_class": sink_class.name})
     base_tag = tag
     used_tags: list[str] = []
@@ -804,6 +818,7 @@ async def _run_trigger(
             payload=payloads[0][1] if payloads else f"{payload_base}{tag}",
             tag=tag,
             pk=str((table_meta.get("primary_key") or ["id"])[0]),
+            error=feedback or "",
         )
     except (ToolCallError, ToolError) as exc:
         notes["write_plan_error"] = f"{exc.code.value}: {exc.message}"
@@ -886,7 +901,7 @@ async def _run_trigger(
                         rows=list(notes.get("read_rows") or []),
                         payload=payload,
                         tag=tag,
-                        error=db_error,
+                        error=f"{feedback}\n{db_error}".strip() if feedback else db_error,
                     )
                 except (ToolCallError, ToolError) as replan:
                     payload_attempts.append(
