@@ -825,6 +825,7 @@ async def _run_trigger(
     if case is not None:
         case["locks"] = locks
     change: dict[str, Any] | None = None
+    change_id: str | None = None
     db_error: str | None = None
     verify: dict[str, Any] | None = None
     verify_attempts: list[dict[str, Any]] = []
