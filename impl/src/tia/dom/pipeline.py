@@ -16,7 +16,7 @@ import asyncio
 import json
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -644,10 +644,14 @@ async def _consume_rounds(
     reader: Any,
     scorer: Any | None = None,
     once: bool = False,
+    pool: _BorrowPool | None = None,
+    borrowed: bool = False,
 ) -> None:
     """Consume the slice queues until the budget or the slices run out."""
 
     while True:
+        if borrowed and pool is not None and pool.take_credit():
+            return
         if time.monotonic() >= deadline:
             result.stop_reason = "TIMEOUT"
             break
@@ -678,74 +682,89 @@ async def _consume_rounds(
             reader=reader,
             scorer=scorer,
         )
+        if pool is not None:
+            pool.on_trigger_round_end()
+        if once:
+            return
 
 
+class _BorrowPool:
+    """Lend idle inject capacity to trigger as extra trigger consumers.
 
-
-class _LendingPool:
-    """Lend idle inject capacity to trigger workers, and take it back.
-
-    While the injection queue is empty, a share of the inject workers (at most
-    half of the configured quota) may run extra trigger consumers. As soon as
-    anything is published to the inject queue, every borrowed consumer is
-    revoked; it finishes its current round and exits, so the quota returns to
-    inject at the moment the trigger releases it.
+    A credit is lent only while inject has nothing queued. Any trigger round
+    that ends asks one borrowed consumer to go back as soon as that consumer
+    finishes its current round, so the quota moves back without cancelling work.
     """
-
-    INTERVAL = 0.5
 
     def __init__(
         self,
         *,
         store: Any,
         run_id: str,
-        base: list[asyncio.Task[None]],
-        spawn: Callable[[], asyncio.Task[None]],
-        inject_workers: int,
+        limit: int,
+        factory: Callable[[], Awaitable[None]],
     ) -> None:
         self._store = store
         self._run_id = run_id
-        self._base = base
-        self._spawn = spawn
-        self._limit = max(0, inject_workers // 2)
-        self._borrowed: set[asyncio.Task[None]] = set()
+        self._limit = max(0, limit)
+        self._factory = factory
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._return_requested = 0
         self.lent = 0
         self.returned = 0
         self.peak = 0
 
-    async def run(self) -> None:
-        """Lend only while inject is idle; borrowed consumers exit by themselves."""
-        while True:
-            self._reap()
-            if all(task.done() for task in self._base):
-                break
-            if (
-                self._store.count_pending_injections(self._run_id) == 0
-                and self.active < self._limit
-                and self._store.count_pending(self._run_id) > 0
-            ):
-                self._lend()
-            await asyncio.sleep(self.INTERVAL)
-        if self._borrowed:
-            # Nothing here cancels a borrowed consumer: each one finishes its
-            # current round and returns on its own, then the quota is back.
-            await asyncio.gather(*self._borrowed, return_exceptions=True)
-        self._reap()
+    async def _invoke(self) -> None:
+        await self._factory()
 
-    @property
-    def active(self) -> int:
-        return len(self._borrowed)
+    def _inject_busy(self) -> bool:
+        return bool(self._store.count_pending_injections(self._run_id) > 0)
 
-    def _lend(self) -> None:
-        task = self._spawn()
-        self._borrowed.add(task)
+    def lend(self) -> bool:
+        if len(self._tasks) >= self._limit or self._inject_busy():
+            return False
+        if bool(self._store.count_pending(self._run_id) == 0):
+            return False
+        task = asyncio.create_task(self._invoke())
+        self._tasks.add(task)
         self.lent += 1
-        self.peak = max(self.peak, len(self._borrowed))
+        self.peak = max(self.peak, len(self._tasks))
+        return True
 
-    def _reap(self) -> None:
-        for task in [item for item in self._borrowed if item.done()]:
-            self._borrowed.discard(task)
+    async def run(self, stop: asyncio.Event) -> None:
+        while not stop.is_set():
+            for done in [task for task in self._tasks if task.done()]:
+                self._tasks.discard(done)
+            self.lend()
+            await asyncio.sleep(0.5)
+
+    def on_trigger_round_end(self) -> None:
+        """A trigger round ended: give one credit back if inject is waiting."""
+        if not self._inject_busy():
+            return
+        if self._return_requested < len(self._tasks):
+            self._return_requested += 1
             self.returned += 1
+
+    def take_credit(self) -> bool:
+        """Called by a borrowed consumer; True means it should stop looping."""
+        if self._return_requested <= 0:
+            return False
+        self._return_requested -= 1
+        return True
+
+    async def close(self) -> None:
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._tasks.clear()
+
+    def stats(self) -> dict[str, int]:
+        return {
+            "limit": self._limit,
+            "borrowed": len(self._tasks),
+            "lent": self.lent,
+            "returned": self.returned,
+            "peak": self.peak,
+        }
 
 
 async def run_pipeline(
@@ -783,6 +802,38 @@ async def run_pipeline(
     deadline = time.monotonic() + max(timeout_sec, 0.0)
     reader = _reader()
     published: dict[str, str] = {}
+
+    async def run_borrowed_round() -> None:
+        await _consume_rounds(
+            borrowed=True,
+            store=store,
+            result=result,
+            trigger_run_id=trigger_run_id,
+            write_slices=write_slices,
+            base_url=base_url,
+            payload_base=payload_base,
+            budget=budget,
+            queue_cap=queue_cap,
+            trigger_client=trigger_client,
+            url_for=url_for,
+            deadline=deadline,
+            max_slices=max_slices,
+            mode=mode,
+            published=published,
+            reports=reports,
+            reader=reader,
+            scorer=scorer,
+            pool=pool,
+            once=True,
+        )
+
+    pool = _BorrowPool(
+        store=store,
+        run_id=trigger_run_id,
+        limit=inject_workers // 2,
+        factory=run_borrowed_round,
+    )
+
     stop_lane, tasks = start_workers(
         store,
         trigger_run_id,
@@ -827,54 +878,22 @@ async def run_pipeline(
                 reports=reports,
                 reader=reader,
                 scorer=scorer,
+                pool=pool,
             )
         )
         for _ in range(worker_count)
     ]
-    def spawn() -> asyncio.Task[None]:
-        return asyncio.create_task(
-            _consume_rounds(
-                store=store,
-                result=result,
-                trigger_run_id=trigger_run_id,
-                write_slices=write_slices,
-                base_url=base_url,
-                payload_base=payload_base,
-                budget=budget,
-                queue_cap=queue_cap,
-                trigger_client=trigger_client,
-                url_for=url_for,
-                deadline=deadline,
-                max_slices=max_slices,
-                mode=mode,
-                published=published,
-                reports=reports,
-                reader=reader,
-                scorer=scorer,
-                once=True,
-            )
-        )
-
+    pool_stop = asyncio.Event()
+    pool_task = asyncio.create_task(pool.run(pool_stop))
     score_stop = asyncio.Event()
     score_task = asyncio.create_task(
         _score_loop(store, trigger_run_id, scorer, score_stop)
     )
-    pool = _LendingPool(
-        store=store,
-        run_id=trigger_run_id,
-        base=consumers,
-        spawn=spawn,
-        inject_workers=inject_workers,
-    )
-    lending = asyncio.create_task(pool.run())
     await asyncio.gather(*consumers)
-    await lending
-    result.lending = {
-        "limit": pool._limit,
-        "lent": pool.lent,
-        "returned": pool.returned,
-        "peak": pool.peak,
-    }
+    pool_stop.set()
+    await asyncio.gather(pool_task)
+    await pool.close()
+    result.lending = pool.stats()
     if probe_stop is not None and probe_task is not None:
         probe_stop.set()
         await asyncio.gather(probe_task)

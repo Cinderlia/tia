@@ -78,7 +78,12 @@ async def inject_worker(
     reports: RunReports,
     outcomes: list[Any],
 ) -> None:
-    """Drain the global queue until the producer says stop and the queue is empty."""
+    """Drain the global queue until the producer says stop and the queue is empty.
+
+    While the queue is empty a worker may lend itself to the trigger for one
+    round (``borrow``). It stops being an inject worker for that round and
+    comes back when the round ends, so the quota really moves between lanes.
+    """
     while True:
         if time.monotonic() >= deadline:
             return

@@ -1,4 +1,4 @@
-"""Idle inject capacity can run extra trigger consumers, but only half of it."""
+"""Idle inject capacity is lent to trigger and returned one credit at a time."""
 
 from __future__ import annotations
 
@@ -6,101 +6,92 @@ import asyncio
 
 import pytest
 
-from tia.dom.pipeline import _LendingPool
+from tia.dom.pipeline import _BorrowPool
 
 
 class FakeStore:
-    def __init__(self) -> None:
-        self.injections = 0
-        self.slices = 1
+    def __init__(self, *, injections: int = 0, pending: int = 1) -> None:
+        self.injections = injections
+        self.pending = pending
 
-    def count_pending_injections(self, run_id: str | None = None) -> int:
+    def count_pending_injections(self, run_id: str) -> int:
         return self.injections
 
-    def count_pending(self, run_id: str, order_mode: str | None = None) -> int:
-        return self.slices
+    def count_pending(self, run_id: str) -> int:
+        return self.pending
 
 
-class Workers:
-    def __init__(self) -> None:
-        self.tasks: list[asyncio.Task[None]] = []
-        self.release = asyncio.Event()
+def make_pool(store: FakeStore, *, limit: int = 2, gate: asyncio.Event | None = None,
+              started: list[int] | None = None) -> _BorrowPool:
+    async def factory() -> None:
+        if started is not None:
+            started.append(1)
+        if gate is not None:
+            await gate.wait()
 
-    def spawn(self) -> asyncio.Task[None]:
-        async def work() -> None:
-            await self.release.wait()
-
-        task = asyncio.create_task(work())
-        self.tasks.append(task)
-        return task
+    return _BorrowPool(store=store, run_id="run", limit=limit, factory=factory)
 
 
 @pytest.mark.asyncio
-async def test_lends_half_of_the_inject_quota() -> None:
-    store = FakeStore()
-    workers = Workers()
-    base = [asyncio.create_task(asyncio.sleep(30))]
-    pool = _LendingPool(
-        store=store,  # type: ignore[arg-type]
-        run_id="run",
-        base=base,
-        spawn=workers.spawn,
-        inject_workers=4,
-    )
-    running = asyncio.create_task(pool.run())
-    await asyncio.sleep(1.2)
-    assert pool.peak == 2
-    assert len(workers.tasks) == 2
-    workers.release.set()
-    base[0].cancel()
-    await asyncio.gather(running, return_exceptions=True)
-    assert pool.returned == 2
+async def test_lend_only_while_inject_is_idle() -> None:
+    busy = make_pool(FakeStore(injections=1, pending=3))
+    assert busy.lend() is False
+    idle = make_pool(FakeStore(injections=0, pending=3))
+    assert idle.lend() is True
+    await idle.close()
+    empty = make_pool(FakeStore(injections=0, pending=0))
+    assert empty.lend() is False
 
 
 @pytest.mark.asyncio
-async def test_a_pending_injection_stops_new_lending_but_never_cancels() -> None:
-    store = FakeStore()
-    workers = Workers()
-    base = [asyncio.create_task(asyncio.sleep(30))]
-    pool = _LendingPool(
-        store=store,  # type: ignore[arg-type]
-        run_id="run",
-        base=base,
-        spawn=workers.spawn,
-        inject_workers=4,
-    )
-    running = asyncio.create_task(pool.run())
-    await asyncio.sleep(1.2)
-    assert pool.active == 2
+async def test_the_limit_caps_the_borrowed_consumers() -> None:
+    gate = asyncio.Event()
+    started: list[int] = []
+    pool = make_pool(FakeStore(pending=9), limit=2, gate=gate, started=started)
+    assert pool.lend() is True
+    assert pool.lend() is True
+    assert pool.lend() is False
+    gate.set()
+    await pool.close()
+    assert len(started) == 2
+    assert pool.stats()["peak"] == 2
+
+
+@pytest.mark.asyncio
+async def test_a_trigger_round_end_returns_one_credit() -> None:
+    gate = asyncio.Event()
+    store = FakeStore(injections=0, pending=5)
+    pool = make_pool(store, limit=2, gate=gate)
+    assert pool.lend() is True
     store.injections = 1
-    await asyncio.sleep(1.2)
-    # The borrowed consumers are still working; nothing took them away.
-    assert pool.active == 2
-    assert not workers.tasks[0].cancelled()
-    workers.release.set()
-    await asyncio.sleep(0.8)
-    assert pool.active == 0
-    assert pool.returned == 2
-    assert pool.lent == 2
-    base[0].cancel()
-    await asyncio.gather(running, return_exceptions=True)
+    pool.on_trigger_round_end()
+    assert pool.stats()["returned"] == 1
+    assert pool.take_credit() is True
+    assert pool.take_credit() is False
+    gate.set()
+    await pool.close()
 
 
 @pytest.mark.asyncio
-async def test_one_inject_worker_has_nothing_to_lend() -> None:
-    store = FakeStore()
-    workers = Workers()
-    base = [asyncio.create_task(asyncio.sleep(30))]
-    pool = _LendingPool(
-        store=store,  # type: ignore[arg-type]
-        run_id="run",
-        base=base,
-        spawn=workers.spawn,
-        inject_workers=1,
-    )
-    running = asyncio.create_task(pool.run())
-    await asyncio.sleep(1.2)
-    assert pool.peak == 0
-    assert workers.tasks == []
-    base[0].cancel()
-    await asyncio.gather(running, return_exceptions=True)
+async def test_only_one_credit_is_outstanding_per_round() -> None:
+    gate = asyncio.Event()
+    store = FakeStore(injections=0, pending=5)
+    pool = make_pool(store, limit=2, gate=gate)
+    assert pool.lend() is True
+    store.injections = 1
+    pool.on_trigger_round_end()
+    pool.on_trigger_round_end()
+    assert pool.stats()["returned"] == 1
+    gate.set()
+    await pool.close()
+
+
+@pytest.mark.asyncio
+async def test_nothing_is_returned_while_inject_is_idle() -> None:
+    gate = asyncio.Event()
+    pool = make_pool(FakeStore(injections=0, pending=5), limit=1, gate=gate)
+    assert pool.lend() is True
+    pool.on_trigger_round_end()
+    assert pool.stats()["returned"] == 0
+    gate.set()
+    await pool.close()
