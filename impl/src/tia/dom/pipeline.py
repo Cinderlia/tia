@@ -718,6 +718,15 @@ class _BorrowPool:
         await self._factory()
 
     def _inject_busy(self) -> bool:
+        """Inject counts as busy even when every item is already leased.
+
+        A running inject request still owns its worker; lending a second credit
+        because the pending counter is zero would raise trigger concurrency
+        while inject is at full stretch.
+        """
+        counter = getattr(self._store, "count_active_injections", None)
+        if counter is not None:
+            return bool(counter(self._run_id) > 0)
         return bool(self._store.count_pending_injections(self._run_id) > 0)
 
     def lend(self) -> bool:

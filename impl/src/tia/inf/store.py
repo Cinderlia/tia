@@ -1454,6 +1454,20 @@ class Store:
             row = conn.execute(sql, args).fetchone()
         return int(row["n"])
 
+    def count_active_injections(self, run_id: str | None = None) -> int:
+        """Items still in the inject workers' hands: queued or being run."""
+        sql = (
+            "SELECT COUNT(*) AS n FROM injection_queue "
+            "WHERE status IN ('pending','running')"
+        )
+        args: tuple[Any, ...] = ()
+        if run_id:
+            sql += " AND run_id=?"
+            args = (run_id,)
+        with self._conn() as conn:
+            row = conn.execute(sql, args).fetchone()
+        return int(row["n"])
+
     def list_injection_queue(
         self, run_id: str | None = None, *, status: str | None = None, limit: int = 100
     ) -> list[dict[str, Any]]:

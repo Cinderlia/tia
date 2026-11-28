@@ -17,6 +17,9 @@ class FakeStore:
     def count_pending_injections(self, run_id: str) -> int:
         return self.injections
 
+    def count_active_injections(self, run_id: str) -> int:
+        return self.injections
+
     def count_pending(self, run_id: str) -> int:
         return self.pending
 
