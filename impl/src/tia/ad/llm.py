@@ -16,6 +16,7 @@ that worked, and silently falls back for models that do not accept it.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -25,6 +26,21 @@ from typing import Any
 import httpx
 
 _LOG = logging.getLogger(__name__)
+
+#: One accepted request shape per endpoint+model, shared by every client instance
+#: in this process: the failure mode should be probed once, not once per call.
+_STYLE_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
+
+#: A 400 that talks about capacity is not a rejected payload shape.
+_TRANSIENT_WORDS = (
+    "concurren",
+    "rate limit",
+    "too many",
+    "overload",
+    "busy",
+    "queue full",
+    "max request",
+)
 
 
 class LlmClient:
@@ -48,13 +64,15 @@ class LlmClient:
         self.max_tokens = max_tokens
         self.enable_thinking = enable_thinking
         self.reasoning_effort = reasoning_effort.strip()
-        # Index into ``_styles()`` that the endpoint last accepted, so a model
-        # that rejects the richer payloads is only probed once per client.
-        self._style: int | None = None
+        # Index into ``_styles()`` that the endpoint last accepted.
+        cached = _STYLE_CACHE.get((self.base_url, self.model))
+        self._style: int | None = self._styles().index(cached) if cached in self._styles() else None
 
     def _styles(self) -> list[dict[str, Any]]:
         """Thinking request shapes, richest first, ending with the plain one."""
         styles: list[dict[str, Any]] = []
+        if not self.reasoning_effort and not self.enable_thinking:
+            return [{}]
         if self.reasoning_effort:
             styles.append(
                 {
@@ -116,37 +134,55 @@ class LlmClient:
             "max_tokens": self.max_tokens,
         }
         styles = self._styles()
-        start = self._style or 0
+        key = (self.base_url, self.model)
+        cached = _STYLE_CACHE.get(key)
+        start = styles.index(cached) if cached in styles else (self._style or 0)
         order = styles[start:] + styles[:start]
         try:
             async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=False) as client:
                 for style in order:
-                    try:
-                        response = await client.post(
-                            f"{self.base_url}/chat/completions",
-                            json={**payload, **style},
-                            headers=headers,
-                        )
-                    except httpx.HTTPError as exc:
-                        _LOG.debug("llm guess skipped: %s", exc)
-                        return {}
-                    if response.status_code in (400, 422):
-                        _LOG.info(
-                            "model %s rejected request style %s (%s); trying a simpler one",
-                            self.model,
-                            style,
-                            response.status_code,
-                        )
-                        continue
-                    try:
-                        response.raise_for_status()
-                        body = response.json()
-                        text = str(body["choices"][0]["message"]["content"] or "")
-                    except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
-                        _LOG.debug("llm guess skipped: %s", exc)
-                        return {}
-                    self._style = styles.index(style)
-                    return _parse_object(text)
+                    for attempt in range(3):
+                        try:
+                            response = await client.post(
+                                f"{self.base_url}/chat/completions",
+                                json={**payload, **style},
+                                headers=headers,
+                            )
+                        except httpx.HTTPError as exc:
+                            _LOG.debug("llm guess skipped: %s", exc)
+                            return {}
+                        if response.status_code in (400, 422, 429):
+                            snippet = (response.text or "")[:240].replace("\n", " ")
+                            if any(word in snippet.lower() for word in _TRANSIENT_WORDS):
+                                _LOG.warning(
+                                    "model endpoint is busy (%s): %s; retrying the same request",
+                                    response.status_code,
+                                    snippet,
+                                )
+                                if attempt >= 2:
+                                    return {}
+                                await asyncio.sleep(0.5 * (attempt + 1))
+                                continue
+                            _LOG.warning(
+                                "model %s rejected request style %s (%s): %s",
+                                self.model,
+                                style,
+                                response.status_code,
+                                snippet,
+                            )
+                            if _STYLE_CACHE.get(key) == style:
+                                _STYLE_CACHE.pop(key, None)
+                            break
+                        try:
+                            response.raise_for_status()
+                            body = response.json()
+                            text = str(body["choices"][0]["message"]["content"] or "")
+                        except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
+                            _LOG.debug("llm guess skipped: %s", exc)
+                            return {}
+                        self._style = styles.index(style)
+                        _STYLE_CACHE[key] = style
+                        return _parse_object(text)
         except (httpx.HTTPError, ValueError) as exc:  # pragma: no cover - client bootstrap
             _LOG.debug("llm guess skipped: %s", exc)
         return {}
