@@ -71,15 +71,23 @@ def _already_ran(history: list[str]) -> bool:
     return any(verdict in {"EXECUTED", "EXECUTABLE"} for verdict in history)
 
 
-async def _score_seeded_slices(store: Any, run_id: str, *, scorer: Any | None = None) -> int:
-    """Ask the model to score every pending slice before the consumers start.
+async def _score_seeded_slices(
+    store: Any, run_id: str, *, scorer: Any | None = None, limit: int = 25
+) -> int:
+    """Score one batch of pending, unscored slices.
 
-    A site that already executed is pinned at 100 without a model call; the model
-    never sees those, so it cannot overrule a fact.
+    Scoring is a producer too: the consumers lease whatever is already in the
+    queue and this loop keeps feeding scores for the rest. A site that already
+    executed is pinned at 100 without a model call; the model never sees those,
+    so it cannot overrule a fact.
     """
     if scorer is None:
         return 0
-    rows = [row for row in store.list_slice_rows(run_id=run_id) if row.get("status") == "pending"]
+    rows = [
+        row
+        for row in store.list_slice_rows(run_id=run_id, limit=max(limit * 4, 100))
+        if row.get("status") == "pending" and not row.get("scored_by")
+    ][: max(1, limit)]
     if not rows:
         return 0
     history = store.verdict_history()
@@ -96,6 +104,7 @@ async def _score_seeded_slices(store: Any, run_id: str, *, scorer: Any | None = 
                 CONFIRMED_SCORE,
                 ["100 confirmed: this site already executed in an earlier run"],
                 digest,
+                scored_by="history",
             )
             continue
         prior = score_slice(
@@ -123,17 +132,45 @@ async def _score_seeded_slices(store: Any, run_id: str, *, scorer: Any | None = 
     if not records:
         return 0
     results = await score_records(scorer, records)
-    for slice_id, value in results.items():
+    for record in records:
+        slice_id = str(record["id"])
         digest_value = digests.get(slice_id)
         if digest_value is None:
             continue
+        value = results.get(slice_id)
+        if value is not None:
+            store.set_slice_score(
+                slice_id,
+                int(value["score"]),
+                [f"{value['score']} ({value['band']}): {value['reason']}"],
+                digest_value,
+                scored_by="llm",
+            )
+            continue
+        fallback = record.get("fallback") or {}
         store.set_slice_score(
             slice_id,
-            int(value["score"]),
-            [f"{value['score']} ({value['band']}): {value['reason']}"],
+            int(fallback.get("score") or 0),
+            [f"{fallback.get('score')} (local prior): {fallback.get('reason')}"],
             digest_value,
+            scored_by="local",
         )
-    return len(results)
+    return len(records)
+
+
+async def _score_loop(
+    store: Any, run_id: str, scorer: Any | None, stop: asyncio.Event, *, batch: int = 25
+) -> None:
+    """Keep scoring pending slices while the consumers drain the queue."""
+    if scorer is None:
+        return
+    while not stop.is_set():
+        try:
+            scored = await _score_seeded_slices(store, run_id, scorer=scorer, limit=batch)
+        except Exception:  # noqa: BLE001 - scoring never breaks the campaign
+            scored = 0
+        if scored == 0:
+            await asyncio.sleep(0.5)
 
 
 async def _score_pairing_candidates(
@@ -743,8 +780,6 @@ async def run_pipeline(
     if mode != "second" and direct_slices:
         seed_queue(store, trigger_run_id, direct_slices, order_mode="direct")
     scorer = scorer if scorer is not None else _default_scorer()
-    if scorer is not None:
-        await _score_seeded_slices(store, trigger_run_id, scorer=scorer)
     deadline = time.monotonic() + max(timeout_sec, 0.0)
     reader = _reader()
     published: dict[str, str] = {}
@@ -820,6 +855,10 @@ async def run_pipeline(
             )
         )
 
+    score_stop = asyncio.Event()
+    score_task = asyncio.create_task(
+        _score_loop(store, trigger_run_id, scorer, score_stop)
+    )
     pool = _LendingPool(
         store=store,
         run_id=trigger_run_id,
@@ -840,6 +879,8 @@ async def run_pipeline(
         probe_stop.set()
         await asyncio.gather(probe_task)
 
+    score_stop.set()
+    await asyncio.gather(score_task)
     stop_lane.set()
     await asyncio.gather(*tasks)
     _close_unproven_tasks(store, trigger_run_id, published)

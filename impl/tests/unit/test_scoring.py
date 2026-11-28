@@ -43,8 +43,9 @@ class FakeStore:
         self.history = history or {}
         self.scores: dict[str, tuple[int, list[str]]] = {}
 
-    def list_slice_rows(self, run_id: str | None = None, **_kwargs: Any) -> list[dict[str, Any]]:
-        return list(self.rows)
+    def list_slice_rows(self, run_id: str | None = None, **kwargs: Any) -> list[dict[str, Any]]:
+        limit = int(kwargs.get("limit") or len(self.rows))
+        return list(self.rows)[:limit]
 
     def verdict_history(self) -> dict[str, list[str]]:
         return dict(self.history)
@@ -53,9 +54,18 @@ class FakeStore:
         return []
 
     def set_slice_score(
-        self, slice_id: str, score: int, reasons: list[str], digest: dict[str, Any]
+        self,
+        slice_id: str,
+        score: int,
+        reasons: list[str],
+        digest: dict[str, Any],
+        *,
+        scored_by: str = "",
     ) -> None:
         self.scores[slice_id] = (score, reasons)
+        for row in self.rows:
+            if row.get("id") == slice_id:
+                row["scored_by"] = scored_by or "local"
 
     def get_slice(self, slice_id: str) -> dict[str, Any] | None:
         for row in self.rows:
@@ -140,6 +150,31 @@ async def test_pending_slice_takes_the_model_score() -> None:
     assert model.calls == 1
     assert store.scores["s1"][0] == 77
     assert "77 (likely)" in store.scores["s1"][1][0]
+
+
+@pytest.mark.asyncio
+async def test_scoring_is_a_producer_not_a_prepass() -> None:
+    rows = [
+        {
+            "id": f"s{index}",
+            "slice": _raw(line=index + 1),
+            "status": "pending",
+            "order_mode": "second",
+            "scored_by": "",
+            "score": 50,
+        }
+        for index in range(3)
+    ]
+    store = FakeStore(rows)
+    model = FakeModel({"s0": 70, "s1": 60, "s2": 50})
+    first = await _score_seeded_slices(store, "run-1", scorer=model, limit=1)
+    assert first == 1
+    assert len(store.scores) == 1
+    # unscored slices are still pending, so a consumer can lease them meanwhile
+    assert all(row["status"] == "pending" for row in rows)
+    second = await _score_seeded_slices(store, "run-1", scorer=model, limit=1)
+    assert second == 1
+    assert len(store.scores) == 2
 
 
 def test_rubric_scores_second_order_for_read_reachability() -> None:

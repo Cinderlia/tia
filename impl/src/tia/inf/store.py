@@ -114,6 +114,7 @@ CREATE TABLE IF NOT EXISTS slice (
     score       INTEGER NOT NULL DEFAULT 0,
     reasons     TEXT NOT NULL DEFAULT '[]',
     digest      TEXT NOT NULL DEFAULT '{}',
+    scored_by   TEXT NOT NULL DEFAULT '',
     created_at  TEXT NOT NULL,
     updated_at  TEXT NOT NULL
 );
@@ -286,6 +287,7 @@ class Store:
                 ("score", "ALTER TABLE slice ADD COLUMN score INTEGER NOT NULL DEFAULT 0"),
                 ("reasons", "ALTER TABLE slice ADD COLUMN reasons TEXT NOT NULL DEFAULT '[]'"),
                 ("digest", "ALTER TABLE slice ADD COLUMN digest TEXT NOT NULL DEFAULT '{}'"),
+                ("scored_by", "ALTER TABLE slice ADD COLUMN scored_by TEXT NOT NULL DEFAULT ''"),
                 ("order_mode", "ALTER TABLE slice ADD COLUMN order_mode TEXT NOT NULL DEFAULT 'second'"),
                 ("identity", "ALTER TABLE slice ADD COLUMN identity TEXT NOT NULL DEFAULT ''"),
                 ("duplicate_of", "ALTER TABLE slice ADD COLUMN duplicate_of TEXT"),
@@ -1195,13 +1197,20 @@ class Store:
         return [dict(r) for r in rows]
 
     def set_slice_score(
-        self, slice_id: str, score: int, reasons: list[str], digest: dict[str, Any]
+        self,
+        slice_id: str,
+        score: int,
+        reasons: list[str],
+        digest: dict[str, Any],
+        *,
+        scored_by: str = "",
     ) -> None:
         with self._conn() as conn:
             conn.execute(
-                "UPDATE slice SET score=?, reasons=?, digest=?, updated_at=? WHERE id=?",
+                "UPDATE slice SET score=?, reasons=?, digest=?, scored_by=?, updated_at=?"
+                " WHERE id=?",
                 (score, json.dumps(reasons, ensure_ascii=False),
-                 json.dumps(digest, ensure_ascii=False), now_iso(), slice_id),
+                 json.dumps(digest, ensure_ascii=False), scored_by, now_iso(), slice_id),
             )
 
     def bump_slice_score(self, slice_id: str, delta: int) -> None:
