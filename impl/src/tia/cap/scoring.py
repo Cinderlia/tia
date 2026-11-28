@@ -17,7 +17,7 @@ from typing import Any
 
 from tia.inf.pair_cache import fingerprint
 
-RUBRIC_VERSION = "slice-score-v1"
+RUBRIC_VERSION = "slice-score-v2"
 MAX_ITEMS = 25
 MAX_CHARS = 30_000
 MAX_RECORD_CHARS = 6_000
@@ -45,6 +45,16 @@ Anchors:
 - 50-69: possible: needs a state, a login, a specific branch, or the read side is uncertain.
 - 30-49: weak: sanitizer or encoding on the path, long path, or several prerequisites.
 - 0-29: unlikely: dead code, unreachable entry, admin-only path without a legitimate account.
+
+What the score steers:
+- A first-order slice (a direct slice, or a request-only sink) is scored for the trigger's job
+  there: how likely one request path can make the sink execute the payload.
+- A second-order slice is scored for the trigger's job there, and that job is reachability of
+  the read side, not execution: how likely the application reaches this read site and renders
+  a value it stored earlier. Writing the value, pairing and execution are downstream work.
+- Therefore never lower a second-order slice because its request has no parameter, because the
+  read line has no probe, or because no pairing candidate exists yet. Those are the trigger's
+  job to prove, not a property of the slice.
 
 Rules:
 - Judge the evidence only. Never add or remove points because a slice is first-order or

@@ -140,3 +140,11 @@ async def test_pending_slice_takes_the_model_score() -> None:
     assert model.calls == 1
     assert store.scores["s1"][0] == 77
     assert "77 (likely)" in store.scores["s1"][1][0]
+
+
+def test_rubric_scores_second_order_for_read_reachability() -> None:
+    from tia.cap.scoring import RUBRIC
+
+    flat = " ".join(RUBRIC.split())
+    assert "reachability of the read side" in flat
+    assert "never lower a second-order slice" in flat
