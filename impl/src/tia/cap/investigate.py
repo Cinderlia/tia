@@ -54,7 +54,8 @@ SUBMIT_BIAS = (
     "Submit as soon as you have enough information. A wrong submission is not "
     "fatal: local validation returns its errors and you may try again (up to 3 "
     "corrections), so do not spend rounds on extra confirmation. One or two "
-    "investigations are usually enough."
+    "investigations are usually enough. Always use the submit envelope: put the "
+    "result object inside \"result\"."
 )
 
 
@@ -93,6 +94,10 @@ def _catalog(tools: Sequence[str]) -> str:
     return "\n".join(f"- {name}: {CATALOG.get(name, '')}" for name in tools)
 
 
+def _submit_example(submit_schema: str) -> str:
+    return '{"action":"submit","result":' + submit_schema.strip() + "}"
+
+
 def _prompt(
     *,
     agent: str,
@@ -118,7 +123,14 @@ def _prompt(
         parts += ["", "STEPS YOU ALREADY TOOK:", _history_text(history)]
     if hints:
         parts += ["", "NOTES YOU LEFT FOR YOURSELF:", "\n".join(f"- {hint}" for hint in hints)]
-    parts += ["", "SUBMIT SCHEMA:", submit_schema]
+    parts += [
+        "",
+        "SUBMIT SCHEMA:",
+        submit_schema,
+        "",
+        "SUBMIT EXAMPLE (the envelope to copy):",
+        _submit_example(submit_schema),
+    ]
     if tools:
         parts += [
             "",
@@ -127,7 +139,6 @@ def _prompt(
             "",
             'To use one: {"action":"tool","tool":"<name>","args":{...},"note":"optional"}',
             SUBMIT_BIAS,
-            'To finish: {"action":"submit","result":{...}}',
         ]
     else:
         parts += [
@@ -135,6 +146,37 @@ def _prompt(
             "Deliver the stage result now: reply with the submit action only.",
         ]
     return "\n".join(parts)
+
+
+def _normalize_reply(reply: Any, tools: Sequence[str]) -> dict[str, Any]:
+    """Accept a few sloppy shapes instead of failing the whole stage.
+
+    The model sometimes sends the result object itself, or a tool call without
+    the ``action`` key. Both are unambiguous enough to normalize.
+    """
+    if not isinstance(reply, dict) or not reply:
+        return {}
+    action = str(reply.get("action") or "").strip().lower()
+    name = str(reply.get("tool") or "").strip()
+    args = reply.get("args")
+    if action != "submit" and (
+        action == "tool" or (name and (name in tools or isinstance(args, dict)))
+    ):
+        return {
+            "action": "tool",
+            "tool": name or action,
+            "args": args if isinstance(args, dict) else {},
+            "note": reply.get("note"),
+        }
+    if action == "submit":
+        inner = reply.get("result")
+        if isinstance(inner, dict):
+            return {"action": "submit", "result": inner}
+        return {
+            "action": "submit",
+            "result": {key: value for key, value in reply.items() if key != "action"},
+        }
+    return {"action": "submit", "result": reply}
 
 
 async def run_investigation(
@@ -179,8 +221,23 @@ async def run_investigation(
             tools=usable_tools,
             submit_schema=submit_schema,
         )
-        reply = await model.complete_json(SYSTEM, prompt)
-        action = str(reply.get("action") or ("submit" if "result" in reply else "")).lower()
+        reply = _normalize_reply(await model.complete_json(SYSTEM, prompt), usable_tools)
+        if not reply:
+            history.append(
+                {
+                    "kind": "invalid",
+                    "error": (
+                        'reply must be {"action":"submit","result":{...}} '
+                        'or a tool call with action "tool"'
+                    ),
+                    "raw": "",
+                }
+            )
+            fixes_left -= 1
+            if fixes_left < 0:
+                break
+            continue
+        action = str(reply.get("action") or "").lower()
         if action == "submit":
             candidate = reply.get("result")
             if not isinstance(candidate, dict):
@@ -284,7 +341,10 @@ async def run_investigation(
         history.append(
             {
                 "kind": "invalid",
-                "error": "reply was not a usable action",
+                "error": (
+                    'reply must be {"action":"submit","result":{...}}; put the '
+                    "stage result inside \"result\""
+                ),
                 "raw": json.dumps(reply, ensure_ascii=False)[:400],
             }
         )

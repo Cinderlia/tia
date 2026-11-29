@@ -295,4 +295,14 @@ def _parse_object(text: str) -> dict[str, Any]:
         value = json.loads(stripped[start : end + 1])
     except json.JSONDecodeError:
         return {}
-    return value if isinstance(value, dict) else {}
+    if not isinstance(value, dict):
+        return {}
+    # Tolerate the submit envelope anywhere: a caller that wants the plain
+    # result object should never have to unwrap {"action":"submit"}.
+    if str(value.get("action") or "").lower() == "submit" and isinstance(
+        value.get("result"), dict
+    ):
+        return {str(key): item for key, item in value["result"].items()}
+    if len(value) == 1 and isinstance(value.get("result"), dict):
+        return {str(key): item for key, item in value["result"].items()}
+    return {str(key): item for key, item in value.items()}
