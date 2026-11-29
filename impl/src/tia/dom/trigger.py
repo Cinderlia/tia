@@ -841,27 +841,37 @@ async def _run_trigger(
         write_mode = "update" if head == "update" else "insert"
     notes["write_mode"] = write_mode
 
-    # One writer and verifier per table: hold the lease across write -> read
-    # verification -> undo so parallel cases cannot overwrite each other's row.
+    # One writer and verifier per table. The lease is taken immediately before
+    # each write and released right after the undo that closes it, so a slow
+    # model plan never holds a table another case is waiting for.
     locks: TableLocks | None = None
+    lock_held = False
     if sink_class.writes_database() and table:
         locks = TableLocks(get_runtime().store, owner=case_id, tables=[table])
+    if case is not None:
+        case["locks"] = locks
+
+    async def acquire_lock() -> bool:
+        nonlocal lock_held
+        if locks is None or lock_held:
+            return True
         try:
             await locks.acquire()
         except ToolError as exc:
             # Losing the race for a table is a retryable case failure, never a
             # reason to take the whole campaign down.
             notes["lock_error"] = f"{exc.code.value}: {exc.message}"
-            return TriggerResult(
-                case_id=case_id,
-                verdict="LOCK_TIMEOUT",
-                residue=None,
-                report="",
-                stages=[StageRecord("P4", False, "table lock timed out")],
-                notes=notes,
-            )
-    if case is not None:
-        case["locks"] = locks
+            return False
+        lock_held = True
+        return True
+
+    async def release_lock() -> None:
+        nonlocal lock_held
+        if locks is None or not lock_held:
+            return
+        with contextlib.suppress(Exception):
+            locks.release()
+        lock_held = False
     change: dict[str, Any] | None = None
     change_id: str | None = None
     db_error: str | None = None
@@ -890,6 +900,16 @@ async def _run_trigger(
             continue
         rounds = 0
         while True:
+            if not await acquire_lock():
+                payload_attempts.append(
+                    {
+                        "shape": shape,
+                        "payload": payload,
+                        "written": False,
+                        "error": notes.get("lock_error", "LOCK_TIMEOUT"),
+                    }
+                )
+                break
             try:
                 sql, _statement = compile_write(
                     template,
@@ -900,6 +920,7 @@ async def _run_trigger(
                 )
                 written = await kernel.call("db_write", {"sql": sql})
             except (ToolCallError, ToolError) as exc:
+                await release_lock()
                 db_error = f"{exc.code.value}: {exc.message}"
                 rounds += 1
                 if rounds > 2:
@@ -1110,10 +1131,22 @@ async def _run_trigger(
                 break
             with contextlib.suppress(ToolCallError):
                 await kernel.call("db_undo", {"change_id": change_id})
+            await release_lock()
             change = None
         else:
             kept_tag = tag
 
+    if notes.get("lock_error") and change_id is None and chosen is None:
+        stages.append(StageRecord("P4", False, "table lock timed out"))
+        return TriggerResult(
+            case_id=case_id,
+            verdict="LOCK_TIMEOUT",
+            residue=None,
+            report="",
+            stages=stages,
+            notes=notes,
+            trace=kernel.trace,
+        )
     if chosen is not None:
         kept_tag = str(chosen.get("tag") or kept_tag)
     tag = kept_tag
@@ -1364,6 +1397,8 @@ async def _run_trigger(
         notes["undo"] = undo.get("reverted")
     except ToolCallError as exc:
         notes["undo_error"] = f"{exc.code.value}: {exc.message}"
+    finally:
+        await release_lock()
     stages.append(StageRecord("P6", residue == 0, f"residue={residue}"))
 
     rt.store.set_case_verdict(case_id, str(verdict), ceiling="EXECUTABLE")
