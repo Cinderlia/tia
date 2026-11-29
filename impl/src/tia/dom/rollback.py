@@ -15,6 +15,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from tia.cap.db_diff import db_diff, write_statements
+
 #: Stage directories, in declaration order (docs: trigger §4, inject §5,
 #: direct §D stages, main §M stages).
 STAGES: dict[str, tuple[str, ...]] = {
@@ -325,6 +327,14 @@ def _context_detail(notes: dict[str, Any]) -> str:
         parts.append(f"read request error: {_clip(notes['read_page_error'])}")
     parts.extend(_read_facts(notes))
     parts.extend(_written_facts(notes))
+    difference = db_diff(
+        read_sql=str(notes.get("read_sql") or ""),
+        write_sqls=write_statements(notes),
+        read_rows=notes.get("read_rows") or [],
+        stored_rows=notes.get("stored_rows") or [],
+    )
+    if difference:
+        parts.append("db difference: " + difference.replace("\n", " | ")[:1200])
     return "; ".join(parts)
 
 
