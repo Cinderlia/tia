@@ -242,3 +242,19 @@ async def test_a_crashing_round_does_not_kill_the_consumer(
     assert calls["n"] >= 2
     assert any(row.get("stopped_at") == "exception" for row in result.rounds)
     assert [outcome.verdict for outcome in result.outcomes] == ["EXECUTED"]
+
+@pytest.mark.asyncio
+async def test_a_slice_that_kept_failing_is_parked_not_judged(tmp_path: Path) -> None:
+    store = Store(tmp_path / "tia.db")
+    from tia.dom.main import seed_queue
+
+    seed_queue(store, "run-1", _trigger_slices(1), order_mode="second")
+    leased = store.next_slice(run_id="run-1")
+    assert leased is not None
+    leased = dict(leased, attempts=3)
+
+    pipeline_mod._settle_slice(store, leased, "LOCK_TIMEOUT")
+
+    row = store.list_slice_rows(run_id="run-1")[0]
+    assert row["status"] == "deferred"
+    assert row["verdict"] == "PENDING"

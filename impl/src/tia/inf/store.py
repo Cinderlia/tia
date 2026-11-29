@@ -1186,6 +1186,16 @@ class Store:
             )
             return cursor.rowcount > 0
 
+    def park_slice(self, slice_id: str, reason: str) -> bool:
+        """Park a slice whose failure says nothing about the site; a later run may retry it."""
+        with self._conn() as conn:
+            cursor = conn.execute(
+                "UPDATE slice SET status='deferred', verdict='PENDING', notes=?, updated_at=?"
+                " WHERE id=?",
+                (reason, now_iso(), slice_id),
+            )
+            return cursor.rowcount > 0
+
     def skip_slice(self, slice_id: str, reason: str, *, status: str = "skipped") -> bool:
         with self._conn() as conn:
             cursor = conn.execute(

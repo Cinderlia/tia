@@ -73,9 +73,14 @@ def _settle_slice(
     """
     slice_id = str(leased["id"])
     attempts = int(leased.get("attempts") or 0)
-    if verdict in _RETRYABLE_TRIGGER and attempts < 3:
-        store.requeue_slice(slice_id, delta=-4)
-        return False
+    if verdict in _RETRYABLE_TRIGGER:
+        if attempts < 3:
+            store.requeue_slice(slice_id, delta=-4)
+            return False
+        # The site was never judged: park it for a later run instead of
+        # recording a verdict the case never proved.
+        store.park_slice(slice_id, f"{verdict} after {attempts} attempts")
+        return True
     store.archive_slice(slice_id, verdict, case_id=case_id)
     return True
 
