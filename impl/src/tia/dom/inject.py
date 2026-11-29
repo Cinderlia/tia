@@ -911,20 +911,9 @@ async def _stage_i2_entry(
         stage("I2", False, f"GET failed: {exc}")
         return [], [], {}, page_url, "ENV_ERROR"
     page_status = int(page.get("status", 0))
-    if page_status >= 400:
-        # The GET is a token and form fetch, not the entry itself: a handler that
-        # only answers POST rejects it. Keep the fact and carry on with the
-        # request the model planned; the POST result decides whether I2 failed.
-        notes["entry_page_error"] = f"GET {page_url} returned HTTP {page_status}"
-        stage(
-            "I2",
-            True,
-            f"GET {page_status}; continuing with the planned "
-            f"{(write_location.method if write_location else 'POST').upper()}",
-        )
-        document = parse("")
-    else:
-        document = parse(str(page.get("body") or ""))
+    # The GET only fetches the page, its form and its tokens. A handler that
+    # answers POST only will reject it, and that says nothing about the entry.
+    document = parse(str(page.get("body") or "")) if page_status < 400 else parse("")
     base_url = page_url
     discovered = _forms(document, base_url)
     forms = [f for f in discovered if f.method == "post"]
