@@ -9,8 +9,8 @@ from tia.dom.rollback import (
     classify_direct,
     classify_inject,
     classify_trigger,
-    escape_shape,
     escalate,
+    escape_shape,
 )
 
 

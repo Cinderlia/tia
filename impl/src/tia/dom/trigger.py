@@ -27,8 +27,9 @@ from tia.cap.entry import (
     derive_payload_constraints,
 )
 from tia.cap.forms import FormField, PageForm
+from tia.cap.investigate import run_investigation
 from tia.cap.locks import TableLocks
-from tia.cap.navigation import locate_page, page_feedback
+from tia.cap.navigation import accept_location, locate_page, page_feedback
 from tia.cap.read_evidence import collect_read_sql
 from tia.cap.read_path import resolve_session_read_path, session_names
 from tia.cap.request_plan import plan_request
@@ -855,16 +856,77 @@ async def _stage_p1_locate(state: _TriggerState) -> TriggerResult | None:
     # The page is a decision, not a path transformation: the model reads the
     # slice, the source window and any flow hint, then names the page and its
     # parameters.  This is the P1 model call and it is the only one here.
-    state.read_location = await locate_page(
+    accounts = public_catalog(get_runtime().settings.accounts_path)
+
+    async def _investigate_call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        data = await kernel.call(tool, arguments)
+        return data if isinstance(data, dict) else {}
+
+    def _accept_page(reply: dict[str, Any]) -> tuple[bool, str]:
+        location = accept_location(reply, base_url=state.base_url, accounts=accounts)
+        if location is None:
+            return False, (
+                "url must be an absolute http(s) address on the target origin; "
+                "method GET or POST; at most 8 scalar params; never put a probe "
+                "tag in a parameter"
+            )
+        state.read_location = location
+        return True, ""
+
+    nodes = [
+        f"{str(node.get('file') or '')}:{int(node.get('line') or 0)}"
+        for node in state.slice_doc.get("nodes") or []
+        if isinstance(node, dict) and node.get("file")
+    ]
+    context_parts = [
+        f"sink rendered at {state.sink_file}:{state.sink_line}",
+        f"slice params: {', '.join(state.params) or '(none)'}",
+        f"slice nodes: {', '.join(nodes) or '(none)'}",
+    ]
+    flow_hint = str((state.flow or {}).get("read_url") or "")
+    if flow_hint:
+        context_parts.append(f"flow hint page: {flow_hint}")
+    if accounts:
+        context_parts.append(
+            "accounts: "
+            + ", ".join(
+                f"{item['label']}({','.join(item.get('roles') or [])})"
+                for item in accounts
+            )
+        )
+    context_parts.append(
+        "source around the sink and slice nodes:" + chr(10) + state.inference_text
+    )
+    state.read_location = await run_investigation(
         LlmClient.from_env(),
-        role="read",
-        base_url=state.base_url,
-        sink_file=state.sink_file,
-        sink_line=state.sink_line,
-        sink_code=str(state.sink.get("code") or ""),
-        source_window=state.inference_text,
-        page_hint=str((state.flow or {}).get("read_url") or ""),
-        accounts=public_catalog(get_runtime().settings.accounts_path),
+        _investigate_call,
+        agent="trigger",
+        stage="P1 locate read page",
+        task=(
+            "Find the page a real user opens so the row this sink renders becomes "
+            "visible, and name that page with the HTTP method and the parameters "
+            "needed to reach it. The parameters navigate the page: they are never "
+            "the payload, and never a probe value. If you are unsure, look at the "
+            "source window and the entry file before answering."
+        ),
+        context=chr(10).join(context_parts),
+        tools=[
+            "source_read",
+            "source_grep",
+            "includer_trace",
+            "endpoint_search",
+            "form_parse",
+            "flow_lookup",
+            "trace_run",
+            "http_request",
+        ],
+        submit_schema=(
+            '{"url": "<absolute page url>", "method": "GET|POST", '
+            '"params": {"<name>": "<value>"}, "account": "<label or empty>", '
+            '"confidence": 0-100, "why": "<what in the source proves it>"}'
+        ),
+        validate=_accept_page,
+        notes=state.notes,
     )
     state.read_url = state.read_location.url if state.read_location else state.base_url
     state.notes.update({"post_vars": post_vars, "read_url": state.read_url})
