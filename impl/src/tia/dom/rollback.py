@@ -31,6 +31,7 @@ INJECT_TARGETS: dict[str, tuple[str, str]] = {
     "PATH_UNREACHABLE": ("inject", "I1"),
     "ENTRY_AMBIGUOUS": ("inject", "I2"),
     "WRITE_NOT_REACHED": ("inject", "I2"),
+    "WRITTEN_NOT_VISIBLE": ("inject", "I0.5"),
     "CONSTRAINT_UNSAT": ("inject", "I4"),
     "UNKNOWN_TRANSFORM": ("inject", "I3"),
     "TYPE_COERCED": ("inject", "I4"),
@@ -43,7 +44,6 @@ INJECT_TARGETS: dict[str, tuple[str, str]] = {
 INJECT_TERMINAL: set[str] = {
     "BASELINE_DIRTY",
     "NO_HTTP_ENTRY",
-    "WRITTEN_NOT_VISIBLE",
     "OUTPUT_FILTERED",
 }
 

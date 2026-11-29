@@ -407,6 +407,25 @@ async def _count_tagged_rows(kernel: Any, table: str, tag: str, *, max_columns: 
         return 0
 
 
+def _stage_trace(
+    notes: dict[str, Any],
+    stage: str,
+    note: str,
+    verdict: str = "",
+    reason: str = "",
+) -> None:
+    """Record one state-machine step so a run can be replayed from its log."""
+    item = {"stage": stage, "note": note}
+    if verdict:
+        item["verdict"] = verdict
+    if reason:
+        item["reason"] = reason
+    notes.setdefault("stage_trace", []).append(item)
+    arrow = f" -> {verdict}" if verdict else ""
+    detail = f" ({reason})" if reason else ""
+    print(f"[stage] {stage}{arrow}{detail}: {note}", flush=True)
+
+
 async def _stage_i0_baseline(
     *,
     kernel: Kernel,
@@ -2313,6 +2332,7 @@ async def _run_inject(
         sink_line=sink_line,
         stages=stages,
     )
+    _stage_trace(notes, "I0", "baseline asserted", baseline_failure)
     if baseline_failure:
         result.verdict = baseline_failure
         return await _finish(kernel, result, cleanup=False)
@@ -2329,6 +2349,7 @@ async def _run_inject(
         stages=stages,
         notes=notes,
     )
+    _stage_trace(notes, "I1", "target resolved" if target else "no target", path_failure)
     if path_failure:
         result.verdict = path_failure
         return await _finish(kernel, result)
@@ -2359,6 +2380,7 @@ async def _run_inject(
         notes=notes,
         stages=stages,
     )
+    _stage_trace(notes, "I2", base_url, entry_failure)
     if entry_failure:
         result.verdict = entry_failure
         return await _finish(kernel, result)
@@ -2394,6 +2416,7 @@ async def _run_inject(
         result=result,
         stages=stages,
     )
+    _stage_trace(notes, "I4", "field and column intersected" if state else "no field fits")
     if state is None:
         return await _finish(kernel, result)
     form = state["form"]
@@ -2429,6 +2452,7 @@ async def _run_inject(
         notes=notes,
         stages=stages,
     )
+    _stage_trace(notes, "I5", "submitted" if submitted else "not submitted", delivery_failure)
     if delivery_failure:
         result.verdict = delivery_failure
         return await _finish(kernel, result)
@@ -2445,6 +2469,7 @@ async def _run_inject(
         notes=notes,
         stages=stages,
     )
+    _stage_trace(notes, "I5.5", "constraints replayed", constraint_failure)
     if constraint_failure:
         result.verdict = constraint_failure
         return await _finish(kernel, result)
@@ -2473,10 +2498,13 @@ async def _run_inject(
         stages=stages,
     )
 
+    _stage_trace(notes, "I6", f"tag_in_db={notes.get('tag_in_db')} tag_in_page={notes.get('tag_in_page')} executable={notes.get('executable')}", verdict)
+
     # ---- I0.5 extra constraints: the row is stored but the page filters it ----
     rounds = 0
     while verdict == "WRITTEN_NOT_VISIBLE" and rounds < 3:
         rounds += 1
+        _stage_trace(notes, "I0.5", f"round {rounds}: deriving extra constraints", verdict)
         found, failure = await _stage_i0_5_constraints(
             kernel=kernel,
             case_id=result.case_id,
@@ -2488,7 +2516,9 @@ async def _run_inject(
             stages=stages,
         )
         if failure or not found:
+            _stage_trace(notes, "I0.5", "no extra constraint", failure or "none found")
             break
+        _stage_trace(notes, "I0.5", f"found {len(found)} constraints: " + "; ".join(item["constraint"] for item in found))
         request_params: dict[str, str] = {}
         sql_items: list[dict[str, str]] = []
         for item in found:
