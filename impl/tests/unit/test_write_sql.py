@@ -13,8 +13,8 @@ class FakeModel:
         self.reply = reply
         self.prompts: list[str] = []
 
-    async def complete_json(self, prompt: str, payload: object) -> dict[str, object]:
-        self.prompts.append(prompt)
+    async def complete_json(self, system: str, user: str) -> dict[str, object]:
+        self.prompts.append(user)
         return self.reply
 
 

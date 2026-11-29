@@ -317,7 +317,7 @@ async def plan_write_sql(
             error=feedback,
             pk=pk,
         )
-        reply = await model.complete_json(WRITE_PROMPT + "\n" + prompt, {})
+        reply = await model.complete_json(WRITE_PROMPT, prompt)
         detail = ""
         if not (isinstance(reply, dict) and reply.get("sql")):
             reply, detail = await _raw_json(model, WRITE_PROMPT, prompt)
