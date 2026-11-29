@@ -31,7 +31,7 @@ from tia.cap.db_diff import write_statements
 from tia.cap.delivery import Delivery, DeliveryAttempt, deliver
 from tia.cap.domscan import Document, echo_snapshot, parse
 from tia.cap.entry import entry_field
-from tia.cap.evidence import evidence_text
+from tia.cap.evidence import all_rows, evidence_text, payload_rows
 from tia.cap.extra_constraints import derive_constraints
 from tia.cap.forms import FormField, PageForm, find_form, forms_from_document
 from tia.cap.locks import TableLocks
@@ -1373,6 +1373,11 @@ async def _stage_i6_accept(
         read_targets: list[dict[str, Any]] = []
         if read_file and read_line:
             read_targets.append({"file": read_file, "line": read_line})
+        for node in (raw_slice.get("nodes") or [])[:4]:
+            if isinstance(node, dict) and node.get("file") and node.get("line"):
+                item = {"file": str(node["file"]), "line": int(node["line"])}
+                if item not in read_targets:
+                    read_targets.append(item)
         for extra in notes.get("read_probe_targets") or []:
             if isinstance(extra, dict) and extra.get("file") and extra not in read_targets:
                 read_targets.append(
@@ -1418,13 +1423,15 @@ async def _stage_i6_accept(
                         # Keep the one request I6 made, with its probe output, so
                         # I0.5 reads the failure as it happened instead of asking
                         # the page again.
+                        queries = probe_page.get("queries") or []
                         notes["i6_probe"] = {
                             "url": verify_url,
                             "method": entry_method,
                             "params": dict(values),
                             "status": fetched.get("status"),
-                            "queries": probe_page.get("queries") or [],
+                            "queries": queries,
                             "by_target": probe_page.get("by_target"),
+                            "tag_rows": payload_rows(all_rows(queries), tag),
                         }
                     except ToolCallError as exc:
                         notes.setdefault("read_probe_errors", []).append(

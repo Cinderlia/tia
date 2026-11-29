@@ -134,9 +134,7 @@ def _clean(value: Any, limit: int = 200) -> str:
     return " ".join(str(value or "").split())[:limit]
 
 
-def accept_constraints(
-    reply: Any, read_slice: Any = None
-) -> list[dict[str, str]]:
+def accept_constraints(reply: Any) -> list[dict[str, str]]:
     """Validate the model's constraint list; drop what cannot be executed."""
     if not isinstance(reply, dict):
         return []
@@ -168,11 +166,8 @@ def accept_constraints(
             row.update({"table": table, "column": column, "wanted": wanted})
             row["action"] = _clean(item.get("action"))
             point = _clean(item.get("read_point"), 200)
-            allowed = _lines(read_slice) if read_slice is not None else set()
-            if point:
-                match = re.fullmatch(r"(.+):(\d+)", point)
-                if match and (not allowed or (match.group(1), int(match.group(2))) in allowed):
-                    row["read_point"] = point
+            if re.fullmatch(r"(.+):(\d+)", point):
+                row["read_point"] = point
         accepted.append(row)
         if len(accepted) >= MAX_CONSTRAINTS:
             break
@@ -209,4 +204,4 @@ async def derive_constraints(
         )
     except Exception:  # pragma: no cover - the model layer already logs failures
         return []
-    return accept_constraints(reply, read_slice)
+    return accept_constraints(reply)
