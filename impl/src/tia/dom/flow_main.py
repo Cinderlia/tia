@@ -602,32 +602,57 @@ async def run_flow_queue(
                 flow=flow,
             )
             failure = classify_inject(inject)
-            if failure is not None:
-                # A failed final check is not a reason to restart the flow:
-                # trigger proved the read path and pairing produced the write
-                # slice, so only the stage the cause points at (and the stages
-                # that depend on it) is replayed once, with the failure detail.
+            if failure is not None and failure.agent != "inject":
+                # The cause sits in another agent.  Cross-agent rollback is a
+                # human decision: record who/where/why with the evidence and do
+                # not retry anything here.
+                notes["rollback_decision"] = failure.decision()
+                notes["rollback"] = {
+                    "target": failure.stage,
+                    "agent": failure.agent,
+                    "rerun": [],
+                    "reason": failure.reason,
+                    "attempt": 0,
+                    "detail": failure.feedback(),
+                    "shape_hint": failure.shape_hint,
+                    "verdict": inject.verdict,
+                    "decision_needed": True,
+                }
+                if hasattr(result, "stop_reason") and not result.stop_reason:
+                    result.stop_reason = "NEEDS_DECISION"
+            elif failure is not None:
+                # The cause is inside the injection agent.  The stage tokens are
+                # the design's I0..I7; only the end of that chain is executable
+                # here, so the closure runs the injection once, with the failure
+                # detail as the feedback of the selected stage.
                 stage_ctx: dict[str, Any] = {
-                    "feedback": failure.detail or failure.reason,
+                    "feedback": failure.feedback(),
                     "shape_hint": failure.shape_hint,
                 }
-
                 stages = [
-                    Stage("trigger", (), None),
-                    Stage("pair", ("trigger",), None),
-                    Stage("inject", ("pair",), _stage_inject),
+                    Stage("I0", (), None),
+                    Stage("I1", ("I0",), None),
+                    Stage("I2", ("I1",), None),
+                    Stage("I3", ("I2",), None),
+                    Stage("I4", ("I3",), None),
+                    Stage("I5", ("I4",), None),
+                    Stage("I5.5", ("I5",), None),
+                    Stage("I6", ("I5.5",), None),
+                    Stage("I7", ("I6",), _stage_inject),
                 ]
                 done = await rollback(
                     stages, stage_ctx, failure.stage, reason=failure.reason
                 )
                 notes["rollback"] = {
                     "target": done.target,
+                    "agent": failure.agent,
                     "rerun": done.rerun,
                     "reason": done.reason,
                     "attempt": done.attempt,
-                    "detail": failure.detail,
+                    "detail": failure.feedback(),
                     "shape_hint": failure.shape_hint,
                     "verdict": inject.verdict,
+                    "handoff": False,
                 }
             verdict = inject.verdict
             case_id = inject.case_id

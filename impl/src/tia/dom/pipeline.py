@@ -35,7 +35,7 @@ from tia.dom.inject import run_inject
 from tia.dom.lanes import publish_pairing, start_workers
 from tia.dom.main import seed_queue
 from tia.dom.pairing_agent import PairingConfig, build_pairing_queue, respond
-from tia.dom.rollback import classify_direct, classify_trigger
+from tia.dom.rollback import classify_direct, classify_trigger, escalate
 from tia.dom.trigger import normalize_slice, run_trigger
 from tia.inf.findings import finding_db_only, finding_first_order
 from tia.inf.queue_probe import QUEUE_LOG_ENV, QueueProbe
@@ -560,6 +560,7 @@ async def _run_second_order_round(
             if retried is not None:
                 rollback_note = {
                     "target": failure.stage,
+                    "agent": failure.agent,
                     "reason": failure.reason,
                     "attempt": 1,
                     "shape_hint": failure.shape_hint,
@@ -567,6 +568,11 @@ async def _run_second_order_round(
                     "retry_verdict": retried.verdict,
                     "feedback": failure.feedback(),
                 }
+                if retried.verdict == trigger.verdict:
+                    # Doc §6.2: the same verdict twice forces a stage change.
+                    forced = escalate(failure, trigger.verdict)
+                    rollback_note["escalated_to"] = f"{forced.agent} {forced.stage}"
+                    rollback_note["give_up"] = forced.give_up or True
                 retried.notes["rollback"] = rollback_note
                 trigger = retried
     if not _settle_slice(store, leased, trigger.verdict, case_id=trigger.case_id):
@@ -1119,6 +1125,7 @@ async def _run_first_order_round(
             if retried is not None:
                 rollback_note = {
                     "target": failure.stage,
+                    "agent": failure.agent,
                     "reason": failure.reason,
                     "attempt": 1,
                     "shape_hint": failure.shape_hint,
@@ -1126,6 +1133,8 @@ async def _run_first_order_round(
                     "retry_verdict": retried.verdict,
                     "feedback": failure.feedback(),
                 }
+                if retried.verdict == direct.verdict:
+                    rollback_note["give_up"] = True
                 retried.notes["rollback"] = rollback_note
                 direct = retried
     if not _settle_slice(store, leased, direct.verdict, case_id=direct.case_id):

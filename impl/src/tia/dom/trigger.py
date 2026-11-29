@@ -766,6 +766,368 @@ async def _sweep_tagged_rows(state: dict[str, Any] | None) -> None:
         )
 
 
+@dataclass(slots=True)
+class _TriggerState:
+    """State handed from one trigger stage to the next (P0..P6).
+
+    Each stage is its own function with its own model call; this object is the
+    only thing they share, so a stage can be rerun without redoing the others.
+    """
+
+    kernel: Kernel
+    notes: dict[str, Any]
+    stages: list[StageRecord]
+    slice_doc: dict[str, Any]
+    sink: dict[str, Any]
+    sink_file: str
+    sink_line: int
+    params: list[str]
+    base_url: str
+    site_root: str
+    flow: dict[str, Any] | None = None
+    case: dict[str, Any] | None = None
+    case_id: str = ""
+    source_text: str = ""
+    inference_text: str = ""
+    read_lines: list[dict[str, Any]] = field(default_factory=list)
+    read_location: Any = None
+    read_url: str = ""
+    page: dict[str, Any] = field(default_factory=dict)
+    status: int = 0
+    body: str = ""
+    storage: dict[str, Any] = field(default_factory=dict)
+    read_evidence: dict[str, Any] = field(default_factory=dict)
+    table: str = ""
+    columns: list[str] = field(default_factory=list)
+    observed: list[str] = field(default_factory=list)
+    table_meta: dict[str, Any] = field(default_factory=dict)
+
+
+async def _early(state: _TriggerState, verdict: str) -> TriggerResult:
+    """Stop the case at the current stage with a factual verdict."""
+    return TriggerResult(
+        case_id=state.case_id,
+        verdict=verdict,
+        residue=None,
+        report=await state.kernel.report(),
+        stages=state.stages,
+        notes=state.notes,
+        trace=state.kernel.trace,
+    )
+
+
+async def _stage_p0_open(state: _TriggerState) -> TriggerResult | None:
+    """P0 Create case (doc §4 P0)."""
+    opened = await state.kernel.call(
+        "case_open", {"slice": state.slice_doc, "agent": "trigger", "write_targets": []}
+    )
+    state.case_id = str(opened["case_id"])
+    state.kernel.case_id = state.case_id
+    if state.case is not None:
+        state.case["case_id"] = state.case_id
+    state.stages.append(StageRecord("P0", True, f"case_id={state.case_id}"))
+    return None
+
+
+async def _stage_p1_locate(state: _TriggerState) -> TriggerResult | None:
+    """P1 Locate read points and entry: source window, then the model names the page."""
+    kernel = state.kernel
+    source = await kernel.call(
+        "source_read", {"file": state.sink_file, "around": {"line": state.sink_line, "n": 40}}
+    )
+    state.source_text = "\n".join(str(line["text"]) for line in source["lines"])
+    state.notes["source_sha256"] = source["sha256"]
+    node_windows = await _node_windows(kernel, state.slice_doc, state.sink_file)
+    state.inference_text = "\n".join(
+        [state.source_text]
+        + [
+            "\n".join(str(line["text"]) for line in window["lines"])
+            for window in node_windows
+        ]
+    )
+    # The target table belongs to P2b: this stage only locates the read points
+    # and the entry, and a slice without a table yet is not a failed slice.
+    post_vars = sorted(set(_POST_VAR_RE.findall(state.source_text))) or state.params
+    read_lines = [line for line in source["lines"] if isinstance(line, dict)]
+    for window in node_windows:
+        read_lines.extend(line for line in window["lines"] if isinstance(line, dict))
+    state.read_lines = read_lines
+    # The page is a decision, not a path transformation: the model reads the
+    # slice, the source window and any flow hint, then names the page and its
+    # parameters.  This is the P1 model call and it is the only one here.
+    state.read_location = await locate_page(
+        LlmClient.from_env(),
+        role="read",
+        base_url=state.base_url,
+        sink_file=state.sink_file,
+        sink_line=state.sink_line,
+        sink_code=str(state.sink.get("code") or ""),
+        source_window=state.inference_text,
+        page_hint=str((state.flow or {}).get("read_url") or ""),
+    )
+    state.read_url = state.read_location.url if state.read_location else state.base_url
+    state.notes.update({"post_vars": post_vars, "read_url": state.read_url})
+    if state.read_location is not None:
+        state.notes["read_location"] = state.read_location.to_dict()
+    state.stages.append(StageRecord("P1", True, f"read_url={state.read_url}"))
+    return None
+
+
+async def _stage_p2_page(state: _TriggerState) -> TriggerResult | None:
+    """P2 Read point reachable: load the page, relocating it with the failure text."""
+    kernel = state.kernel
+    read_url = state.read_url
+    page_attempts = 0
+    while True:
+        try:
+            state.page = await kernel.call(
+                "http_request",
+                {
+                    "method": "GET",
+                    "url": read_url,
+                    "params": dict(state.read_location.params) if state.read_location else {},
+                },
+            )
+        except (ToolCallError, ToolError) as exc:
+            state.page = {"status": 599, "body": "", "error": f"{exc.code.value}: {exc.message}"}
+        status = int(state.page.get("status", 0))
+        body = str(state.page.get("body", ""))
+        if status < 400 and body:
+            break
+        page_attempts += 1
+        if page_attempts > 2:
+            break
+        feedback_text = page_feedback(
+            url=read_url,
+            status=status,
+            body=body,
+            sink_file=state.sink_file,
+            problem=str(state.page.get("error") or "The page did not load."),
+        )
+        relocated = await locate_page(
+            LlmClient.from_env(),
+            role="read",
+            base_url=state.base_url,
+            sink_file=state.sink_file,
+            sink_line=state.sink_line,
+            sink_code=str(state.sink.get("code") or ""),
+            source_window=state.inference_text,
+            page_hint=(state.read_location.why if state.read_location else ""),
+            feedback=feedback_text,
+        )
+        if relocated is None or relocated.url == read_url:
+            break
+        read_url = relocated.url
+        state.read_location = relocated
+        state.notes["read_url"] = read_url
+        state.notes["read_location"] = relocated.to_dict()
+    state.read_url = read_url
+    state.base_url = read_url
+    state.notes["base_url"] = read_url
+    form_action = _FORM_ACTION_RE.search(body)
+    form_method = _FORM_METHOD_RE.search(body)
+    form_fields = sorted(set(_INPUT_NAME_RE.findall(body)))
+    state.status, state.body = status, body
+    state.notes.update(
+        {
+            "page_status": status,
+            "form_action": form_action.group(1) if form_action else None,
+            "form_method": form_method.group(1).upper() if form_method else None,
+            "form_fields": form_fields,
+        }
+    )
+    if status >= 400:
+        state.stages.append(StageRecord("P2", False, f"Page returned {status}"))
+        return await _early(state, "READ_EMPTY")
+    state.stages.append(StageRecord("P2", True, f"HTTP {status}, form fields {form_fields}"))
+    return None
+
+
+async def _stage_p2b_storage(state: _TriggerState) -> TriggerResult | None:
+    """P2b Resolve the storage from the executed SQL (never from a source guess)."""
+    kernel = state.kernel
+    storage_attempts = 0
+    while True:
+        state.storage = await _resolve_storage(
+            kernel,
+            case_id=state.case_id,
+            base_url=state.read_url,
+            sink_file=state.sink_file,
+            sink_line=state.sink_line,
+            sink_code=str(state.sink.get("code") or ""),
+            read_lines=state.read_lines,
+            inference_text=state.inference_text,
+            params=state.params,
+            flow=state.flow,
+            notes=state.notes,
+        )
+        table = str(state.storage.get("table") or "")
+        if table:
+            break
+        storage_attempts += 1
+        if storage_attempts > 2:
+            break
+        executed = [
+            f"{item.get('file')}:{item.get('line')} {str(item.get('text') or '')[:80]}"
+            for item in (state.storage.get("read_evidence") or {}).get("executed") or []
+        ][:10]
+        feedback_text = page_feedback(
+            url=state.read_url,
+            status=state.status,
+            body="",
+            sink_file=state.sink_file,
+            trace="\n".join(executed),
+            problem="The page ran no statement that names the database storage behind this sink.",
+        )
+        relocated = await locate_page(
+            LlmClient.from_env(),
+            role="read",
+            base_url=state.site_root,
+            sink_file=state.sink_file,
+            sink_line=state.sink_line,
+            sink_code=str(state.sink.get("code") or ""),
+            source_window=state.inference_text,
+            page_hint=(state.read_location.why if state.read_location else ""),
+            feedback=feedback_text,
+        )
+        if relocated is None or relocated.url == state.read_url:
+            break
+        state.read_url = relocated.url
+        state.read_location = relocated
+        state.base_url = state.read_url
+        state.notes["read_url"] = state.read_url
+        state.notes["read_location"] = relocated.to_dict()
+        try:
+            state.page = await kernel.call(
+                "http_request",
+                {"method": "GET", "url": state.read_url, "params": dict(relocated.params)},
+            )
+        except (ToolCallError, ToolError) as exc:
+            state.notes["relocated_page_error"] = f"{exc.code.value}: {exc.message}"
+            state.status = 0
+        else:
+            state.status = int(state.page.get("status", 0))
+            state.notes["page_status"] = state.status
+    state.columns = [str(column) for column in state.storage.get("columns") or []]
+    state.read_evidence = dict(state.storage.get("read_evidence") or {})
+    state.observed = [str(name) for name in state.storage.get("observed_tables") or []]
+    table = str(state.storage.get("table") or "")
+    if not table:
+        state.stages.append(
+            StageRecord("P2b", False, "READ_PATH_NOT_PROVEN: no executed statement names the storage")
+        )
+        return await _early(state, "READ_PATH_NOT_PROVEN")
+    state.table = table
+    if table not in state.observed:
+        state.observed.insert(0, table)
+    state.notes.update(
+        {
+            "table": table,
+            "columns": state.columns,
+            "read_line": _read_line(state.read_lines, table),
+            "observed_tables": state.observed,
+        }
+    )
+    targets = [{"table": name, "mode": "observed"} for name in state.observed]
+    kernel.set_write_targets(targets)
+    await kernel.call(
+        "case_note", {"case_id": state.case_id, "key": "write_targets", "value": targets}
+    )
+    state.stages.append(
+        StageRecord(
+            "P2b", True, f"table={table} columns={state.columns} observed={len(targets)}"
+        )
+    )
+    return None
+
+
+async def _stage_p3_schema(state: _TriggerState) -> TriggerResult | None:
+    """P3 Read the schema when it is reachable (never a precondition for writing)."""
+    kernel = state.kernel
+    state.table_meta = {"columns": [], "primary_key": []}
+    try:
+        schema = await kernel.call("db_schema", {"table": state.table})
+        state.table_meta = dict(schema["tables"][0])
+    except (ToolCallError, ToolError) as exc:
+        state.notes["schema_error"] = f"{exc.code.value}: {exc.message}"
+    state.notes["table_meta"] = {
+        "columns": [c["name"] for c in state.table_meta.get("columns") or []],
+        "primary_key": state.table_meta.get("primary_key", []),
+    }
+    state.stages.append(
+        StageRecord(
+            "P3",
+            True,
+            f"Table {state.table} has {len(state.notes['table_meta']['columns'])} known columns",
+        )
+    )
+    return None
+
+
+async def _stage_p5_read_request(
+    state: _TriggerState, variants: list[EntryCandidate]
+) -> list[EntryCandidate]:
+    """P5 read request: the model picks how the read page is opened.
+
+    The payload and the tag never appear here: this stage decides which page
+    state is read (parameters, session, order), not what is written.
+    """
+    planned = await plan_request(
+        client=LlmClient.from_env(),
+        goal="open this page so the row that carries the tag is selected and rendered",
+        page_url=state.read_url,
+        forms=[
+            PageForm(
+                action=state.read_url,
+                method=(state.read_location.method if state.read_location else "GET").lower(),
+                fields=[
+                    FormField(name=name, type="text")
+                    for name in state.notes.get("form_fields") or []
+                ],
+            )
+        ],
+        source_text=state.source_text,
+        payload="",
+        tag="",
+        hint=(
+            "the payload was just written; choose the navigation parameters "
+            "that make this page query and render rows (never a payload value)"
+        ),
+        fallback_fields=variants[0].values if variants else {},
+        fallback_method=(state.read_location.method if state.read_location else "GET").upper(),
+    )
+    if planned is None or not planned.values:
+        return variants
+    state.notes["read_request_plan"] = {
+        "source": planned.source,
+        "method": planned.method,
+        "values": planned.values,
+        "reason": planned.reason,
+    }
+    return [
+        EntryCandidate(
+            method=planned.method,
+            values=planned.values,
+            confidence=90 if planned.source == "llm" else 60,
+            basis={"plan": planned.source},
+        )
+    ] + [c for c in variants if (c.method, c.values) != (planned.method, planned.values)]
+
+
+async def _stage_p6_cleanup(state: _TriggerState) -> int | None:
+    """P6 Rollback: undo this case's changes and measure what is left."""
+    kernel, notes = state.kernel, state.notes
+    residue: int | None = None
+    try:
+        undo = await kernel.call("db_undo", {"case_id": state.case_id})
+        residue = int(undo.get("residue", -1))
+        notes["undo"] = undo.get("reverted")
+    except ToolCallError as exc:
+        notes["undo_error"] = f"{exc.code.value}: {exc.message}"
+    state.stages.append(StageRecord("P6", residue == 0, f"residue={residue}"))
+    return residue
+
+
 async def _run_trigger(
     raw_slice: dict[str, Any],
     *,
@@ -823,228 +1185,44 @@ async def _run_trigger(
     # The origin never changes; a located page may.
     site_root = base_url
 
-    # P0 Create case ------------------------------------------------------------
-    opened = await kernel.call("case_open", {"slice": slice_doc, "agent": "trigger", "write_targets": []})
-    case_id = str(opened["case_id"])
-    kernel.case_id = case_id
-    if case is not None:
-        case["case_id"] = case_id
-    kernel.slice_id = slice_id
-    stages.append(StageRecord("P0", True, f"case_id={case_id}"))
-
-    # P1 Locate read points and entry ---------------------------------------------------
-    source = await kernel.call("source_read", {"file": sink_file, "around": {"line": sink_line, "n": 40}})
-    source_text = "\n".join(str(line["text"]) for line in source["lines"])
-    notes["source_sha256"] = source["sha256"]
-    node_windows = await _node_windows(kernel, slice_doc, sink_file)
-    inference_text = "\n".join(
-        [source_text]
-        + [
-            "\n".join(str(line["text"]) for line in window["lines"])
-            for window in node_windows
-        ]
-    )
-    # The target table belongs to P2b: this stage only locates the read points
-    # and the entry, and a slice without a table yet is not a failed slice.
-    post_vars = sorted(set(_POST_VAR_RE.findall(source_text))) or params
-    read_lines = [line for line in source["lines"] if isinstance(line, dict)]
-    for window in node_windows:
-        read_lines.extend(line for line in window["lines"] if isinstance(line, dict))
-    # The page is a decision, not a path transformation: the model reads the slice,
-    # the source window and any flow hint, then names the page and its parameters.
-    read_location = await locate_page(
-        LlmClient.from_env(),
-        role="read",
-        base_url=base_url,
+    # P0..P2b: each stage is its own function with its own model call ----------
+    state = _TriggerState(
+        kernel=kernel,
+        notes=notes,
+        stages=stages,
+        slice_doc=slice_doc,
+        sink=sink,
         sink_file=sink_file,
         sink_line=sink_line,
-        sink_code=str(sink.get("code") or ""),
-        source_window=inference_text,
-        page_hint=str((flow or {}).get("read_url") or ""),
+        params=params,
+        base_url=base_url,
+        site_root=site_root,
+        flow=flow,
+        case=case,
     )
-    read_url = read_location.url if read_location else base_url
-    notes.update({"post_vars": post_vars, "read_url": read_url})
-    if read_location is not None:
-        notes["read_location"] = read_location.to_dict()
-    stages.append(StageRecord("P1", True, f"read_url={read_url}"))
-
-    # P2 Read point reachable ------------------------------------------------
-    # A page that failed to load (or that the model now knows was wrong) is
-    # re-located with the failure text, at most twice.
-    page: dict[str, Any] = {}
-    page_attempts = 0
-    while True:
-        try:
-            page = await kernel.call(
-                "http_request",
-                {
-                    "method": "GET",
-                    "url": read_url,
-                    "params": dict(read_location.params) if read_location else {},
-                },
-            )
-        except (ToolCallError, ToolError) as exc:
-            page = {"status": 599, "body": "", "error": f"{exc.code.value}: {exc.message}"}
-        status = int(page.get("status", 0))
-        body = str(page.get("body", ""))
-        if status < 400 and body:
-            break
-        page_attempts += 1
-        if page_attempts > 2:
-            break
-        feedback_text = page_feedback(
-            url=read_url,
-            status=status,
-            body=body,
-            sink_file=sink_file,
-            problem=str(page.get("error") or "The page did not load."),
-        )
-        relocated = await locate_page(
-            LlmClient.from_env(),
-            role="read",
-            base_url=base_url,
-            sink_file=sink_file,
-            sink_line=sink_line,
-            sink_code=str(sink.get("code") or ""),
-            source_window=inference_text,
-            page_hint=(read_location.why if read_location else ""),
-            feedback=feedback_text,
-        )
-        if relocated is None or relocated.url == read_url:
-            break
-        read_url = relocated.url
-        read_location = relocated
-        notes["read_url"] = read_url
-        notes["read_location"] = relocated.to_dict()
-    base_url = read_url
-    notes["base_url"] = read_url
-    form_action = _FORM_ACTION_RE.search(body)
-    form_method = _FORM_METHOD_RE.search(body)
-    form_fields = sorted(set(_INPUT_NAME_RE.findall(body)))
-    notes.update(
-        {
-            "page_status": status,
-            "form_action": form_action.group(1) if form_action else None,
-            "form_method": form_method.group(1).upper() if form_method else None,
-            "form_fields": form_fields,
-        }
-    )
-    if status >= 400:
-        stages.append(StageRecord("P2", False, f"Page returned {status}"))
-        return done(TriggerResult(case_id=case_id, verdict="READ_EMPTY", residue=None,
-                                  report=await kernel.report(), stages=stages, notes=notes,
-                                  trace=kernel.trace))
-    stages.append(StageRecord("P2", True, f"HTTP {status}, form fields {form_fields}"))
-
-    # P2b Resolve the storage from the executed SQL -----------------------------
-    # The table is a fact of the read path (result metadata / executed statement),
-    # never a guess from the sink's source window. A page that executed no query
-    # is fed back to the page locator: the URL may simply be the wrong page.
-    storage: dict[str, Any] = {}
-    storage_attempts = 0
-    while True:
-        storage = await _resolve_storage(
-            kernel,
-            case_id=case_id,
-            base_url=read_url,
-            sink_file=sink_file,
-            sink_line=sink_line,
-            sink_code=str(sink.get("code") or ""),
-            read_lines=read_lines,
-            inference_text=inference_text,
-            params=params,
-            flow=flow,
-            notes=notes,
-        )
-        table = str(storage.get("table") or "")
-        if table:
-            break
-        storage_attempts += 1
-        if storage_attempts > 2:
-            break
-        executed = [
-            f"{item.get('file')}:{item.get('line')} {str(item.get('text') or '')[:80]}"
-            for item in (storage.get("read_evidence") or {}).get("executed") or []
-        ][:10]
-        feedback_text = page_feedback(
-            url=read_url,
-            status=status,
-            body="",
-            sink_file=sink_file,
-            trace="\n".join(executed),
-            problem="The page ran no statement that names the database storage behind this sink.",
-        )
-        relocated = await locate_page(
-            LlmClient.from_env(),
-            role="read",
-            base_url=site_root,
-            sink_file=sink_file,
-            sink_line=sink_line,
-            sink_code=str(sink.get("code") or ""),
-            source_window=inference_text,
-            page_hint=(read_location.why if read_location else ""),
-            feedback=feedback_text,
-        )
-        if relocated is None or relocated.url == read_url:
-            break
-        read_url = relocated.url
-        read_location = relocated
-        base_url = read_url
-        notes["read_url"] = read_url
-        notes["read_location"] = relocated.to_dict()
-        try:
-            page = await kernel.call(
-                "http_request",
-                {"method": "GET", "url": read_url, "params": dict(read_location.params)},
-            )
-        except (ToolCallError, ToolError) as exc:
-            notes["relocated_page_error"] = f"{exc.code.value}: {exc.message}"
-            status = 0
-        else:
-            status = int(page.get("status", 0))
-            notes["page_status"] = status
-    columns = [str(column) for column in storage.get("columns") or []]
-    read_evidence = dict(storage.get("read_evidence") or {})
-    observed = [str(name) for name in storage.get("observed_tables") or []]
-    if not table:
-        stages.append(
-            StageRecord("P2b", False, "READ_PATH_NOT_PROVEN: no executed statement names the storage")
-        )
-        return done(TriggerResult(case_id=case_id, verdict="READ_PATH_NOT_PROVEN", residue=None,
-                                  report=await kernel.report(), stages=stages, notes=notes,
-                                  trace=kernel.trace))
-    if table not in observed:
-        observed.insert(0, table)
+    kernel.slice_id = slice_id
+    for stage_fn in (_stage_p0_open, _stage_p1_locate, _stage_p2_page, _stage_p2b_storage):
+        early = await stage_fn(state)
+        if early is not None:
+            return done(early)
+    case_id = state.case_id
+    source_text = state.source_text
+    read_lines = state.read_lines
+    read_location = state.read_location
+    base_url = state.base_url
+    body = state.body
+    table = state.table
+    columns = state.columns
+    read_evidence = state.read_evidence
     read_line = _read_line(read_lines, table)
-    notes.update(
-        {
-            "table": table,
-            "columns": columns,
-            "read_line": read_line,
-            "observed_tables": observed,
-        }
-    )
-    targets = [{"table": name, "mode": "observed"} for name in observed]
-    kernel.set_write_targets(targets)
-    await kernel.call("case_note", {"case_id": case_id, "key": "write_targets", "value": targets})
-    stages.append(StageRecord("P2b", True, f"table={table} columns={columns} observed={len(targets)}"))
 
-    # P3 Read the schema when it is reachable -----------------------------------
-    # The model writes the statement itself; a failing statement is repaired with
-    # the database error plus this schema, so the first attempt needs no schema.
-    table_meta: dict[str, Any] = {"columns": [], "primary_key": []}
-    try:
-        schema = await kernel.call("db_schema", {"table": table})
-        table_meta = dict(schema["tables"][0])
-    except (ToolCallError, ToolError) as exc:
-        notes["schema_error"] = f"{exc.code.value}: {exc.message}"
-    notes["table_meta"] = {
-        "columns": [c["name"] for c in table_meta.get("columns") or []],
-        "primary_key": table_meta.get("primary_key", []),
-    }
-    stages.append(
-        StageRecord("P3", True, f"Table {table} has {len(notes['table_meta']['columns'])} known columns")
-    )
+    # P3 Read the schema when it is reachable, and only when it is needed --------
+    state.table = table
+    state.columns = columns
+    early = await _stage_p3_schema(state)
+    if early is not None:
+        return done(early)
+    table_meta = state.table_meta
 
     # P4 Craft payload candidates from the sink context and write them --------
     tag = _tag()
@@ -1327,46 +1505,7 @@ async def _run_trigger(
                     basis={"page": "no located parameters"},
                 )
             )
-        planned = await plan_request(
-            client=LlmClient.from_env(),
-            goal="open this page so the row that carries the tag is selected and rendered",
-            page_url=read_url,
-            forms=[
-                PageForm(
-                    action=read_url,
-                    method=(read_location.method if read_location else "GET").lower(),
-                    fields=[
-                        FormField(name=name, type="text")
-                        for name in notes.get("form_fields") or []
-                    ],
-                )
-            ],
-            source_text=source_text,
-            payload="",
-            tag="",
-            hint=(
-                "the payload was just written; choose the navigation parameters "
-                "that make this page query and render rows (never a payload value)"
-            ),
-            fallback_fields=variants[0].values if variants else {},
-            fallback_method=(read_location.method if read_location else "GET").upper(),
-        )
-        if planned is not None and planned.values:
-            plan_note = {
-                "source": planned.source,
-                "method": planned.method,
-                "values": planned.values,
-                "reason": planned.reason,
-            }
-            notes["read_request_plan"] = plan_note
-            variants = [
-                EntryCandidate(
-                    method=planned.method,
-                    values=planned.values,
-                    confidence=90 if planned.source == "llm" else 60,
-                    basis={"plan": planned.source},
-                )
-            ] + [c for c in variants if (c.method, c.values) != (planned.method, planned.values)]
+        variants = await _stage_p5_read_request(state, variants)
         if variants and entry_request is None:
             entry_request = (variants[0].method, variants[0].values)
         if read_line is not None:
@@ -1732,15 +1871,11 @@ async def _run_trigger(
 
     # P6 Rollback + report ------------------------------------------------------
     residue: int | None = None
+    state.case_id = case_id
     try:
-        undo = await kernel.call("db_undo", {"case_id": case_id})
-        residue = int(undo.get("residue", -1))
-        notes["undo"] = undo.get("reverted")
-    except ToolCallError as exc:
-        notes["undo_error"] = f"{exc.code.value}: {exc.message}"
+        residue = await _stage_p6_cleanup(state)
     finally:
         await release_lock()
-    stages.append(StageRecord("P6", residue == 0, f"residue={residue}"))
 
     rt.store.set_case_verdict(case_id, str(verdict), ceiling="EXECUTABLE")
     rt.store.merge_case_notes(case_id, notes)

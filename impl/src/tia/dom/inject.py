@@ -406,6 +406,331 @@ async def _count_tagged_rows(kernel: Any, table: str, tag: str, *, max_columns: 
         return 0
 
 
+async def _stage_i0_baseline(
+    *,
+    kernel: Kernel,
+    base_url: str,
+    tag: str,
+    raw_slice: dict[str, Any],
+    sink: str,
+    sink_file: str,
+    sink_line: int,
+    stages: list[StageRecord],
+) -> tuple[str, str]:
+    """I0 Baseline: open the case and assert the page has no tag yet.
+
+    Returns ``(case_id, failed_verdict)``; the verdict is empty when the baseline
+    is clean.  A dirty baseline is a fact, not a retry.
+    """
+
+    def stage(name: str, ok: bool, note: str) -> None:
+        stages.append(StageRecord(stage=name, ok=ok, note=note))
+
+    async def call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        data = await kernel.call(tool, arguments)
+        return data if isinstance(data, dict) else {}
+
+    try:
+        case = await call(
+            "case_open",
+            {
+                "agent": "inject",
+                "slice": {"sink": f"{sink_file}:{sink_line}  {sink}", "kind": raw_slice.get("kind", "SQL")},
+                "write_targets": [],
+            },
+        )
+    except ToolCallError as exc:
+        stage("I0", False, f"case_open failed: {exc}")
+        return "", "ENV_ERROR"
+    case_id = str(case.get("case_id", ""))
+    kernel.case_id = case_id
+    baseline = await call("verify_tag", {"url": base_url, "tag": tag})
+    if baseline.get("found"):
+        stage("I0", False, "BASELINE_DIRTY: tag already exists on page")
+        return case_id, "BASELINE_DIRTY"
+    stage("I0", True, f"baseline clean tag={tag}")
+    return case_id, ""
+
+
+async def _stage_i7_cleanup(
+    *,
+    kernel: Kernel,
+    state: dict[str, Any],
+    result: InjectResult,
+    cleanup: bool,
+    tag: str,
+    column: str,
+    stages: list[StageRecord],
+    notes: dict[str, Any],
+) -> None:
+    """I7 Cleanup: remove the rows this case generated and report the residue."""
+    state["column"] = column
+    if cleanup and state.get("pending"):
+        result.residue = await _cleanup_tagged_rows(kernel, state)
+        state["pending"] = result.residue != 0
+        notes["cleanup"] = {"residue": result.residue, "tag": tag}
+        stages.append(
+            StageRecord(
+                stage="I7",
+                ok=result.residue == 0,
+                note=f"cleanup tag={tag} residue={result.residue}",
+            )
+        )
+    else:
+        stages.append(StageRecord(stage="I7", ok=True, note="no data to clean"))
+
+
+async def _stage_i1_write_path(
+    *,
+    kernel: Kernel,
+    raw_slice: dict[str, Any],
+    sink: str,
+    sink_file: str,
+    sink_line: int,
+    params: list[str],
+    pair_hints: list[dict[str, Any]],
+    stages: list[StageRecord],
+    notes: dict[str, Any],
+) -> tuple[dict[str, Any] | None, list[str], str, str, dict[str, Any]]:
+    """I1 Write path symbolic: find the INSERT target of the write path.
+
+    Returns ``(target, params, failed_verdict)``; the verdict is empty when the
+    write path was found.
+    """
+
+    def stage(name: str, ok: bool, note: str) -> None:
+        stages.append(StageRecord(stage=name, ok=ok, note=note))
+
+    try:
+        source = await kernel.call(
+            "source_read",
+            {"file": sink_file, "line_from": max(1, sink_line - 40), "line_to": sink_line + 10},
+        )
+    except ToolCallError as exc:
+        stage("I1", False, f"source_read failed: {exc}")
+        return None, params, "PATH_UNREACHABLE", "", {}
+    source = source if isinstance(source, dict) else {}
+    text = "\n".join(str(item.get("text", "")) for item in source.get("lines") or [])
+    if not params:
+        # The trigger slice carries no source parameters; recover POST fields from the write path itself.
+        params = sorted(set(_POST_VAR_RE.findall(text)))
+        notes["params_from_source"] = params
+    target = _infer_target(text, str(raw_slice.get("sinkCode") or sink), params)
+    hint = _best_pair_hint(pair_hints)
+    inferred_table = str((target or {}).get("table") or "")
+    if hint is not None:
+        # The pairing prior names the storage the read path renders; the write
+        # path only has to be a form the application accepts. Prefer the read
+        # side's table/columns over whatever INSERT the source window shows first.
+        hint_columns = [str(item) for item in hint.get("columns") or []]
+        column = hint_columns[0] if hint_columns else str((target or {}).get("column") or "")
+        target = {
+            "table": str(hint["table"]),
+            "columns": hint_columns or ([column] if column else []),
+            "column": column,
+            "source": "pair_hint",
+        }
+        notes["pair"] = {
+            "pair_id": hint.get("pair_id"),
+            "confidence": hint.get("confidence"),
+            "side": hint.get("side"),
+            "table": hint.get("table"),
+            "columns": hint_columns,
+        }
+    if target is None:
+        stage("I1", False, "INSERT target table not found")
+        return None, params, "WRITE_NOT_REACHED", "", {}
+    notes["target"] = target
+    insert_line: int | None = None
+    if hint is None or inferred_table == str(target["table"]):
+        insert_line = _insert_line([item for item in source.get("lines") or [] if isinstance(item, dict)])
+        if insert_line is not None:
+            target["line"] = insert_line
+    kernel.set_write_targets([{"table": target["table"], "column": target["column"], "mode": "delete"}])
+    stage(
+        "I1",
+        True,
+        f"target={target['table']}.{target['column']} columns={target['columns']} line={insert_line}",
+    )
+    return target, params, "", text, source
+
+
+
+
+async def _stage_i3_payload(
+    *,
+    kernel: Kernel,
+    target: dict[str, Any],
+    payload_base: str,
+    tag: str,
+    payload_constraints: dict[str, Any] | None,
+    raw_slice: dict[str, Any],
+    learning: Any,
+    feedback: str,
+    shape_hint: str,
+    text: str,
+    notes: dict[str, Any],
+    stages: list[StageRecord],
+) -> tuple[str, dict[str, int | None], dict[str, str], Any, dict[str, Any]]:
+    """I3 Length budget: shape the payload for the column it will be written to."""
+
+    def stage(name: str, ok: bool, note: str) -> None:
+        stages.append(StageRecord(stage=name, ok=ok, note=note))
+
+    async def call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        data = await kernel.call(tool, arguments)
+        return data if isinstance(data, dict) else {}
+
+    # ---- I3 Length budget: pick the widest writable column that fits the payload ----
+    schema = await call("db_schema", {"table": target["table"]})
+    widths: dict[str, int | None] = {}
+    column_limits: dict[str, str] = {}
+    for table_item in schema.get("tables") or []:
+        if table_item.get("name") == target["table"]:
+            for column in table_item.get("columns") or []:
+                widths[str(column.get("name"))] = column.get("length")
+                column_limits[str(column.get("name"))] = (
+                    f"{column.get('type') or 'text'}({column.get('length') or '?'})"
+                )
+    constraints = dict(payload_constraints or {})
+    sink_class = sink_class_for(str(raw_slice.get("kind") or "Xss"))
+    learned_shape = preferred_payload_shape(learning, constraints.get("context_kind"))
+    if learned_shape:
+        payload = sink_class.render(learned_shape, tag)
+        notes["payload_shape"] = learned_shape
+        stage("I3", True, f"learned payload shape {learned_shape} for this site")
+    else:
+        payload = f"{payload_base}{tag}"
+    rebuilt = ""
+    if feedback or shape_hint:
+        # The previous payload was written and rendered, but did not execute:
+        # only its shape is wrong, so the model rebuilds it from the markup the
+        # read page actually produced.
+        budget_value = constraints.get("max_length") if constraints else None
+        rebuilt, rebuilt_why = await plan_payload(
+            LlmClient.from_env(),
+            sink_code=str(notes.get("read_sink_code") or text or ""),
+            context_kind=str(
+                (constraints or {}).get("context_kind") or notes.get("context_kind") or ""
+            ),
+            chain_html=chain_context(notes),
+            length_budget=budget_value if isinstance(budget_value, int) else None,
+            failure=feedback or str(notes.get("verify_feedback") or ""),
+            previous=str(payload),
+        )
+        if rebuilt:
+            payload = attach_tag(rebuilt, tag)
+            notes["payload_from_model"] = True
+            notes["payload_model_reason"] = rebuilt_why
+            stage("I3", True, "payload rebuilt from the rendered markup")
+    if shape_hint and not rebuilt:
+        # A previous attempt proved the write path and the read request; the
+        # only thing that failed is the shape the output context expects.
+        shaped = sink_class.render(shape_hint, tag)
+        if shaped and shaped != payload:
+            payload = shaped
+            notes["payload_shape"] = shape_hint
+            notes["payload_from_rollback"] = True
+            stage("I3", True, f"payload regenerated as {shape_hint} after a failed attempt")
+    if feedback:
+        notes["feedback"] = feedback
+    if constraints:
+        notes["payload_constraints"] = constraints
+        max_length = constraints.get("max_length")
+        overhead = len(tag)
+        if isinstance(max_length, int) and max_length > overhead and len(payload) > max_length:
+            keep = max_length - overhead
+            trimmed = payload_base[:keep]
+            payload = f"{trimmed}{tag}"
+            notes["payload_trimmed"] = {"max_length": max_length, "base_chars": len(trimmed)}
+            stage("I3", True, f"payload trimmed to {len(payload)} chars for column limit {max_length}")
+
+    return payload, widths, column_limits, sink_class, constraints
+
+
+async def _stage_i4_intersect(
+    *,
+    kernel: Kernel,
+    target: dict[str, Any],
+    tag: str,
+    candidates: list[str],
+    column_params: dict[str, str],
+    widths: dict[str, int | None],
+    payload: str,
+    forms: list[_Form],
+    source: dict[str, Any],
+    notes: dict[str, Any],
+    result: InjectResult,
+    stages: list[StageRecord],
+) -> dict[str, Any] | None:
+    """I4 Intersect: pick the field whose column fits, then lock the write set."""
+
+    def stage(name: str, ok: bool, note: str) -> None:
+        stages.append(StageRecord(stage=name, ok=ok, note=note))
+
+    fitting: list[tuple[int, str, str]] = []
+    param_columns = {parameter: column for column, parameter in column_params.items()}
+    for candidate in candidates:
+        column = param_columns.get(candidate) or (
+            candidate if candidate in target["columns"] else target["column"]
+        )
+        width = widths.get(column)
+        if width is None or len(payload) <= int(width):
+            fitting.append((int(width or 0), candidate, column))
+    if not fitting:
+        stage("I3", False, f"payload {len(payload)} exceeds every candidate column: {widths}")
+        result.verdict = "LENGTH_EXCEEDED"
+        return None
+    _, field_name, chosen_column = max(fitting)
+    form = next(f for f in forms if field_name in f.fields)
+    target["column"] = chosen_column
+    notes["entry"] = {"url": form.action, "method": form.method, "field": field_name, "fields": form.fields}
+    notes["payload"] = payload
+    links = parent_links(str(target.get("table") or ""))
+    parent_max = {
+        str(link["table"]): await max_key(kernel, str(link["table"]), str(link["parent_column"]))
+        for link in links
+    }
+    write_tables = [str(target.get("table") or "")]
+    write_tables += [str(link.get("table") or "") for link in links]
+    write_tables += _insert_tables(
+        [item for item in source.get("lines") or [] if isinstance(item, dict)]
+    )
+    snapshots = await key_snapshot(kernel, write_tables)
+    state: dict[str, Any] = {
+        "kernel": kernel,
+        "case_id": result.case_id,
+        "form": form,
+        "field_name": field_name,
+        "table": str(target.get("table") or ""),
+        "column": chosen_column,
+        "tag": tag,
+        "pending": False,
+        "parents": links,
+        "parent_max": parent_max,
+        "snapshots": snapshots,
+    }
+    _ACTIVE_CLEANUP.set(state)
+    # One writer/verifier per table; released when I7 (or the guard) finishes.
+    try:
+        locks = TableLocks(
+            get_runtime().store,
+            owner=result.case_id,
+            tables=[str(item) for item in write_tables if item],
+        )
+        await locks.acquire()
+        state["locks"] = locks
+    except ToolError as exc:
+        notes["lock_error"] = f"{exc.code.value}: {exc.message}"
+        state["locks"] = None
+    notes["_cleanup_needed"] = True
+    stage("I3", True, f"payload {len(payload)} chars, column {chosen_column} width={widths.get(chosen_column)}")
+    stage("I4", True, f"intersect: field={field_name}, column={chosen_column}, payload {len(payload)} chars")
+
+
+    return state
+
+
 async def _run_inject(
     raw_slice: dict[str, Any],
     base_url: str,
@@ -467,81 +792,37 @@ async def _run_inject(
         return data if isinstance(data, dict) else {}
 
     # ---- I0 Baseline: page does not contain new tag, and no residue in DB ----
-    try:
-        case = await call(
-            "case_open",
-            {
-                "agent": "inject",
-                "slice": {"sink": f"{sink_file}:{sink_line}  {sink}", "kind": raw_slice.get("kind", "SQL")},
-                "write_targets": [],
-            },
-        )
-    except ToolCallError as exc:
-        stage("I0", False, f"case_open failed: {exc}")
-        result.verdict = "ENV_ERROR"
-        return result
-    result.case_id = str(case.get("case_id", ""))
-    kernel.case_id = result.case_id
-    baseline = await call("verify_tag", {"url": base_url, "tag": tag})
-    if baseline.get("found"):
-        stage("I0", False, "BASELINE_DIRTY: tag already exists on page")
-        result.verdict = "BASELINE_DIRTY"
+    result.case_id, baseline_failure = await _stage_i0_baseline(
+        kernel=kernel,
+        base_url=base_url,
+        tag=tag,
+        raw_slice=raw_slice,
+        sink=sink,
+        sink_file=sink_file,
+        sink_line=sink_line,
+        stages=stages,
+    )
+    if baseline_failure:
+        result.verdict = baseline_failure
         return await _finish(kernel, result, cleanup=False)
-    stage("I0", True, f"baseline clean tag={tag}")
 
     # ---- I1 Write path symbolic: find INSERT target in source ----
-    try:
-        source = await call(
-            "source_read",
-            {"file": sink_file, "line_from": max(1, sink_line - 40), "line_to": sink_line + 10},
-        )
-    except ToolCallError as exc:
-        stage("I1", False, f"source_read failed: {exc}")
-        result.verdict = "PATH_UNREACHABLE"
-        return await _finish(kernel, result)
-    text = "\n".join(str(item.get("text", "")) for item in source.get("lines") or [])
-    if not params:
-        # The trigger slice carries no source parameters; recover POST fields from the write path itself.
-        params = sorted(set(_POST_VAR_RE.findall(text)))
-        notes["params_from_source"] = params
-    target = _infer_target(text, str(raw_slice.get("sinkCode") or sink), params)
-    hint = _best_pair_hint(pair_hints)
-    inferred_table = str((target or {}).get("table") or "")
-    if hint is not None:
-        # The pairing prior names the storage the read path renders; the write
-        # path only has to be a form the application accepts. Prefer the read
-        # side's table/columns over whatever INSERT the source window shows first.
-        hint_columns = [str(item) for item in hint.get("columns") or []]
-        column = hint_columns[0] if hint_columns else str((target or {}).get("column") or "")
-        target = {
-            "table": str(hint["table"]),
-            "columns": hint_columns or ([column] if column else []),
-            "column": column,
-            "source": "pair_hint",
-        }
-        notes["pair"] = {
-            "pair_id": hint.get("pair_id"),
-            "confidence": hint.get("confidence"),
-            "side": hint.get("side"),
-            "table": hint.get("table"),
-            "columns": hint_columns,
-        }
-    if target is None:
-        stage("I1", False, "INSERT target table not found")
-        result.verdict = "WRITE_NOT_REACHED"
-        return await _finish(kernel, result)
-    notes["target"] = target
-    insert_line: int | None = None
-    if hint is None or inferred_table == str(target["table"]):
-        insert_line = _insert_line([item for item in source.get("lines") or [] if isinstance(item, dict)])
-        if insert_line is not None:
-            target["line"] = insert_line
-    kernel.set_write_targets([{"table": target["table"], "column": target["column"], "mode": "delete"}])
-    stage(
-        "I1",
-        True,
-        f"target={target['table']}.{target['column']} columns={target['columns']} line={insert_line}",
+    target, params, path_failure, text, source = await _stage_i1_write_path(
+        kernel=kernel,
+        raw_slice=raw_slice,
+        sink=sink,
+        sink_file=sink_file,
+        sink_line=sink_line,
+        params=params,
+        pair_hints=pair_hints or [],
+        stages=stages,
+        notes=notes,
     )
+    if path_failure:
+        result.verdict = path_failure
+        return await _finish(kernel, result)
+    assert target is not None
+
     schema_text = ""
     try:
         brief = await fetch_brief(
@@ -736,124 +1017,40 @@ async def _run_inject(
     stage("I2", True, f"forms={len(forms)} candidate fields={candidates}")
 
     # ---- I3 Length budget: pick the widest writable column that fits the payload ----
-    schema = await call("db_schema", {"table": target["table"]})
-    widths: dict[str, int | None] = {}
-    column_limits: dict[str, str] = {}
-    for table_item in schema.get("tables") or []:
-        if table_item.get("name") == target["table"]:
-            for column in table_item.get("columns") or []:
-                widths[str(column.get("name"))] = column.get("length")
-                column_limits[str(column.get("name"))] = (
-                    f"{column.get('type') or 'text'}({column.get('length') or '?'})"
-                )
-    constraints = dict(payload_constraints or {})
-    sink_class = sink_class_for(str(raw_slice.get("kind") or "Xss"))
-    learned_shape = preferred_payload_shape(learning, constraints.get("context_kind"))
-    if learned_shape:
-        payload = sink_class.render(learned_shape, tag)
-        notes["payload_shape"] = learned_shape
-        stage("I3", True, f"learned payload shape {learned_shape} for this site")
-    else:
-        payload = f"{payload_base}{tag}"
-    rebuilt = ""
-    if feedback or shape_hint:
-        # The previous payload was written and rendered, but did not execute:
-        # only its shape is wrong, so the model rebuilds it from the markup the
-        # read page actually produced.
-        budget_value = constraints.get("max_length") if constraints else None
-        rebuilt, rebuilt_why = await plan_payload(
-            LlmClient.from_env(),
-            sink_code=str(notes.get("read_sink_code") or text or ""),
-            context_kind=str(
-                (constraints or {}).get("context_kind") or notes.get("context_kind") or ""
-            ),
-            chain_html=chain_context(notes),
-            length_budget=budget_value if isinstance(budget_value, int) else None,
-            failure=feedback or str(notes.get("verify_feedback") or ""),
-            previous=str(payload),
-        )
-        if rebuilt:
-            payload = attach_tag(rebuilt, tag)
-            notes["payload_from_model"] = True
-            notes["payload_model_reason"] = rebuilt_why
-            stage("I3", True, "payload rebuilt from the rendered markup")
-    if shape_hint and not rebuilt:
-        # A previous attempt proved the write path and the read request; the
-        # only thing that failed is the shape the output context expects.
-        shaped = sink_class.render(shape_hint, tag)
-        if shaped and shaped != payload:
-            payload = shaped
-            notes["payload_shape"] = shape_hint
-            notes["payload_from_rollback"] = True
-            stage("I3", True, f"payload regenerated as {shape_hint} after a failed attempt")
-    if feedback:
-        notes["feedback"] = feedback
-    if constraints:
-        notes["payload_constraints"] = constraints
-        max_length = constraints.get("max_length")
-        overhead = len(tag)
-        if isinstance(max_length, int) and max_length > overhead and len(payload) > max_length:
-            keep = max_length - overhead
-            trimmed = payload_base[:keep]
-            payload = f"{trimmed}{tag}"
-            notes["payload_trimmed"] = {"max_length": max_length, "base_chars": len(trimmed)}
-            stage("I3", True, f"payload trimmed to {len(payload)} chars for column limit {max_length}")
-    fitting: list[tuple[int, str, str]] = []
-    param_columns = {parameter: column for column, parameter in column_params.items()}
-    for candidate in candidates:
-        column = param_columns.get(candidate) or (
-            candidate if candidate in target["columns"] else target["column"]
-        )
-        width = widths.get(column)
-        if width is None or len(payload) <= int(width):
-            fitting.append((int(width or 0), candidate, column))
-    if not fitting:
-        stage("I3", False, f"payload {len(payload)} exceeds every candidate column: {widths}")
-        result.verdict = "LENGTH_EXCEEDED"
-        return await _finish(kernel, result)
-    _, field_name, chosen_column = max(fitting)
-    form = next(f for f in forms if field_name in f.fields)
-    target["column"] = chosen_column
-    notes["entry"] = {"url": form.action, "method": form.method, "field": field_name, "fields": form.fields}
-    notes["payload"] = payload
-    links = parent_links(str(target.get("table") or ""))
-    parent_max = {
-        str(link["table"]): await max_key(kernel, str(link["table"]), str(link["parent_column"]))
-        for link in links
-    }
-    write_tables = [str(target.get("table") or "")]
-    write_tables += [str(link.get("table") or "") for link in links]
-    write_tables += _insert_tables(
-        [item for item in source.get("lines") or [] if isinstance(item, dict)]
+    payload, widths, column_limits, sink_class, constraints = await _stage_i3_payload(
+        kernel=kernel,
+        target=target,
+        payload_base=payload_base,
+        tag=tag,
+        payload_constraints=payload_constraints,
+        raw_slice=raw_slice,
+        learning=learning,
+        feedback=feedback,
+        shape_hint=shape_hint,
+        text=text,
+        notes=notes,
+        stages=stages,
     )
-    snapshots = await key_snapshot(kernel, write_tables)
-    state: dict[str, Any] = {
-        "kernel": kernel,
-        "case_id": result.case_id,
-        "table": str(target.get("table") or ""),
-        "column": chosen_column,
-        "tag": tag,
-        "pending": False,
-        "parents": links,
-        "parent_max": parent_max,
-        "snapshots": snapshots,
-    }
-    _ACTIVE_CLEANUP.set(state)
-    # One writer/verifier per table; released when I7 (or the guard) finishes.
-    try:
-        locks = TableLocks(
-            get_runtime().store,
-            owner=result.case_id,
-            tables=[str(item) for item in write_tables if item],
-        )
-        await locks.acquire()
-        state["locks"] = locks
-    except ToolError as exc:
-        notes["lock_error"] = f"{exc.code.value}: {exc.message}"
-        state["locks"] = None
-    notes["_cleanup_needed"] = True
-    stage("I3", True, f"payload {len(payload)} chars, column {chosen_column} width={widths.get(chosen_column)}")
-    stage("I4", True, f"intersect: field={field_name}, column={chosen_column}, payload {len(payload)} chars")
+
+    # ---- I4 Intersect: field and column that fit the payload ----
+    state = await _stage_i4_intersect(
+        kernel=kernel,
+        target=target,
+        tag=tag,
+        candidates=candidates,
+        column_params=column_params,
+        widths=widths,
+        payload=payload,
+        forms=forms,
+        source=source,
+        notes=notes,
+        result=result,
+        stages=stages,
+    )
+    if state is None:
+        return await _finish(kernel, result)
+    form = state["form"]
+    field_name = str(state["field_name"])
 
     # ---- I4/I5 delivery: use the application's own form ----
     # The model plans the request; local code only fills a page every field
@@ -1916,14 +2113,16 @@ async def _run_inject(
     notes["explanation"] = outcome.reason
 
     # ---- I7 cleanup: delete self-generated data, keep change record for rollback ----
-    state["column"] = str(target.get("column") or column)
-    if cleanup and state.get("pending"):
-        result.residue = await _cleanup_tagged_rows(kernel, state)
-        state["pending"] = result.residue != 0
-        notes["cleanup"] = {"residue": result.residue, "tag": tag}
-        stage("I7", result.residue == 0, f"cleanup tag={tag} residue={result.residue}")
-    else:
-        stage("I7", True, "no data to clean")
+    await _stage_i7_cleanup(
+        kernel=kernel,
+        state=state,
+        result=result,
+        cleanup=cleanup,
+        tag=tag,
+        column=str(target.get("column") or column),
+        stages=stages,
+        notes=notes,
+    )
 
     result.verdict = verdict
     return await _finish(kernel, result)
