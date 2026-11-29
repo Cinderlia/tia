@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as _dt
+import json
 import os
 import re
 import secrets
@@ -32,7 +33,7 @@ from tia.cap.delivery import Delivery, DeliveryAttempt, deliver
 from tia.cap.domscan import Document, echo_snapshot, parse
 from tia.cap.entry import entry_field
 from tia.cap.evidence import all_rows, evidence_text, payload_rows
-from tia.cap.extra_constraints import derive_constraints
+from tia.cap.extra_constraints import accept_constraints
 from tia.cap.forms import FormField, PageForm, find_form, forms_from_document
 from tia.cap.investigate import run_investigation
 from tia.cap.locks import TableLocks
@@ -2312,34 +2313,85 @@ async def _stage_i0_5_constraints(
 ) -> tuple[list[dict[str, str]], str]:
     """I0.5 Extra constraints: the row is in the database but not on the page.
 
-    The read page worked for the trigger run, so the difference is state.  Ask
-    the model which extra conditions explain it; local code only validates.
+    The read page worked for the trigger run, so the difference is state.  The
+    model reads the raw probe output of both runs and decides which conditions
+    are missing; local code only validates what comes back.
     """
     attempts = int(notes.get("i0_5_attempts") or 0)
     if attempts >= 3:
         stages.append(StageRecord(stage="I0.5", ok=False, note="I0_5_EXHAUSTED: three rounds already"))
         return [], "I0_5_EXHAUSTED"
     notes["i0_5_attempts"] = attempts + 1
-    try:
-        client = LlmClient.from_env()
-    except Exception:  # pragma: no cover - configuration errors are already logged
-        client = None
-    constraints = await derive_constraints(
-        client,
-        sink_code=text,
-        read_sql=str(notes.get("read_sql") or ""),
-        trigger_trace=notes.get("trigger_trace") or notes.get("trigger_read_lines") or [],
-        inject_trace=notes.get("inject_trace") or notes.get("read_probe_targets") or [],
-        source_window=str(notes.get("source_window") or notes.get("text") or ""),
-        raw_evidence=evidence_text(
-            trigger_read_sql=str(notes.get("read_sql") or ""),
-            trigger_rows=notes.get("read_rows") or [],
-            write_statements=write_statements(notes),
-            probe_queries=(notes.get("i6_probe") or {}).get("queries") or [],
-            tag=str(notes.get("attempt_tag") or ""),
-        ),
-        read_slice=notes.get("read_slice"),
+
+    async def call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        data = await kernel.call(tool, arguments)
+        return data if isinstance(data, dict) else {}
+
+    accepted: list[list[dict[str, str]]] = []
+
+    def _accept(reply: dict[str, Any]) -> tuple[bool, str]:
+        found = accept_constraints(reply)
+        if not found:
+            return False, (
+                "give at least one constraint as {kind: request|sql, "
+                "constraint, read_point: \"file:line\", why}; for kind=sql also "
+                "name table, column and the value the row needs"
+            )
+        accepted.append(found)
+        return True, ""
+
+    evidence = evidence_text(
+        trigger_read_sql=str(notes.get("read_sql") or ""),
+        trigger_rows=notes.get("read_rows") or [],
+        write_statements=write_statements(notes),
+        probe_queries=(notes.get("i6_probe") or {}).get("queries") or [],
+        tag=str(notes.get("attempt_tag") or ""),
     )
+    slice_text = json.dumps(notes.get("read_slice") or {}, ensure_ascii=False)
+    context_parts = [
+        f"sink: {sink_file}:{sink_line}",
+        "trigger read SQL: " + (str(notes.get("read_sql") or "") or "(none)"),
+        "trigger read slice: " + slice_text,
+        "raw probe output of both runs:" + chr(10) + evidence,
+    ]
+    previous = [str(item) for item in notes.get("i0_5_previous") or []]
+    if previous:
+        context_parts.append("constraints tried before (still hidden):" + chr(10) + chr(10).join(previous))
+    context_parts.append("source around the sink:" + chr(10) + text)
+    await run_investigation(
+        LlmClient.from_env(),
+        call,
+        agent="inject",
+        stage="I0.5 extra constraints",
+        task=(
+            "The row this case wrote is in the database but the read page does "
+            "not show it, while the same page did show the trigger run's row. "
+            "Compare the two runs' raw evidence, the slice and the source, and "
+            "name the conditions that must additionally hold for the row to be "
+            "rendered. Return constraints that a real request or a real "
+            "application action can satisfy; they must not write the sink column "
+            "directly."
+        ),
+        context=chr(10).join(context_parts),
+        tools=[
+            "source_read",
+            "source_grep",
+            "db_read",
+            "db_schema",
+            "trace_run",
+            "trace_diff",
+            "http_request",
+        ],
+        submit_schema=(
+            '{"constraints": [{"kind": "request|sql", "constraint": "<what must '
+            'hold>", "read_point": "<file:line of the read query>", "table": '
+            '"<table when kind=sql>", "column": "<column>", "wanted": "<value>", '
+            '"action": "<how a user satisfies it>", "why": "<evidence>"}]}'
+        ),
+        validate=_accept,
+        notes=notes,
+    )
+    constraints = accepted[-1] if accepted else []
     stages.append(
         StageRecord(
             stage="I0.5",
@@ -2348,6 +2400,10 @@ async def _stage_i0_5_constraints(
         )
     )
     notes["i0_5_constraints"] = constraints
+    if constraints:
+        notes.setdefault("i0_5_previous", []).extend(
+            item["constraint"] for item in constraints
+        )
     return constraints, ""
 
 
