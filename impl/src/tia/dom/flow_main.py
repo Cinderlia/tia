@@ -572,6 +572,8 @@ async def run_flow_queue(
                     verify_url=_read_url,
                     verify_entry=_entry,
                     verify_values=(_probe.notes or {}).get("read_entry_values"),
+                    read_sql=str((_probe.notes or {}).get("read_sql") or ""),
+                    read_trace=(_probe.notes or {}).get("read_trace_slice") or {},
                     payload_constraints=_probe.notes.get("payload_constraints"),
                     slice_id=_writer_id,
                     learning=hints_for(store, _target_raw),
