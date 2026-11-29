@@ -37,7 +37,7 @@ from tia.cap.session import renew_session
 from tia.cap.write_sql import compile as compile_write
 from tia.cap.write_sql import plan_write_sql
 from tia.dom.state_probe import StateProbeRequest, constant_review, run_state_probe
-from tia.inf.accounts import load_accounts
+from tia.inf.accounts import load_accounts, public_catalog
 from tia.inf.reports import write_case_report
 from tia.inf.runtime import get_runtime
 from tia.inf.settings import attempt_limit
@@ -864,6 +864,7 @@ async def _stage_p1_locate(state: _TriggerState) -> TriggerResult | None:
         sink_code=str(state.sink.get("code") or ""),
         source_window=state.inference_text,
         page_hint=str((state.flow or {}).get("read_url") or ""),
+        accounts=public_catalog(get_runtime().settings.accounts_path),
     )
     state.read_url = state.read_location.url if state.read_location else state.base_url
     state.notes.update({"post_vars": post_vars, "read_url": state.read_url})
@@ -886,6 +887,7 @@ async def _stage_p2_page(state: _TriggerState) -> TriggerResult | None:
                     "method": "GET",
                     "url": read_url,
                     "params": dict(state.read_location.params) if state.read_location else {},
+                    "account_label": (state.read_location.account if state.read_location else ""),
                 },
             )
         except (ToolCallError, ToolError) as exc:
@@ -914,6 +916,7 @@ async def _stage_p2_page(state: _TriggerState) -> TriggerResult | None:
             source_window=state.inference_text,
             page_hint=(state.read_location.why if state.read_location else ""),
             feedback=feedback_text,
+            accounts=public_catalog(get_runtime().settings.accounts_path),
         )
         if relocated is None or relocated.url == read_url:
             break

@@ -258,6 +258,50 @@ def _written_facts(notes: dict[str, Any]) -> list[str]:
     return parts
 
 
+_PERMISSION_WORDS = (
+    "login",
+    "sign in",
+    "signin",
+    "permission",
+    "denied",
+    "not authorized",
+    "forbidden",
+    "admin only",
+)
+
+
+def _permission_wall(notes: dict[str, Any]) -> bool:
+    """True when the recorded responses look like a login or permission wall."""
+    bodies: list[str] = []
+    for key in ("write_attempts", "payload_attempts", "delivery_attempts", "verify_attempts"):
+        for item in notes.get(key) or []:
+            if not isinstance(item, dict):
+                continue
+            try:
+                status = int(item.get("status") or 0)
+            except (TypeError, ValueError):
+                status = 0
+            if status in (401, 403):
+                return True
+            for field_name in ("response", "body", "page"):
+                value = item.get(field_name)
+                if value:
+                    bodies.append(str(value))
+    for key in ("page_html", "page_body", "body", "read_page_error", "session_renew_error"):
+        value = notes.get(key)
+        if value:
+            bodies.append(str(value))
+    text = " ".join(bodies).lower()
+    return any(word in text for word in _PERMISSION_WORDS)
+
+
+def _permission_feedback() -> str:
+    return (
+        "the response looks like a login or permission wall; relocate the page "
+        "with another account label from the account catalog"
+    )
+
+
 def _context_detail(notes: dict[str, Any]) -> str:
     parts: list[str] = []
     snapshots = notes.get("read_snapshots") or []
@@ -292,6 +336,8 @@ def _feedback(notes: dict[str, Any]) -> str:
         parts.append(detail)
     if notes.get("execution") is None and notes.get("verify_on"):
         parts.append(f"verification channel: {notes['verify_on']}")
+    if _permission_wall(notes):
+        parts.append(_permission_feedback())
     return "; ".join(parts)
 
 
@@ -347,6 +393,19 @@ def classify_inject(result: Any) -> FailureReport | None:
     request, response, error = _attempt_material(notes)
     tri = _tri_state(notes)
     detail = _feedback(notes)
+    if _permission_wall(notes):
+        return FailureReport(
+            stage="I2",
+            agent="inject",
+            reason="a login or permission wall blocked the page; relocate it with another account",
+            detail=detail,
+            request=request,
+            response=response,
+            error=error,
+            verdict=verdict,
+            tri_state=tri,
+            needs="account",
+        )
     base: dict[str, Any] = {
         "detail": detail,
         "request": request,
@@ -451,6 +510,20 @@ def classify_direct(result: Any) -> FailureReport | None:
     if verdict in {"EXECUTED", "EXECUTABLE"}:
         return None
     request, response, error = _attempt_material(notes)
+    if _permission_wall(notes):
+        return FailureReport(
+            stage="D2",
+            agent="direct",
+            reason="a login or permission wall blocked the page; relocate it with another account",
+            detail=_feedback(notes),
+            request=request,
+            response=response,
+            error=error,
+            verdict=verdict,
+            tri_state=_tri_state(notes),
+            needs="account",
+        )
+
     attempts = notes.get("attempts") or []
     found_attempts = [item for item in attempts if isinstance(item, dict) and item.get("found")]
     executable = any(bool(item.get("executable")) for item in found_attempts)
@@ -498,6 +571,20 @@ def classify_trigger(result: Any) -> FailureReport | None:
         # with the same evidence would fail the same way, so it is not retried.
         return None
     request, response, error = _attempt_material(notes)
+    if _permission_wall(notes):
+        return FailureReport(
+            stage="P1",
+            agent="trigger",
+            reason="a login or permission wall blocked the read page; relocate it with another account",
+            detail=_feedback(notes),
+            request=request,
+            response=response,
+            error=error,
+            verdict=verdict,
+            tri_state=_tri_state(notes),
+            needs="account",
+        )
+
     plan_error = str(notes.get("write_plan_error") or "")
     base: dict[str, Any] = {
         "detail": _feedback(notes),

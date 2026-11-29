@@ -789,6 +789,7 @@ async def _stage_i2_entry(
         sink_code=str(raw_slice.get("sinkCode") or sink),
         source_window=text,
         page_hint=verify_url or "",
+        accounts=public_catalog(get_runtime().settings.accounts_path),
     )
     page_url = write_location.url if write_location else base_url
     notes["write_url"] = page_url
@@ -804,6 +805,7 @@ async def _stage_i2_entry(
                     "method": "GET",
                     "url": page_url,
                     "params": dict(write_location.params) if write_location else {},
+                    "account_label": (write_location.account if write_location else ""),
                 },
             )
         except ToolCallError as exc:
@@ -824,6 +826,7 @@ async def _stage_i2_entry(
             body=str(page.get("body") or ""),
             sink_file=sink_file,
             problem="The write page did not load.",
+            accounts=public_catalog(get_runtime().settings.accounts_path),
         )
         relocated = await locate_page(
             LlmClient.from_env(),
@@ -835,6 +838,7 @@ async def _stage_i2_entry(
             source_window=text,
             page_hint=(write_location.why if write_location else ""),
             feedback=feedback_text,
+            accounts=public_catalog(get_runtime().settings.accounts_path),
         )
         if relocated is None or relocated.url == page_url:
             break

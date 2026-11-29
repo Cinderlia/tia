@@ -59,10 +59,7 @@ def compact(value: Any, limit: int = MAX_TRACE_CHARS) -> str:
     """Render a trace-ish value as a bounded, readable string."""
     if value is None:
         return ""
-    if isinstance(value, str):
-        text = value
-    else:
-        text = json.dumps(value, ensure_ascii=False, default=str)
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
     if len(text) > limit:
         return text[:limit] + "…"
     return text
@@ -189,7 +186,9 @@ async def derive_constraints(
         "source_window": compact(source_window, 2_000),
     }
     try:
-        reply = await model.complete_json(CONSTRAINT_PROMPT, payload)
+        reply = await model.complete_json(
+            CONSTRAINT_PROMPT, json.dumps(payload, ensure_ascii=False)
+        )
     except Exception:  # pragma: no cover - the model layer already logs failures
         return []
     return accept_constraints(reply)
