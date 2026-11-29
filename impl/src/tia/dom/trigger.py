@@ -27,7 +27,7 @@ from tia.cap.entry import (
     EntryCandidate,
     derive_payload_constraints,
 )
-from tia.cap.investigate import run_investigation
+from tia.cap.investigate import prior_facts, run_investigation
 from tia.cap.locks import TableLocks
 from tia.cap.navigation import accept_location, locate_page, page_feedback
 from tia.cap.read_evidence import collect_read_sql
@@ -927,6 +927,7 @@ async def _stage_p1_locate(state: _TriggerState) -> TriggerResult | None:
         ),
         validate=_accept_page,
         notes=state.notes,
+        prior=prior_facts(state.notes),
     )
     state.read_url = state.read_location.url if state.read_location else state.base_url
     state.notes.update({"post_vars": post_vars, "read_url": state.read_url})
@@ -1199,6 +1200,7 @@ async def _stage_p5_read_request(
         ),
         validate=_accept_read_request,
         notes=state.notes,
+        prior=prior_facts(state.notes),
     )
     if not accepted:
         return variants

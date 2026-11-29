@@ -35,7 +35,7 @@ from tia.cap.entry import entry_field
 from tia.cap.evidence import all_rows, evidence_text, payload_rows
 from tia.cap.extra_constraints import accept_constraints
 from tia.cap.forms import FormField, PageForm, find_form, forms_from_document
-from tia.cap.investigate import run_investigation
+from tia.cap.investigate import prior_facts, run_investigation
 from tia.cap.locks import TableLocks
 from tia.cap.navigation import PageLocation, accept_location
 from tia.cap.payload_plan import chain_context
@@ -686,6 +686,7 @@ async def _stage_i3_payload(
         ),
         validate=_accept_payload,
         notes=notes,
+        prior=prior_facts(notes, db=True),
     )
     if not accepted_payloads:
         stage("I3", False, "no payload was crafted for this column")
@@ -888,6 +889,7 @@ async def _stage_i2_entry(
         ),
         validate=_accept_write_page,
         notes=notes,
+        prior=prior_facts(notes),
     )
     if not accepted:
         stage("I2", False, "no write page was located")
@@ -2173,6 +2175,7 @@ async def _stage_i5_deliver(
             ),
             validate=_accept_submit,
             notes=notes,
+            prior=prior_facts(notes),
         )
         if submitted_plan:
             method, url, values, account = submitted_plan[-1]
@@ -2595,6 +2598,7 @@ async def _stage_i0_6_write_point(
         ),
         validate=_accept,
         notes=notes,
+        prior=prior_facts(notes, db=True),
     )
     return accepted[-1] if found is not None and accepted else None
 
@@ -2928,6 +2932,7 @@ async def _stage_i0_5_constraints(
         ),
         validate=_accept,
         notes=notes,
+        prior=prior_facts(notes, db=True),
     )
     constraints = accepted[-1] if accepted else []
     stages.append(

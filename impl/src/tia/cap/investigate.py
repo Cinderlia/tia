@@ -98,6 +98,76 @@ def _submit_example(submit_schema: str) -> str:
     return '{"action":"submit","result":' + submit_schema.strip() + "}"
 
 
+PRIOR_CHARS = 1200
+MAX_GREP = 6
+MAX_HITS = 5
+
+
+def _remember_grep(
+    notes: dict[str, Any] | None, args: dict[str, Any], result: dict[str, Any]
+) -> None:
+    """Keep the greps this case already ran, so later stages can reuse them."""
+    if notes is None:
+        return
+    hits = result.get("hits")
+    if not isinstance(hits, list):
+        return
+    kept: list[dict[str, Any]] = []
+    for hit in hits[:MAX_HITS]:
+        if not isinstance(hit, dict):
+            continue
+        kept.append(
+            {
+                "file": str(hit.get("file") or ""),
+                "line": int(hit.get("line") or 0),
+                "text": str(hit.get("text") or "")[:120],
+            }
+        )
+    history = notes.setdefault("grep_history", [])
+    if not isinstance(history, list):
+        return
+    history.append(
+        {
+            "pattern": str(args.get("pattern") or ""),
+            "path": str(args.get("path") or args.get("glob") or ""),
+            "hits": kept,
+        }
+    )
+    del history[:-MAX_GREP]
+
+
+def prior_facts(notes: dict[str, Any] | None, *, db: bool = False) -> str:
+    """Render the facts earlier stages already paid for, small enough to inline."""
+    if not notes:
+        return ""
+    lines: list[str] = []
+    history = notes.get("grep_history")
+    for record in (history if isinstance(history, list) else [])[-MAX_GREP:]:
+        if not isinstance(record, dict):
+            continue
+        hits = [
+            f"{hit.get('file')}:{hit.get('line')} {hit.get('text')}"
+            for hit in record.get("hits") or []
+            if isinstance(hit, dict)
+        ]
+        if hits:
+            lines.append(
+                f"- grep {record.get('pattern')!r} in {record.get('path')!r}: "
+                + " | ".join(hits)
+            )
+    if db:
+        table = str(notes.get("table") or "")
+        columns = notes.get("columns")
+        if table:
+            names = ", ".join(str(item) for item in columns or []) or "(unknown)"
+            lines.append(f"- database target: {table} ({names})")
+        schema = str(notes.get("schema_summary") or "")
+        if schema:
+            lines.append("- schema: " + " ".join(schema.split())[:400])
+    text = "\n".join(lines)
+    return text[:PRIOR_CHARS]
+
+
 def _prompt(
     *,
     agent: str,
@@ -108,6 +178,7 @@ def _prompt(
     hints: Sequence[str],
     tools: Sequence[str],
     submit_schema: str,
+    prior: str = "",
 ) -> str:
     parts = [
         f"AGENT: {agent}",
@@ -121,6 +192,12 @@ def _prompt(
     ]
     if history:
         parts += ["", "STEPS YOU ALREADY TOOK:", _history_text(history)]
+    if prior:
+        parts += [
+            "",
+            "WHAT EARLIER STAGES ALREADY FOUND (reuse it; do not fetch it again):",
+            prior,
+        ]
     if hints:
         parts += ["", "NOTES YOU LEFT FOR YOURSELF:", "\n".join(f"- {hint}" for hint in hints)]
     parts += [
@@ -193,6 +270,7 @@ async def run_investigation(
     max_steps: int = MAX_STEPS,
     corrections: int = MAX_CORRECTIONS,
     notes: dict[str, Any] | None = None,
+    prior: str = "",
 ) -> dict[str, Any] | None:
     """Let the model investigate up to ``max_steps`` tools, then submit.
 
@@ -220,6 +298,7 @@ async def run_investigation(
             hints=hints,
             tools=usable_tools,
             submit_schema=submit_schema,
+            prior=prior,
         )
         reply = _normalize_reply(await model.complete_json(SYSTEM, prompt), usable_tools)
         if not reply:
@@ -322,6 +401,8 @@ async def run_investigation(
                     }
                 )
             else:
+                if name == "source_grep":
+                    _remember_grep(notes, args, data)
                 body = json.dumps(data, ensure_ascii=False, default=str)
                 history.append(
                     {
