@@ -43,6 +43,11 @@ CATALOG: dict[str, str] = {
     "context_classify": "classify a sink context from code",
     "budget_solve": "size a payload for a column budget",
     "http_request": "GET a page on the target origin (read-only)",
+    "send_request": (
+        "send one request now: method, url, values, account; the result shows the "
+        "status, whether the tag was found and how the page rendered it. Identical "
+        "repeats are refused."
+    ),
     "send_write_request": (
         "send the write request now: method, url, values, account; the result "
         "says the status, the redirect, whether the application write ran and "

@@ -18,10 +18,9 @@ import os
 import secrets
 import string
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from tia.ad.llm import LlmClient
-from tia.cap.delivery import DeliveryAttempt
 from tia.cap.domscan import parse
 from tia.cap.entry import (
     EntryPlan,
@@ -36,7 +35,7 @@ from tia.cap.forms import (
     merge_forms,
 )
 from tia.cap.investigate import prior_facts, run_investigation
-from tia.cap.navigation import accept_location
+from tia.cap.navigation import PageLocation
 from tia.cap.tags import TAG_SLOT, attach_tag, roll_tag
 from tia.dom.trigger import _POST_VAR_RE, StageRecord, TriggerResult, normalize_slice
 from tia.inf.accounts import public_catalog
@@ -153,7 +152,8 @@ async def run_direct(
     notes["page_excerpt"] = body[:1500]
     stages.append(StageRecord("D3", True, f"maxlength={maxlength} allowed={allowed}"))
 
-    # D4 payload by the model, then the local form submission and verification.
+    # D4 The model constructs the request that reaches the sink; local code
+    # executes exactly that request and reads the page back.
     crafted = await _stage_d3_payload(
         kernel,
         file=file,
@@ -170,108 +170,159 @@ async def run_direct(
     )
     if crafted is None:
         return await _finish(kernel, case_id, "ENV_ERROR", stages, notes)
-    payload, field_name = crafted
+    payload = crafted
+    if TAG_SLOT not in payload:
+        payload = payload + TAG_SLOT
+    model = LlmClient.from_env()
+    if model is None:
+        stages.append(StageRecord("D4", False, "no model configured for D4"))
+        return await _finish(kernel, case_id, "ENV_ERROR", stages, notes)
 
-    async def _send(
-        method: str,
-        values: dict[str, str],
-        files: dict[str, dict[str, str]],
-        account: str = "",
-        url: str = "",
-        headers: dict[str, str] | None = None,
-    ) -> dict[str, Any]:
-        target = url or form.action
-        request: dict[str, Any] = {"method": method, "url": target}
-        if account:
-            request["account_label"] = account
-        extra = dict(headers or {})
-        if method.upper() == "POST":
-            request["body"] = urlencode(values)
-            extra.setdefault("Content-Type", form.enctype)
-            request["headers"] = extra
-        else:
-            request["params"] = values
-            if extra:
-                request["headers"] = extra
-        if files:
-            request["files"] = files
-        result = await kernel.call("http_request", request)
-        return {
-            "status": result.get("status"),
-            "body": str(result.get("body") or ""),
-            "content_type": str(result.get("content_type") or "text/html"),
-            "probe_hit": False,
+    accounts = public_catalog(get_runtime().settings.accounts_path)
+    attempts: list[dict[str, Any]] = []
+    accepted: dict[str, Any] = {}
+
+    def _fingerprint(
+        method: str, url: str, values: dict[str, str], account: str
+    ) -> tuple[Any, ...]:
+        return (method.upper(), url, tuple(sorted(values.items())), account)
+
+    def _accept_delivery(reply: dict[str, Any]) -> tuple[bool, str]:
+        method = str(reply.get("method") or form.method).upper()
+        if method not in ("GET", "POST"):
+            return False, "method must be GET or POST"
+        url = str(reply.get("url") or form.action)
+        if not _same_origin(base_url, url):
+            return False, "the url must stay on the target origin"
+        raw = reply.get("values")
+        raw_values: dict[Any, Any] = raw if isinstance(raw, dict) else {}
+        values = {
+            str(key): str(value)
+            for key, value in raw_values.items()
+            if value is not None
         }
+        accepted.update(
+            {
+                "method": method,
+                "url": url,
+                "values": values,
+                "account": str(reply.get("account") or ""),
+                "why": str(reply.get("why") or ""),
+            }
+        )
+        return True, ""
 
-    async def _accept(attempt: DeliveryAttempt, page: dict[str, Any]) -> bool:
-        used_tag = attempt.tag or ""
+    for recraft in range(3):
+        accepted = {}
+        await run_investigation(
+            model,
+            kernel.call,
+            agent="direct",
+            stage="D4 delivery",
+            task=(
+                "Deliver the request that makes this page print the sink. Read the page "
+                "and the source, then submit the method, url, values and account the browser "
+                "would send. The payload is already crafted; local code puts it in the "
+                "parameter that carries it, tags it, sends one request and reports what the "
+                "page rendered."
+            ),
+            context=chr(10).join(
+                part
+                for part in (
+                    f"site root: {base_url}",
+                    f"sink: {file}:{line}",
+                    f"sink code: {sink_code}",
+                    f"form the page shows: {form.action} ({form.method})",
+                    f"form fields: {json.dumps({item.name: item.value for item in form.fields}, ensure_ascii=False)}",
+                    f"parameter that carries the payload: {param}",
+                    f"payload to submit (contains the marker): {payload}",
+                    f"accounts: {json.dumps(accounts, ensure_ascii=False)}",
+                    f"feedback from the last attempt: {feedback}" if feedback else "",
+                    f"shape of the last read: {shape_hint}" if shape_hint else "",
+                    "source around the sink:",
+                    text[:3000],
+                )
+                if part
+            ),
+            tools=["source_read", "source_grep", "form_parse", "http_request", "context_classify"],
+            submit_schema=(
+                '{"method": "POST|GET", "url": "http://host/path.php", '
+                '"values": {"<field>": "<value>"}, "account": "<label or empty>", '
+                '"why": "<what in the page shows this request reaches the sink>"}'
+            ),
+            validate=_accept_delivery,
+            notes=notes,
+            prior=prior_facts(notes),
+        )
+        if not accepted:
+            break
+        method = str(accepted["method"])
+        url = str(accepted["url"])
+        values = dict(accepted["values"])
+        attempt_tag = roll_tag()
+        values[param] = attach_tag(payload, attempt_tag)
+        tagged = {key: attach_tag(value, attempt_tag) for key, value in values.items()}
+        request: dict[str, Any] = {"method": method, "url": url}
+        if accepted["account"]:
+            request["account_label"] = str(accepted["account"])
+        if method == "POST":
+            request["body"] = urlencode(tagged)
+            request["headers"] = {"Content-Type": form.enctype}
+        else:
+            request["params"] = tagged
+        try:
+            page = await kernel.call("http_request", request)
+        except ToolCallError as exc:
+            body = exc.envelope.error
+            attempts.append(
+                {
+                    "method": method,
+                    "url": url,
+                    "values": tagged,
+                    "payload": attach_tag(payload, attempt_tag),
+                    "tag": attempt_tag,
+                    "delivered": False,
+                    "error": body.code if body else "TOOL_ERROR",
+                }
+            )
+            feedback = f"the request failed: {body.code if body else 'TOOL_ERROR'}"
+            continue
+        html = str(page.get("body") or "")
         verify = await kernel.call(
             "verify_tag",
             {
-                "html": attempt.html,
-                "content_type": attempt.content_type or "text/html",
-                "tag": used_tag,
-                "payload": attempt.payload,
+                "html": html,
+                "content_type": str(page.get("content_type") or "text/html"),
+                "tag": attempt_tag,
+                "payload": attach_tag(payload, attempt_tag),
             },
         )
-        attempt.extra = {"verify": verify, "shape": _shape_of(attempt.payload, used_tag)}
         best = verify.get("best") if isinstance(verify.get("best"), dict) else {}
-        return bool(verify.get("found") and best.get("executable"))
-
-    attempts: list[dict[str, Any]] = []
-    last_feedback = ""
-    recrafts = 0
-    for step_index in range(max(1, _attempts())):
-        attempt_tag = roll_tag()
-        tagged_payload = attach_tag(payload, attempt_tag)
-        values = {item.name: item.value for item in form.fields}
-        values[field_name or param] = tagged_payload
-        page = await _send(
-            form.method.upper(), values, {}, entry.get("account", ""), form.action, None
-        )
-        attempt = DeliveryAttempt(
-            round=len(attempts),
-            method=form.method.upper(),
-            url=form.action,
-            values=values,
-            payload=tagged_payload,
-            plan_source="investigation",
-            account=str(entry.get("account") or ""),
-            tag=attempt_tag,
-            status=page.get("status"),
-            content_type=str(page.get("content_type") or "text/html"),
-            html=str(page.get("body") or ""),
-        )
-        ok = await _accept(attempt, page)
-        verify = (attempt.extra or {}).get("verify") or {}
-        best_verify = verify.get("best")
-        best: dict[str, Any] = best_verify if isinstance(best_verify, dict) else {}
         attempts.append(
             {
-                "shape": (attempt.extra or {}).get("shape"),
-                "payload": attempt.payload,
-                "delivered": page.get("status") is not None,
-                "status": attempt.status,
+                "method": method,
+                "url": url,
+                "values": tagged,
+                "submitted": dict(values),
+                "payload": attach_tag(payload, attempt_tag),
+                "tag": attempt_tag,
+                "status": page.get("status"),
+                "verify": verify,
                 "found": bool(verify.get("found")),
                 "executable": bool(best.get("executable")),
                 "context_kind": best.get("context_kind"),
                 "reason": best.get("executable_reason"),
-                "html": attempt.html,
-                "tag": attempt_tag,
-                "verify": verify,
             }
         )
-        if ok:
+        if bool(best.get("executable")) or not bool(verify.get("found")) or recraft >= 2:
             break
-        last_feedback = (
-            f"attempt {len(attempts)} rendered the tag as {best.get('context_kind') or 'unknown'}; "
-            f"executable={bool(best.get('executable'))}; reason={best.get('executable_reason') or 'none'}. "
-            f"markup around the tag: {(best.get('chain_html') or '')[:600]}"
+        feedback = (
+            f"rendered as {best.get('context_kind') or 'unknown'}; "
+            f"executable=false; reason={best.get('executable_reason') or 'none'}; "
+            f"markup around the tag: {str(best.get('chain_html') or '')[:600]}"
         )
-        if recrafts >= 2 or step_index + 1 >= _attempts():
-            break
-        recrafts += 1  # noqa: SIM113 - one recraft per failed attempt, not the loop index
-        again = await _stage_d3_payload(
+        shape_hint = str(best.get("context_kind") or "")
+        rebuilt = await _stage_d3_payload(
             kernel,
             file=file,
             line=line,
@@ -280,39 +331,64 @@ async def run_direct(
             form=form,
             param=param,
             allowed=allowed,
-            feedback=last_feedback,
-            shape_hint=str(best.get("context_kind") or ""),
+            feedback=feedback,
+            shape_hint=shape_hint,
             notes=notes,
             stages=stages,
             rebuild=True,
         )
-        if again is None:
+        if rebuilt is None:
             break
-        payload, field_name = again
+        payload = rebuilt if TAG_SLOT in rebuilt else rebuilt + TAG_SLOT
+        notes["payload"] = payload
 
+    if not attempts:
+        notes["attempts"] = []
+        stages.append(StageRecord("D4", False, "no request was sent"))
+        return await _finish(kernel, case_id, "NOT_EXECUTED", stages, notes)
+
+    final = attempts[-1]
+    execution = None
+    if final.get("executable"):
+        try:
+            confirmed = await kernel.call(
+                "verify_tag",
+                {
+                    "url": final["url"],
+                    "tag": final["tag"],
+                    "payload": final["payload"],
+                    "execute": True,
+                    "execute_method": str(final["method"]).upper(),
+                    "execute_fields": final["values"],
+                },
+            )
+            execution = confirmed.get("execution")
+        except ToolCallError:
+            execution = None
     notes["attempts"] = attempts
+    notes["delivery"] = {"plan": accepted or None, "attempts": attempts}
     stages.append(StageRecord("D4", True, f"attempts={len(attempts)}"))
 
     sink_class = sink_class_for(str(raw.get("kind") or "Xss"))
     outcome = sink_class.accept(
-        Observation(channel="attempts", marker_seen=any(a.get("found") for a in attempts),
-                    facts={"attempts": attempts}),
+        Observation(
+            channel="attempts",
+            marker_seen=any(item.get("found") for item in attempts),
+            facts={"attempts": attempts, "execution": execution},
+        ),
         context="",
     )
     verdict = trigger_verdict(outcome)
     explanation = outcome.reason
     notes["explanation"] = explanation
-    chosen = next((item for item in attempts if item.get("executable")), None) or next(
-        (item for item in attempts if item.get("found")), None
-    )
-    if chosen is not None:
-        notes["payload"] = chosen.get("payload")
+    if final.get("found"):
+        notes["payload"] = final.get("payload")
         notes["payload_constraints"] = {
             **derive_payload_constraints(
-                chosen.get("verify") or {},
+                final.get("verify") or {},
                 column=param,
                 column_length=maxlength,
-                payload=str(chosen.get("payload") or ""),
+                payload=str(final.get("payload") or ""),
             ),
             "field": param,
             "maxlength": maxlength,
@@ -325,6 +401,16 @@ _HINT = (
     "put an HTML/JavaScript (XSS) payload containing the tag in the parameter that "
     "reaches the sink; never a SQL statement"
 )
+
+
+def _same_origin(base: str, url: str) -> bool:
+    """Only the target origin may be contacted; nothing else about the plan is judged."""
+
+    left = urlsplit(base)
+    right = urlsplit(url)
+    if right.scheme not in ("http", "https") or not right.netloc:
+        return False
+    return (left.scheme, left.netloc) == (right.scheme, right.netloc)
 
 
 def _shape_of(payload: str, tag: str) -> str:
@@ -508,13 +594,26 @@ async def _stage_d2_entry(
     accepted: list[Any] = []
 
     def validate(reply: dict[str, Any]) -> tuple[bool, str]:
-        location = accept_location(reply, base_url=base_url, accounts=accounts)
-        if location is None:
-            return False, (
-                "url must be an absolute same-origin http(s) page, method GET or POST, "
-                "params an object with at most 8 scalar values and no probe tag"
+        url = str(reply.get("url") or "")
+        if not _same_origin(base_url, url):
+            return False, "url must be an absolute same-origin http(s) page"
+        raw = reply.get("params")
+        raw_params: dict[Any, Any] = raw if isinstance(raw, dict) else {}
+        accepted.append(
+            PageLocation(
+                url=url,
+                method=str(reply.get("method") or "GET").upper(),
+                params={
+                    str(key): str(value)
+                    for key, value in raw_params.items()
+                    if value is not None
+                },
+                account=str(reply.get("account") or ""),
+                confidence=90,
+                why=str(reply.get("why") or ""),
+                source="model",
             )
-        accepted.append(location)
+        )
         return True, ""
 
     await run_investigation(
@@ -630,31 +729,20 @@ async def _stage_d3_payload(
     notes: dict[str, Any],
     stages: list[StageRecord],
     rebuild: bool = False,
-) -> tuple[str, str] | None:
-    """D3: the model crafts the payload that should execute in this sink."""
+) -> str | None:
+    """D3: the model crafts the payload; local code adds the per-request tag."""
     model = LlmClient.from_env()
     if model is None:
         stages.append(StageRecord("D3", False, "no model configured for D3"))
         return None
     fields = {item.name: item.value for item in form.fields}
-    accepted: list[tuple[str, str]] = []
+    accepted: list[str] = []
 
     def validate(reply: dict[str, Any]) -> tuple[bool, str]:
         payload = str(reply.get("payload") or "")
-        field = str(reply.get("field") or param)
-        if TAG_SLOT not in payload:
-            return False, f"payload must contain the marker {TAG_SLOT}"
-        bare = payload.replace(TAG_SLOT, "").strip()
-        if not bare or not any(ch in bare for ch in "<&\"'"):
-            return False, (
-                "the marker alone is not a payload: put the markup that should execute "
-                f"around {TAG_SLOT}"
-            )
-        if allowed and len(payload) > allowed:
-            return False, f"payload is {len(payload)} characters; the field allows {allowed}"
-        if field and fields and field not in fields:
-            return False, f"field must be one of {sorted(fields)}"
-        accepted.append((payload, field))
+        if not payload.strip():
+            return False, "payload is required"
+        accepted.append(payload)
         return True, ""
 
     context_parts = [
@@ -662,8 +750,8 @@ async def _stage_d3_payload(
         f"sink code: {sink_code}",
         f"form: {form.action} ({form.method})",
         f"form fields: {json.dumps(fields, ensure_ascii=False)}",
-        f"payload field: {param}",
-        f"max payload length: {allowed or '(unknown)'} characters",
+        f"parameter the slice names: {param}",
+        f"max payload length the browser shows: {allowed or '(unknown)'} characters",
         "source around the sink:",
         text[:4000],
     ]
@@ -677,11 +765,11 @@ async def _stage_d3_payload(
         agent="direct",
         stage="D3 rebuild payload" if rebuild else "D3 payload",
         task=(
-            "Craft the payload that should execute when this page prints the sink. Put the "
-            f"marker {TAG_SLOT} inside it; local code replaces the marker with one fresh tag "
-            "per attempt. Match the real context the sink prints into and the field length; "
-            "for an HTML text sink that means markup such as <script>alert(1)</script> or "
-            "<img src=x onerror=alert(1)>. Never send the marker alone."
+            "Craft the payload that should execute when this page prints the sink. The "
+            f"framework rolls a fresh tag for every request and puts it where you write "
+            f"the marker {TAG_SLOT}; you may omit the marker and the framework appends it. "
+            "Match the real context the sink prints into; for an HTML text sink that means "
+            "markup such as <script>alert(1)</script> or <img src=x onerror=alert(1)>."
         ),
         context=chr(10).join(context_parts),
         tools=[
@@ -693,8 +781,8 @@ async def _stage_d3_payload(
             "trace_run",
         ],
         submit_schema=(
-            '{"payload": "<value to submit, containing ' + TAG_SLOT + '>", '
-            '"field": "<form field name>", "why": "<what in the sink proves it executes>"}'
+            '{"payload": "<value to submit, optionally containing ' + TAG_SLOT + '>", '
+            '"why": "<what in the sink proves it executes>"}'
         ),
         validate=validate,
         notes=notes,
