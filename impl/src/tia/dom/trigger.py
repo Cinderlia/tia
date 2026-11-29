@@ -1290,6 +1290,9 @@ async def _stage_p4_craft(
     ]
     if shape_hint:
         context_parts.append(f"the previous read showed this context: {shape_hint}")
+    kind = str(notes.get("shape_hint") or (notes.get("best") or {}).get("context_kind") or "")
+    if kind:
+        context_parts.append(f"context the read page rendered the last payload in: {kind}")
     if feedback:
         context_parts.append(f"feedback from the last attempt: {feedback}")
     if error:
@@ -1314,7 +1317,10 @@ async def _stage_p4_craft(
             "returns, and set the column that the sink actually prints. The sink is shown above: "
             "write the value that should execute there — when the stored value is printed as HTML "
             "text, that means markup such as <script>alert(1)</script> or "
-            "<img src=x onerror=alert(1)>; append the marker to it. Never send the marker alone."
+            "<img src=x onerror=alert(1)>; append the marker to it. Never send the marker alone. "
+            "Before answering, inspect the sink and the code that prints it, and use "
+            "context_classify/filter_analyze, so the payload fits the real context, the column "
+            "length and any output filter; do not assume a generic payload survives."
         ),
         context=chr(10).join(context_parts),
         tools=["source_read", "source_grep", "context_classify", "filter_analyze", "db_schema", "trace_run"],
@@ -1325,6 +1331,7 @@ async def _stage_p4_craft(
         ),
         validate=validate,
         notes=notes,
+        prior=prior_facts(notes, db=True),
     )
 
 
