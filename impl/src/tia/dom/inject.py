@@ -691,7 +691,11 @@ async def _stage_i3_payload(
     if not accepted_payloads:
         stage("I3", False, "no payload was crafted for this column")
         return "", widths, column_limits, sink_class, constraints
-    payload = attach_tag(accepted_payloads[-1][0], tag)
+    # The tag is rolled per request, not before I3: keep the marker here so the
+    # value that reaches the write path and the value I6 looks for are one tag.
+    payload = str(accepted_payloads[-1][0])
+    if TAG_SLOT not in payload:
+        payload = payload + TAG_SLOT
     notes["payload_from_model"] = True
     notes["payload_model_reason"] = accepted_payloads[-1][1]
     stage("I3", True, "payload crafted by the model")
