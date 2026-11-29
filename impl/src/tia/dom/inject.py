@@ -1595,33 +1595,20 @@ async def _run_inject(
             client=LlmClient.from_env(),
             limit=VERIFY_ATTEMPTS,
         )
-        # Local-first: the trigger already proved which read parameters reach the
-        # sink. Seed those values, then try single-field and full-form variants
-        # before asking the model for anything.
-        local_values: list[dict[str, str]] = []
+        # The read page is opened as it is. The payload belongs to the write
+        # request, never to the read request: seeding the tag into a read
+        # parameter makes the page echo our own query string and look as if
+        # the row had been rendered. Only parameters the trigger actually used
+        # to observe the read path are replayed.
+        local_values: list[dict[str, str]] = [{}]
         if verify_values:
-            seed_by_name = {spec.name: spec for spec in entry_spec}
             seeded: dict[str, str] = {}
             for name, value in verify_values.items():
-                spec = seed_by_name.get(str(name))
-                if spec is not None and spec.usage == "contains":
-                    seeded[str(name)] = tag
-                elif value not in (None, ""):
+                if value not in (None, ""):
                     seeded[str(name)] = str(value)
-            if seeded:
+            if seeded and seeded not in local_values:
                 local_values.append(seeded)
-        for spec in entry_spec:
-            single = {spec.name: tag}
-            if single not in local_values:
-                local_values.append(single)
-        combined = {spec.name: tag for spec in entry_spec}
-        if combined not in local_values:
-            local_values.append(combined)
-        for candidate_entry in entry_candidates_list:
-            candidate_values = dict(candidate_entry.values)
-            if candidate_values and candidate_values not in local_values:
-                local_values.append(candidate_values)
-        attempt_values = local_values or [entry_fields]
+        attempt_values = local_values
         notes["verify_attempt_candidates"] = [
             {"method": candidate.method, "confidence": candidate.confidence, "values": candidate.values}
             for candidate in entry_candidates_list
