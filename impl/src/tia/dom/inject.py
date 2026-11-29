@@ -2616,9 +2616,10 @@ async def _satisfy_constraint_by_action(
             )
 
     accepted: list[dict[str, Any]] = []
+    accounts = public_catalog(get_runtime().settings.accounts_path)
 
     def _accept_action(reply: dict[str, Any]) -> tuple[bool, str]:
-        location = accept_location(reply, base_url=base_url)
+        location = accept_location(reply, base_url=base_url, accounts=accounts)
         if location is None:
             return False, (
                 "url must be an absolute http(s) address on the target origin; "
@@ -2643,6 +2644,12 @@ async def _satisfy_constraint_by_action(
             f"condition to satisfy: {table}.{column} = {value}",
             f"predicate: {predicate or '(none)'}",
             f"the row just written carries the marker {tag} in {payload_column}",
+            "accounts: "
+            + ", ".join(
+                f"{item['label']}({','.join(item.get('roles') or [])})" for item in accounts
+            )
+            if accounts
+            else "accounts: (none configured)",
             source_hint and f"source around the read point:\n{source_hint}" or "",
             "previous probe evidence:" + json.dumps(notes.get("i6_probe") or {}, ensure_ascii=False)[:2500],
         ]
@@ -2682,7 +2689,13 @@ async def _satisfy_constraint_by_action(
         if method == "GET":
             response = await call(
                 "http_request",
-                {"method": "GET", "url": url, "params": params, "capture_html": True},
+                {
+                    "method": "GET",
+                    "url": url,
+                    "params": params,
+                    "capture_html": True,
+                    "account_label": str(result.get("account") or ""),
+                },
             )
         else:
             response = await call(
@@ -2693,6 +2706,7 @@ async def _satisfy_constraint_by_action(
                     "body": urlencode(params),
                     "headers": {"Content-Type": "application/x-www-form-urlencoded"},
                     "capture_html": True,
+                    "account_label": str(result.get("account") or ""),
                 },
             )
     except ToolCallError as exc:
