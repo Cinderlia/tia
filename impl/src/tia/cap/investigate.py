@@ -129,7 +129,12 @@ def _prompt(
             'To finish: {"action":"submit","result":{...}}',
         ]
     else:
-        parts += ["", SUBMIT_BIAS]
+        parts += [
+            "",
+            "You have used all of your tool calls. Do not ask for another tool;",
+            "reply now with the submit action and your best answer.",
+            SUBMIT_BIAS,
+        ]
     return "\n".join(parts)
 
 
@@ -193,6 +198,18 @@ async def run_investigation(
             if fixes_left < 0:
                 break
             continue
+        if action == "tool" and not usable_tools:
+            history.append(
+                {
+                    "kind": "invalid",
+                    "error": "no tool calls left; submit the result now",
+                    "raw": json.dumps(reply, ensure_ascii=False)[:400],
+                }
+            )
+            fixes_left -= 1
+            if fixes_left < 0:
+                break
+            continue
         if action == "tool" and usable_tools:
             name = str(reply.get("tool") or "")
             raw_args = reply.get("args")
@@ -242,7 +259,13 @@ async def run_investigation(
             if isinstance(note, str) and note.strip() and len(hints) < MAX_HINTS:
                 hints.append(note.strip()[:HINT_CHARS])
             continue
-        history.append({"kind": "invalid", "error": "reply was not a usable action"})
+        history.append(
+            {
+                "kind": "invalid",
+                "error": "reply was not a usable action",
+                "raw": json.dumps(reply, ensure_ascii=False)[:400],
+            }
+        )
         if action == "tool":
             tool_steps += 1
         fixes_left -= 1
