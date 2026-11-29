@@ -10,6 +10,7 @@ the LLM only affects "what to do next", not "what the tool returns". Integrate t
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
 import secrets
@@ -26,13 +27,11 @@ from tia.cap.entry import (
     EntryCandidate,
     derive_payload_constraints,
 )
-from tia.cap.forms import FormField, PageForm
 from tia.cap.investigate import run_investigation
 from tia.cap.locks import TableLocks
 from tia.cap.navigation import accept_location, locate_page, page_feedback
 from tia.cap.read_evidence import collect_read_sql
 from tia.cap.read_path import resolve_session_read_path, session_names
-from tia.cap.request_plan import plan_request
 from tia.cap.schema import fetch_brief, render_brief
 from tia.cap.session import renew_session
 from tia.cap.write_sql import compile as compile_write
@@ -1137,46 +1136,87 @@ async def _stage_p5_read_request(
     The payload and the tag never appear here: this stage decides which page
     state is read (parameters, session, order), not what is written.
     """
-    planned = await plan_request(
-        client=LlmClient.from_env(),
-        goal="open this page so the row that carries the tag is selected and rendered",
-        page_url=state.read_url,
-        forms=[
-            PageForm(
-                action=state.read_url,
-                method=(state.read_location.method if state.read_location else "GET").lower(),
-                fields=[
-                    FormField(name=name, type="text")
-                    for name in state.notes.get("form_fields") or []
-                ],
-            )
-        ],
-        source_text=state.source_text,
-        payload="",
-        tag="",
-        hint=(
-            "the payload was just written; choose the navigation parameters "
-            "that make this page query and render rows (never a payload value)"
-        ),
-        fallback_fields=variants[0].values if variants else {},
-        fallback_method=(state.read_location.method if state.read_location else "GET").upper(),
-    )
-    if planned is None or not planned.values:
-        return variants
-    state.notes["read_request_plan"] = {
-        "source": planned.source,
-        "method": planned.method,
-        "values": planned.values,
-        "reason": planned.reason,
-    }
-    return [
-        EntryCandidate(
-            method=planned.method,
-            values=planned.values,
-            confidence=90 if planned.source == "llm" else 60,
-            basis={"plan": planned.source},
+    accepted: list[tuple[str, dict[str, str], str]] = []
+
+    async def call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        data = await state.kernel.call(tool, arguments)
+        return data if isinstance(data, dict) else {}
+
+    def _accept_read_request(reply: dict[str, Any]) -> tuple[bool, str]:
+        method = str(reply.get("method") or "GET").upper()
+        if method not in {"GET", "POST"}:
+            return False, "method must be GET or POST"
+        raw = reply.get("params")
+        if raw is not None and not isinstance(raw, dict):
+            return False, "params must be an object of name: value"
+        params = {
+            str(key): str(value)
+            for key, value in (raw or {}).items()
+            if value is not None
+        }
+        if len(params) > 8:
+            return False, "at most 8 parameters; keep only the ones the query needs"
+        accepted.append((method, params, str(reply.get("why") or "")))
+        return True, ""
+
+    context_parts = [
+        f"read page: {state.read_url}",
+        f"the page was opened as: {(state.read_location.method if state.read_location else 'GET').upper()} "
+        + json.dumps(dict(state.read_location.params) if state.read_location else {}, ensure_ascii=False),
+        f"form fields on the page: {', '.join(state.notes.get('form_fields') or []) or '(none)'}",
+    ]
+    if state.read_evidence:
+        context_parts.append(
+            "executed read SQL: "
+            + "; ".join(str(item.get("sql") or "") for item in state.read_evidence.get("reads") or [])
         )
-    ] + [c for c in variants if (c.method, c.values) != (planned.method, planned.values)]
+    context_parts.append("source of the read point:" + chr(10) + state.inference_text)
+    await run_investigation(
+        LlmClient.from_env(),
+        call,
+        agent="trigger",
+        stage="P5 read request",
+        task=(
+            "The row was just written. Decide how to open the read page so the "
+            "page queries and renders the rows, including the one just written. "
+            "Choose the navigation parameters, method and session the page "
+            "needs; do not put a payload, a probe value or a tag in them."
+        ),
+        context=chr(10).join(context_parts),
+        tools=[
+            "source_read",
+            "source_grep",
+            "db_read",
+            "form_parse",
+            "flow_lookup",
+            "http_request",
+            "trace_run",
+        ],
+        submit_schema=(
+            '{"method": "GET|POST", "params": {"<name>": "<value>"}, '
+            '"why": "<what in the page or source needs this parameter>"}'
+        ),
+        validate=_accept_read_request,
+        notes=state.notes,
+    )
+    if not accepted:
+        return variants
+    method, values, why = accepted[-1]
+    state.notes["read_request_plan"] = {
+        "source": "investigation",
+        "method": method,
+        "values": values,
+        "reason": why,
+    }
+    planned = EntryCandidate(
+        method=method,
+        values=values,
+        confidence=90,
+        basis={"plan": "investigation"},
+    )
+    return [planned] + [
+        c for c in variants if (c.method, c.values) != (method, values)
+    ]
 
 
 async def _stage_p6_cleanup(state: _TriggerState) -> int | None:
