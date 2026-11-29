@@ -27,7 +27,7 @@ from tia.cap.cleanup import (
     parent_links,
     remove_orphan_parents,
 )
-from tia.cap.delivery import DeliveryAttempt, deliver
+from tia.cap.delivery import Delivery, DeliveryAttempt, deliver
 from tia.cap.domscan import Document, echo_snapshot, parse
 from tia.cap.entry import entry_field
 from tia.cap.forms import FormField, PageForm, find_form, forms_from_document
@@ -1127,6 +1127,483 @@ async def _stage_i5_5_constraints(
     return ""
 
 
+async def _stage_i6_accept(
+    *,
+    kernel: Kernel,
+    case_id: str,
+    target: dict[str, Any],
+    tag: str,
+    payload: str,
+    form: _Form,
+    flow: dict[str, Any] | None,
+    raw_slice: dict[str, Any],
+    verify_url: str | None,
+    verify_entry: dict[str, Any] | None,
+    verify_values: dict[str, str] | None,
+    submitted: dict[str, Any],
+    delivery: Delivery | None,
+    read_file: str,
+    read_line: int,
+    sink_class: Any,
+    constraints: dict[str, Any],
+    text: str,
+    notes: dict[str, Any],
+    stages: list[StageRecord],
+) -> str:
+    """I6 Tri-state acceptance: in DB, on the read page, executable.
+
+    Returns the inject verdict; the tri-state facts land in notes.
+    """
+
+    def stage(name: str, ok: bool, note: str) -> None:
+        stages.append(StageRecord(stage=name, ok=ok, note=note))
+
+    async def call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        data = await kernel.call(tool, arguments)
+        return data if isinstance(data, dict) else {}
+
+    # ---- I6 tri-state acceptance: in DB / on page / executable ----
+    table = target["table"]
+    column = target["column"]
+    probe = await call(
+        "db_read",
+        {
+            "sql": f"SELECT COUNT(*) AS n FROM `{table}` WHERE `{column}` LIKE '%{tag}%'",
+        },
+    )
+    rows = probe.get("rows") or []
+    in_db = bool(rows and int(rows[0].get("n") or 0) > 0)
+    notes["tag_in_db"] = in_db
+    stage("I6", in_db, f"tag_in_db={in_db}")
+
+    # The read-side sink class decides the acceptance channel.  A SQL injection
+    # read page proves itself through the database probe, not through markup.
+    flow_class = str((flow or {}).get("sink_class") or "")
+    read_class = sink_class_for(flow_class or str(raw_slice.get("kind") or "Xss"))
+    found_values: dict[str, str] = {}
+    found_method = ""
+    read_channel = read_class.observation_channel()
+    sql_outcome = None
+    verify: dict[str, Any] | None = None
+    if read_channel == "sql_probe" and verify_url:
+        sql_entry = verify_entry or {}
+        sql_method = str(sql_entry.get("method") or "POST").upper()
+        sql_fields = [
+            str(item.get("name"))
+            for item in sql_entry.get("fields") or []
+            if isinstance(item, dict) and item.get("name")
+        ]
+        seeds: list[dict[str, str]] = []
+        if verify_values:
+            seed: dict[str, str] = {}
+            for name, value in verify_values.items():
+                token = str(value or "")
+                seed[str(name)] = tag if (len(token) == 4 and token.isalnum()) else token
+            if seed:
+                seeds.append(seed)
+        for name in sql_fields:
+            single = {name: tag}
+            if single not in seeds:
+                seeds.append(single)
+        if sql_fields:
+            combined = {name: tag for name in sql_fields}
+            if combined not in seeds:
+                seeds.append(combined)
+        sql_attempts: list[dict[str, Any]] = []
+        read_armed = False
+        if read_file and read_line:
+            with contextlib.suppress(ToolCallError):
+                await call(
+                    "probe_arm",
+                    {
+                        "case_id": case_id,
+                        "targets": [{"file": read_file, "line": read_line}],
+                        "output": f"inject-sqlread-{tag}.json",
+                    },
+                )
+                read_armed = True
+        try:
+            for values in seeds[:VERIFY_ATTEMPTS]:
+                arguments: dict[str, Any] = {
+                    "case_id": case_id,
+                    "url": verify_url,
+                    "method": sql_method,
+                }
+                if sql_method == "POST":
+                    arguments["body"] = urlencode(values)
+                    arguments["headers"] = {"Content-Type": "application/x-www-form-urlencoded"}
+                else:
+                    arguments["params"] = values
+                try:
+                    run = await call("probe_run", arguments)
+                except ToolCallError as exc:
+                    sql_attempts.append({"values": values, "error": exc.code.value})
+                    continue
+                queries = run.get("queries") or []
+                statements = [
+                    str(item.get("sql") or "") for item in queries if isinstance(item, dict)
+                ]
+                marker_seen = any(tag in statement for statement in statements)
+                sql_observation = Observation(
+                    channel="sql_probe",
+                    request={"url": verify_url, "method": sql_method, "values": values},
+                    payload=tag,
+                    marker_seen=marker_seen,
+                    facts={
+                        "sql_probe": {
+                            "executed": bool(queries),
+                            "error": str(run.get("error") or ""),
+                            "statements": statements[:3],
+                        }
+                    },
+                )
+                outcome = read_class.accept(sql_observation, "sql_probe")
+                sql_outcome = outcome
+                sql_attempts.append(
+                    {
+                        "values": values,
+                        "marker_seen": marker_seen,
+                        "executed": bool(queries),
+                        "level": outcome.level,
+                        "statements": statements[:2],
+                    }
+                )
+                if outcome.confirmed:
+                    break
+        finally:
+            if read_armed:
+                with contextlib.suppress(ToolCallError):
+                    await call("probe_disarm", {"case_id": case_id})
+        notes["verify_attempts"] = sql_attempts
+        notes["verify_on"] = "sql_probe"
+        if sql_outcome is not None:
+            notes["sql_probe_verdict"] = sql_outcome.level
+        sql_confirmed = bool(sql_outcome is not None and sql_outcome.confirmed)
+        verify = {
+            "found": sql_confirmed,
+            "best": {"executable": sql_confirmed, "context_kind": "sql_probe"},
+            "channel": "sql_probe",
+        }
+        stage("I6", sql_confirmed, f"sql_probe attempts={len(sql_attempts)}")
+
+    # Second-order XSS: the write entry and the read page differ. Fetch the read
+    # page with its own entry parameters before classifying the tag context.
+    verify_content_type = "text/html"
+    submitted_http = submitted.get("http") or {}
+    same_page_html = str(submitted_http.get("html") or "")
+    same_page_is_sink = not verify_url or verify_url == form.action
+    if read_channel != "sql_probe" and same_page_is_sink and same_page_html and tag in same_page_html:
+        # The write page already rendered the tag: one arm, one request covered both
+        # the write target and the read target.
+        verify = await call(
+            "verify_tag",
+            {
+                "tag": tag,
+                "payload": payload,
+                "html": same_page_html,
+                "content_type": str(submitted_http.get("content_type") or "text/html"),
+            },
+        )
+        notes["verify_on"] = "probe_page"
+        notes["verify_attempts"] = [{"values": dict(delivery.plan.values) if delivery is not None and delivery.plan else {}, "source": "probe_page",
+                                     "found": bool(verify.get("found"))}]
+    elif read_channel != "sql_probe" and verify_url and verify_url != form.action:
+        entry_method = str((verify_entry or {}).get("method") or "GET").upper()
+        entry_spec = [entry_field(item) for item in (verify_entry or {}).get("fields") or []]
+        read_forms: list[PageForm] = []
+        read_html = ""
+        try:
+            read_page = await call("http_request", {"method": "GET", "url": verify_url})
+            read_html = str(read_page.get("body") or "")
+            read_forms = forms_from_document(parse(read_html), verify_url)
+            notes["read_forms"] = [
+                {"action": form.action, "method": form.method, "fields": sorted(field.name for field in form.fields)}
+                for form in read_forms
+            ]
+        except ToolCallError as exc:
+            notes["read_page_error"] = str(
+                exc.envelope.error.message if exc.envelope.error else exc
+            )
+        # The read page's parameters come from the request the trigger proved,
+        # never from this agent's own guess work: the payload is not part of the
+        # read request and the tag is destroyed once this attempt is judged.
+        # The read page is opened as it is. The payload belongs to the write
+        # request, never to the read request: seeding the tag into a read
+        # parameter makes the page echo our own query string and look as if
+        # the row had been rendered. Only parameters the trigger actually used
+        # to observe the read path are replayed.
+        local_values: list[dict[str, str]] = [{}]
+        if verify_values:
+            seeded: dict[str, str] = {}
+            for name, value in verify_values.items():
+                if value not in (None, ""):
+                    seeded[str(name)] = str(value)
+            if seeded and seeded not in local_values:
+                local_values.append(seeded)
+        attempt_values = local_values
+        verify = None
+        attempts: list[dict[str, Any]] = []
+        read_armed = False
+        read_targets: list[dict[str, Any]] = []
+        if read_file and read_line:
+            read_targets.append({"file": read_file, "line": read_line})
+        for extra in notes.get("read_probe_targets") or []:
+            if isinstance(extra, dict) and extra.get("file") and extra not in read_targets:
+                read_targets.append(
+                    {"file": str(extra["file"]), "line": int(extra.get("line") or 0)}
+                )
+        if read_targets:
+            with contextlib.suppress(ToolCallError):
+                await call(
+                    "probe_arm",
+                    {
+                        "case_id": case_id,
+                        "targets": read_targets,
+                        "output": f"inject-read-{tag}.json",
+                    },
+                )
+                read_armed = True
+        queue: list[dict[str, str]] = [dict(seed) for seed in attempt_values]
+        used_plans = 0
+        observation = ""
+        index = 0
+        while index < len(queue) and len(attempts) < VERIFY_ATTEMPTS + 1:
+            values = queue[index]
+            index += 1
+            attempt_html: str | None = None
+            try:
+                fetched: dict[str, Any] | None = None
+                if read_armed:
+                    try:
+                        probe_page = await call(
+                            "probe_run",
+                            {
+                                "case_id": case_id,
+                                "url": verify_url,
+                                "method": entry_method,
+                                "params": values if entry_method == "GET" else {},
+                                "body": urlencode(values) if entry_method == "POST" else None,
+                                "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+                                "capture_html": True,
+                            },
+                        )
+                        fetched = dict(probe_page.get("http") or {})
+                        notes.setdefault("read_probe", []).append(probe_page.get("by_target"))
+                    except ToolCallError as exc:
+                        notes.setdefault("read_probe_errors", []).append(
+                            {"values": dict(values), "error": str(exc)}
+                        )
+                        read_armed = False
+                if fetched is None:
+                    if entry_method == "GET":
+                        fetched = await call(
+                            "http_request", {"method": "GET", "url": verify_url, "params": values}
+                        )
+                    else:
+                        fetched = await call(
+                            "http_request",
+                            {
+                                "method": "POST",
+                                "url": verify_url,
+                                "body": urlencode(values),
+                                "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+                            },
+                        )
+                attempt_html = str(fetched.get("html") or fetched.get("body") or "")
+                verify_content_type = str(fetched.get("content_type") or "text/html")
+                status = fetched.get("status")
+            except ToolCallError as exc:
+                attempts.append({"values": values, "error": str(exc)})
+                observation = str(exc)
+                if used_plans < 1:
+                    used_plans += 1
+                    again = await plan_request(
+                        client=LlmClient.from_env(),
+                        goal=(
+                            "open this page so the row that carries the tag is selected and rendered"
+                        ),
+                        page_url=verify_url,
+                        forms=read_forms
+                        or [
+                            PageForm(
+                                action=verify_url,
+                                method=entry_method.lower(),
+                                fields=[
+                                    FormField(
+                                        name=item.name,
+                                        type="numeric" if item.numeric else "text",
+                                    )
+                                    for item in entry_spec
+                                ],
+                            )
+                        ],
+                        html=read_html,
+                        source_text=str(notes.get("read_sink_code") or text),
+                        payload="",
+                        tag="",
+                        observation=observation,
+                        hint=(
+                            "the row was just written; choose the navigation parameters "
+                            "that make this page select and render rows, never a payload"
+                        ),
+                        fallback_fields=queue[0] if queue else {},
+                        fallback_method=entry_method,
+                    )
+                    if again is not None and again.source == "rejected":
+                        notes["read_request_plan_rejection"] = again.rejection
+                        observation = f"local validator rejected the plan: {again.rejection}"
+                    elif again is not None and again.source == "llm" and again.values:
+                        notes["read_request_plan"] = again.to_dict()
+                        queue.append(dict(again.values))
+                continue
+            this_verify = await call(
+                "verify_tag", {"tag": tag, "payload": payload, "html": attempt_html,
+                               "content_type": verify_content_type}
+            )
+            attempts.append(
+                {
+                    "values": values,
+                    "status": status,
+                    "found": bool(this_verify.get("found")),
+                    "shape": notes.get("payload_shape"),
+                    "executable": bool((this_verify.get("best") or {}).get("executable")),
+                    "context_kind": (this_verify.get("best") or {}).get("context_kind"),
+                }
+            )
+            if verify is None or (this_verify.get("found") and not bool(verify.get("found"))):
+                verify = this_verify
+            if tag and tag in attempt_html:
+                snapshot = echo_snapshot(attempt_html, tag)
+                if snapshot:
+                    notes.setdefault("read_snapshots", []).append(
+                        {"values": dict(values), "snapshot": snapshot}
+                    )
+            if this_verify.get("found"):
+                found_values = dict(values)
+                found_method = entry_method
+                break
+            lowered = attempt_html.lower()
+            snippet = ""
+            for keyword in ("error", "fatal", "warning", "invalid", "required", "not found"):
+                position = lowered.find(keyword)
+                if position >= 0:
+                    snippet = " ".join(
+                        attempt_html[max(0, position - 60): position + 140].split()
+                    )
+                    break
+            observation = f"HTTP {status}; the case tag is absent from the response"
+            if snippet:
+                observation += f"; page text: {snippet}"
+            if used_plans < 1 and index >= len(queue):
+                used_plans += 1
+                again = await plan_request(
+                    client=LlmClient.from_env(),
+                    goal="open this page so the row that carries the tag is selected and rendered",
+                    page_url=verify_url,
+                    forms=read_forms
+                    or [
+                        PageForm(
+                            action=verify_url,
+                            method=entry_method.lower(),
+                            fields=[
+                                FormField(
+                                    name=item.name,
+                                    type="numeric" if item.numeric else "text",
+                                )
+                                for item in entry_spec
+                            ],
+                        )
+                    ],
+                    html=read_html,
+                    source_text=str(notes.get("read_sink_code") or text),
+                    payload="",
+                    tag="",
+                    observation=observation,
+                    hint="the row was written but this request did not show it",
+                    fallback_fields=values,
+                    fallback_method=entry_method,
+                )
+                if again is not None and again.source == "rejected":
+                    notes["read_request_plan_rejection"] = again.rejection
+                    observation = f"local validator rejected the plan: {again.rejection}"
+                elif again is not None and again.source == "llm" and again.values:
+                    notes["read_request_plan"] = again.to_dict()
+                    queue.append(dict(again.values))
+        if read_armed:
+            with contextlib.suppress(ToolCallError):
+                await call("probe_disarm", {"case_id": case_id})
+        notes["verify_attempts"] = attempts
+        stage("I6", verify is not None, f"read page {verify_url} attempts={len(attempts)}")
+        if verify is None:
+            verify = await call("verify_tag", {"tag": tag, "payload": payload, "url": verify_url or form.action})
+        notes["verify_on"] = "read_page"
+    elif read_channel != "sql_probe":
+        try:
+            verify = await call("verify_tag", {"tag": tag, "payload": payload, "url": form.action})
+            notes["verify_on"] = "url"
+        except ToolCallError as exc:
+            notes["verify_error"] = str(exc)
+            verify = None
+    found = bool(verify.get("found") if verify else False)
+    best = (verify or {}).get("best") or {}
+    executable = bool(best.get("executable"))
+    notes.update({"tag_in_page": found, "executable": executable, "context_kind": best.get("context_kind")})
+    stage("I6", found, f"tag_in_page={found} executable={executable} kind={best.get('context_kind')}")
+
+    if found and verify is not None and read_channel != "sql_probe":
+        try:
+            if notes.get("verify_on") == "probe_page":
+                page_values = (
+                    dict(delivery.plan.values)
+                    if delivery is not None and delivery.plan
+                    else {}
+                )
+                method, target_url, fields = "POST", form.action, page_values
+            else:
+                method = str(found_method or (verify_entry or {}).get("method") or "POST").upper()
+                target_url = verify_url or form.action
+                fields = dict(found_values)
+            confirmed = await call(
+                "verify_tag",
+                {
+                    "url": target_url,
+                    "tag": tag,
+                    "payload": payload,
+                    "execute": True,
+                    "execute_method": method,
+                    "execute_fields": fields,
+                },
+            )
+            execution = confirmed.get("execution")
+            if isinstance(verify, dict):
+                verify["execution"] = execution
+            notes["execution"] = execution
+        except ToolCallError:
+            notes["execution"] = None
+
+    if sql_outcome is not None:
+        outcome = sql_outcome
+    else:
+        outcome = sink_class.accept(
+            Observation(
+                channel="inject",
+                marker_seen=found,
+                facts={
+                    "tag_in_db": in_db,
+                    "tag_in_page": found,
+                    "executable": executable,
+                    "execution": notes.get("execution"),
+                },
+            ),
+            context=str(constraints.get("context_kind") or ""),
+        )
+    verdict = inject_verdict(outcome)
+    notes["explanation"] = outcome.reason
+
+
+    return verdict
+
+
 async def _run_inject(
     raw_slice: dict[str, Any],
     base_url: str,
@@ -1334,7 +1811,6 @@ async def _run_inject(
                 parts.append("the case tag does not appear in the response")
         return "; ".join(parts)
 
-    observation = ""
     submitted: dict[str, Any] = {}
     sent_values: dict[str, str] = {}
     armed = False
@@ -1758,442 +2234,28 @@ async def _run_inject(
         return await _finish(kernel, result)
 
     # ---- I6 tri-state acceptance: in DB / on page / executable ----
-    table = target["table"]
-    column = target["column"]
-    probe = await call(
-        "db_read",
-        {
-            "sql": f"SELECT COUNT(*) AS n FROM `{table}` WHERE `{column}` LIKE '%{tag}%'",
-        },
+    verdict = await _stage_i6_accept(
+        kernel=kernel,
+        case_id=result.case_id,
+        target=target,
+        tag=tag,
+        payload=payload,
+        form=form,
+        flow=flow,
+        raw_slice=raw_slice,
+        verify_url=verify_url,
+        verify_entry=verify_entry,
+        verify_values=verify_values,
+        submitted=submitted,
+        delivery=delivery,
+        read_file=read_file,
+        read_line=read_line,
+        sink_class=sink_class,
+        constraints=constraints,
+        text=text,
+        notes=notes,
+        stages=stages,
     )
-    rows = probe.get("rows") or []
-    in_db = bool(rows and int(rows[0].get("n") or 0) > 0)
-    notes["tag_in_db"] = in_db
-    stage("I6", in_db, f"tag_in_db={in_db}")
-
-    # The read-side sink class decides the acceptance channel.  A SQL injection
-    # read page proves itself through the database probe, not through markup.
-    flow_class = str((flow or {}).get("sink_class") or "")
-    read_class = sink_class_for(flow_class or str(raw_slice.get("kind") or "Xss"))
-    found_values: dict[str, str] = {}
-    found_method = ""
-    read_channel = read_class.observation_channel()
-    sql_outcome = None
-    verify: dict[str, Any] | None = None
-    if read_channel == "sql_probe" and verify_url:
-        sql_entry = verify_entry or {}
-        sql_method = str(sql_entry.get("method") or "POST").upper()
-        sql_fields = [
-            str(item.get("name"))
-            for item in sql_entry.get("fields") or []
-            if isinstance(item, dict) and item.get("name")
-        ]
-        seeds: list[dict[str, str]] = []
-        if verify_values:
-            seed: dict[str, str] = {}
-            for name, value in verify_values.items():
-                token = str(value or "")
-                seed[str(name)] = tag if (len(token) == 4 and token.isalnum()) else token
-            if seed:
-                seeds.append(seed)
-        for name in sql_fields:
-            single = {name: tag}
-            if single not in seeds:
-                seeds.append(single)
-        if sql_fields:
-            combined = {name: tag for name in sql_fields}
-            if combined not in seeds:
-                seeds.append(combined)
-        sql_attempts: list[dict[str, Any]] = []
-        read_armed = False
-        if read_file and read_line:
-            with contextlib.suppress(ToolCallError):
-                await call(
-                    "probe_arm",
-                    {
-                        "case_id": result.case_id,
-                        "targets": [{"file": read_file, "line": read_line}],
-                        "output": f"inject-sqlread-{tag}.json",
-                    },
-                )
-                read_armed = True
-        try:
-            for values in seeds[:VERIFY_ATTEMPTS]:
-                arguments: dict[str, Any] = {
-                    "case_id": result.case_id,
-                    "url": verify_url,
-                    "method": sql_method,
-                }
-                if sql_method == "POST":
-                    arguments["body"] = urlencode(values)
-                    arguments["headers"] = {"Content-Type": "application/x-www-form-urlencoded"}
-                else:
-                    arguments["params"] = values
-                try:
-                    run = await call("probe_run", arguments)
-                except ToolCallError as exc:
-                    sql_attempts.append({"values": values, "error": exc.code.value})
-                    continue
-                queries = run.get("queries") or []
-                statements = [
-                    str(item.get("sql") or "") for item in queries if isinstance(item, dict)
-                ]
-                marker_seen = any(tag in statement for statement in statements)
-                sql_observation = Observation(
-                    channel="sql_probe",
-                    request={"url": verify_url, "method": sql_method, "values": values},
-                    payload=tag,
-                    marker_seen=marker_seen,
-                    facts={
-                        "sql_probe": {
-                            "executed": bool(queries),
-                            "error": str(run.get("error") or ""),
-                            "statements": statements[:3],
-                        }
-                    },
-                )
-                outcome = read_class.accept(sql_observation, "sql_probe")
-                sql_outcome = outcome
-                sql_attempts.append(
-                    {
-                        "values": values,
-                        "marker_seen": marker_seen,
-                        "executed": bool(queries),
-                        "level": outcome.level,
-                        "statements": statements[:2],
-                    }
-                )
-                if outcome.confirmed:
-                    break
-        finally:
-            if read_armed:
-                with contextlib.suppress(ToolCallError):
-                    await call("probe_disarm", {"case_id": result.case_id})
-        notes["verify_attempts"] = sql_attempts
-        notes["verify_on"] = "sql_probe"
-        if sql_outcome is not None:
-            notes["sql_probe_verdict"] = sql_outcome.level
-        sql_confirmed = bool(sql_outcome is not None and sql_outcome.confirmed)
-        verify = {
-            "found": sql_confirmed,
-            "best": {"executable": sql_confirmed, "context_kind": "sql_probe"},
-            "channel": "sql_probe",
-        }
-        stage("I6", sql_confirmed, f"sql_probe attempts={len(sql_attempts)}")
-
-    # Second-order XSS: the write entry and the read page differ. Fetch the read
-    # page with its own entry parameters before classifying the tag context.
-    verify_content_type = "text/html"
-    submitted_http = submitted.get("http") or {}
-    same_page_html = str(submitted_http.get("html") or "")
-    same_page_is_sink = not verify_url or verify_url == form.action
-    if read_channel != "sql_probe" and same_page_is_sink and same_page_html and tag in same_page_html:
-        # The write page already rendered the tag: one arm, one request covered both
-        # the write target and the read target.
-        verify = await call(
-            "verify_tag",
-            {
-                "tag": tag,
-                "payload": payload,
-                "html": same_page_html,
-                "content_type": str(submitted_http.get("content_type") or "text/html"),
-            },
-        )
-        notes["verify_on"] = "probe_page"
-        notes["verify_attempts"] = [{"values": dict(delivery.plan.values) if delivery is not None and delivery.plan else {}, "source": "probe_page",
-                                     "found": bool(verify.get("found"))}]
-    elif read_channel != "sql_probe" and verify_url and verify_url != form.action:
-        entry_method = str((verify_entry or {}).get("method") or "GET").upper()
-        entry_spec = [entry_field(item) for item in (verify_entry or {}).get("fields") or []]
-        read_forms: list[PageForm] = []
-        read_html = ""
-        try:
-            read_page = await call("http_request", {"method": "GET", "url": verify_url})
-            read_html = str(read_page.get("body") or "")
-            read_forms = forms_from_document(parse(read_html), verify_url)
-            notes["read_forms"] = [
-                {"action": form.action, "method": form.method, "fields": sorted(field.name for field in form.fields)}
-                for form in read_forms
-            ]
-        except ToolCallError as exc:
-            notes["read_page_error"] = str(
-                exc.envelope.error.message if exc.envelope.error else exc
-            )
-        # The read page's parameters come from the request the trigger proved,
-        # never from this agent's own guess work: the payload is not part of the
-        # read request and the tag is destroyed once this attempt is judged.
-        # The read page is opened as it is. The payload belongs to the write
-        # request, never to the read request: seeding the tag into a read
-        # parameter makes the page echo our own query string and look as if
-        # the row had been rendered. Only parameters the trigger actually used
-        # to observe the read path are replayed.
-        local_values: list[dict[str, str]] = [{}]
-        if verify_values:
-            seeded: dict[str, str] = {}
-            for name, value in verify_values.items():
-                if value not in (None, ""):
-                    seeded[str(name)] = str(value)
-            if seeded and seeded not in local_values:
-                local_values.append(seeded)
-        attempt_values = local_values
-        verify = None
-        attempts: list[dict[str, Any]] = []
-        read_armed = False
-        read_targets: list[dict[str, Any]] = []
-        if read_file and read_line:
-            read_targets.append({"file": read_file, "line": read_line})
-        for extra in notes.get("read_probe_targets") or []:
-            if isinstance(extra, dict) and extra.get("file") and extra not in read_targets:
-                read_targets.append(
-                    {"file": str(extra["file"]), "line": int(extra.get("line") or 0)}
-                )
-        if read_targets:
-            with contextlib.suppress(ToolCallError):
-                await call(
-                    "probe_arm",
-                    {
-                        "case_id": result.case_id,
-                        "targets": read_targets,
-                        "output": f"inject-read-{tag}.json",
-                    },
-                )
-                read_armed = True
-        queue: list[dict[str, str]] = [dict(seed) for seed in attempt_values]
-        used_plans = 0
-        observation = ""
-        index = 0
-        while index < len(queue) and len(attempts) < VERIFY_ATTEMPTS + 1:
-            values = queue[index]
-            index += 1
-            attempt_html: str | None = None
-            try:
-                fetched: dict[str, Any] | None = None
-                if read_armed:
-                    try:
-                        probe_page = await call(
-                            "probe_run",
-                            {
-                                "case_id": result.case_id,
-                                "url": verify_url,
-                                "method": entry_method,
-                                "params": values if entry_method == "GET" else {},
-                                "body": urlencode(values) if entry_method == "POST" else None,
-                                "headers": {"Content-Type": "application/x-www-form-urlencoded"},
-                                "capture_html": True,
-                            },
-                        )
-                        fetched = dict(probe_page.get("http") or {})
-                        notes.setdefault("read_probe", []).append(probe_page.get("by_target"))
-                    except ToolCallError as exc:
-                        notes.setdefault("read_probe_errors", []).append(
-                            {"values": dict(values), "error": str(exc)}
-                        )
-                        read_armed = False
-                if fetched is None:
-                    if entry_method == "GET":
-                        fetched = await call(
-                            "http_request", {"method": "GET", "url": verify_url, "params": values}
-                        )
-                    else:
-                        fetched = await call(
-                            "http_request",
-                            {
-                                "method": "POST",
-                                "url": verify_url,
-                                "body": urlencode(values),
-                                "headers": {"Content-Type": "application/x-www-form-urlencoded"},
-                            },
-                        )
-                attempt_html = str(fetched.get("html") or fetched.get("body") or "")
-                verify_content_type = str(fetched.get("content_type") or "text/html")
-                status = fetched.get("status")
-            except ToolCallError as exc:
-                attempts.append({"values": values, "error": str(exc)})
-                observation = str(exc)
-                if used_plans < 1:
-                    used_plans += 1
-                    again = await plan_request(
-                        client=LlmClient.from_env(),
-                        goal=(
-                            "open this page so the row that carries the tag is selected and rendered"
-                        ),
-                        page_url=verify_url,
-                        forms=read_forms
-                        or [
-                            PageForm(
-                                action=verify_url,
-                                method=entry_method.lower(),
-                                fields=[
-                                    FormField(
-                                        name=item.name,
-                                        type="numeric" if item.numeric else "text",
-                                    )
-                                    for item in entry_spec
-                                ],
-                            )
-                        ],
-                        html=read_html,
-                        source_text=str(notes.get("read_sink_code") or text),
-                        payload="",
-                        tag="",
-                        observation=observation,
-                        hint=(
-                            "the row was just written; choose the navigation parameters "
-                            "that make this page select and render rows, never a payload"
-                        ),
-                        fallback_fields=queue[0] if queue else {},
-                        fallback_method=entry_method,
-                    )
-                    if again is not None and again.source == "rejected":
-                        notes["read_request_plan_rejection"] = again.rejection
-                        observation = f"local validator rejected the plan: {again.rejection}"
-                    elif again is not None and again.source == "llm" and again.values:
-                        notes["read_request_plan"] = again.to_dict()
-                        queue.append(dict(again.values))
-                continue
-            this_verify = await call(
-                "verify_tag", {"tag": tag, "payload": payload, "html": attempt_html,
-                               "content_type": verify_content_type}
-            )
-            attempts.append(
-                {
-                    "values": values,
-                    "status": status,
-                    "found": bool(this_verify.get("found")),
-                    "shape": notes.get("payload_shape"),
-                    "executable": bool((this_verify.get("best") or {}).get("executable")),
-                    "context_kind": (this_verify.get("best") or {}).get("context_kind"),
-                }
-            )
-            if verify is None or (this_verify.get("found") and not bool(verify.get("found"))):
-                verify = this_verify
-            if tag and tag in attempt_html:
-                snapshot = echo_snapshot(attempt_html, tag)
-                if snapshot:
-                    notes.setdefault("read_snapshots", []).append(
-                        {"values": dict(values), "snapshot": snapshot}
-                    )
-            if this_verify.get("found"):
-                found_values = dict(values)
-                found_method = entry_method
-                break
-            lowered = attempt_html.lower()
-            snippet = ""
-            for keyword in ("error", "fatal", "warning", "invalid", "required", "not found"):
-                position = lowered.find(keyword)
-                if position >= 0:
-                    snippet = " ".join(
-                        attempt_html[max(0, position - 60): position + 140].split()
-                    )
-                    break
-            observation = f"HTTP {status}; the case tag is absent from the response"
-            if snippet:
-                observation += f"; page text: {snippet}"
-            if used_plans < 1 and index >= len(queue):
-                used_plans += 1
-                again = await plan_request(
-                    client=LlmClient.from_env(),
-                    goal="open this page so the row that carries the tag is selected and rendered",
-                    page_url=verify_url,
-                    forms=read_forms
-                    or [
-                        PageForm(
-                            action=verify_url,
-                            method=entry_method.lower(),
-                            fields=[
-                                FormField(
-                                    name=item.name,
-                                    type="numeric" if item.numeric else "text",
-                                )
-                                for item in entry_spec
-                            ],
-                        )
-                    ],
-                    html=read_html,
-                    source_text=str(notes.get("read_sink_code") or text),
-                    payload="",
-                    tag="",
-                    observation=observation,
-                    hint="the row was written but this request did not show it",
-                    fallback_fields=values,
-                    fallback_method=entry_method,
-                )
-                if again is not None and again.source == "rejected":
-                    notes["read_request_plan_rejection"] = again.rejection
-                    observation = f"local validator rejected the plan: {again.rejection}"
-                elif again is not None and again.source == "llm" and again.values:
-                    notes["read_request_plan"] = again.to_dict()
-                    queue.append(dict(again.values))
-        if read_armed:
-            with contextlib.suppress(ToolCallError):
-                await call("probe_disarm", {"case_id": result.case_id})
-        notes["verify_attempts"] = attempts
-        stage("I6", verify is not None, f"read page {verify_url} attempts={len(attempts)}")
-        if verify is None:
-            verify = await call("verify_tag", {"tag": tag, "payload": payload, "url": verify_url or form.action})
-        notes["verify_on"] = "read_page"
-    elif read_channel != "sql_probe":
-        try:
-            verify = await call("verify_tag", {"tag": tag, "payload": payload, "url": form.action})
-            notes["verify_on"] = "url"
-        except ToolCallError as exc:
-            notes["verify_error"] = str(exc)
-            verify = None
-    found = bool(verify.get("found") if verify else False)
-    best = (verify or {}).get("best") or {}
-    executable = bool(best.get("executable"))
-    notes.update({"tag_in_page": found, "executable": executable, "context_kind": best.get("context_kind")})
-    stage("I6", found, f"tag_in_page={found} executable={executable} kind={best.get('context_kind')}")
-
-    if found and verify is not None and read_channel != "sql_probe":
-        try:
-            if notes.get("verify_on") == "probe_page":
-                page_values = (
-                    dict(delivery.plan.values)
-                    if delivery is not None and delivery.plan
-                    else {}
-                )
-                method, target_url, fields = "POST", form.action, page_values
-            else:
-                method = str(found_method or (verify_entry or {}).get("method") or "POST").upper()
-                target_url = verify_url or form.action
-                fields = dict(found_values)
-            confirmed = await call(
-                "verify_tag",
-                {
-                    "url": target_url,
-                    "tag": tag,
-                    "payload": payload,
-                    "execute": True,
-                    "execute_method": method,
-                    "execute_fields": fields,
-                },
-            )
-            execution = confirmed.get("execution")
-            if isinstance(verify, dict):
-                verify["execution"] = execution
-            notes["execution"] = execution
-        except ToolCallError:
-            notes["execution"] = None
-
-    if sql_outcome is not None:
-        outcome = sql_outcome
-    else:
-        outcome = sink_class.accept(
-            Observation(
-                channel="inject",
-                marker_seen=found,
-                facts={
-                    "tag_in_db": in_db,
-                    "tag_in_page": found,
-                    "executable": executable,
-                    "execution": notes.get("execution"),
-                },
-            ),
-            context=str(constraints.get("context_kind") or ""),
-        )
-    verdict = inject_verdict(outcome)
-    notes["explanation"] = outcome.reason
 
     # ---- I7 cleanup: delete self-generated data, keep change record for rollback ----
     await _stage_i7_cleanup(
@@ -2202,7 +2264,7 @@ async def _run_inject(
         result=result,
         cleanup=cleanup,
         tag=tag,
-        column=str(target.get("column") or column),
+        column=str(target.get("column") or ""),
         stages=stages,
         notes=notes,
     )
