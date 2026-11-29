@@ -1418,6 +1418,8 @@ async def _run_inject(
     # read page proves itself through the database probe, not through markup.
     flow_class = str((flow or {}).get("sink_class") or "")
     read_class = sink_class_for(flow_class or str(raw_slice.get("kind") or "Xss"))
+    found_values: dict[str, str] = {}
+    found_method = ""
     read_channel = read_class.observation_channel()
     sql_outcome = None
     verify: dict[str, Any] | None = None
@@ -1627,13 +1629,21 @@ async def _run_inject(
         verify = None
         attempts: list[dict[str, Any]] = []
         read_armed = False
+        read_targets: list[dict[str, Any]] = []
         if read_file and read_line:
+            read_targets.append({"file": read_file, "line": read_line})
+        for extra in notes.get("read_probe_targets") or []:
+            if isinstance(extra, dict) and extra.get("file") and extra not in read_targets:
+                read_targets.append(
+                    {"file": str(extra["file"]), "line": int(extra.get("line") or 0)}
+                )
+        if read_targets:
             with contextlib.suppress(ToolCallError):
                 await call(
                     "probe_arm",
                     {
                         "case_id": result.case_id,
-                        "targets": [{"file": read_file, "line": read_line}],
+                        "targets": read_targets,
                         "output": f"inject-read-{tag}.json",
                     },
                 )
@@ -1647,44 +1657,46 @@ async def _run_inject(
             index += 1
             attempt_html: str | None = None
             try:
+                fetched: dict[str, Any] | None = None
                 if read_armed:
-                    probe_page = await call(
-                        "probe_run",
-                        {
-                            "case_id": result.case_id,
-                            "url": verify_url,
-                            "method": entry_method,
-                            "params": values if entry_method == "GET" else {},
-                            "body": urlencode(values) if entry_method == "POST" else None,
-                            "headers": {"Content-Type": "application/x-www-form-urlencoded"},
-                            "capture_html": True,
-                        },
-                    )
-                    page = probe_page.get("http") or {}
-                    attempt_html = str(page.get("html") or "")
-                    verify_content_type = str(page.get("content_type") or "text/html")
-                    status = page.get("status")
-                    notes.setdefault("read_probe", []).append(probe_page.get("by_target"))
-                elif entry_method == "GET":
-                    page = await call(
-                        "http_request", {"method": "GET", "url": verify_url, "params": values}
-                    )
-                    attempt_html = str(page.get("body") or "")
-                    verify_content_type = str(page.get("content_type") or "text/html")
-                    status = page.get("status")
-                else:
-                    page = await call(
-                        "http_request",
-                        {
-                            "method": "POST",
-                            "url": verify_url,
-                            "body": urlencode(values),
-                            "headers": {"Content-Type": "application/x-www-form-urlencoded"},
-                        },
-                    )
-                    attempt_html = str(page.get("body") or "")
-                    verify_content_type = str(page.get("content_type") or "text/html")
-                    status = page.get("status")
+                    try:
+                        probe_page = await call(
+                            "probe_run",
+                            {
+                                "case_id": result.case_id,
+                                "url": verify_url,
+                                "method": entry_method,
+                                "params": values if entry_method == "GET" else {},
+                                "body": urlencode(values) if entry_method == "POST" else None,
+                                "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+                                "capture_html": True,
+                            },
+                        )
+                        fetched = dict(probe_page.get("http") or {})
+                        notes.setdefault("read_probe", []).append(probe_page.get("by_target"))
+                    except ToolCallError as exc:
+                        notes.setdefault("read_probe_errors", []).append(
+                            {"values": dict(values), "error": str(exc)}
+                        )
+                        read_armed = False
+                if fetched is None:
+                    if entry_method == "GET":
+                        fetched = await call(
+                            "http_request", {"method": "GET", "url": verify_url, "params": values}
+                        )
+                    else:
+                        fetched = await call(
+                            "http_request",
+                            {
+                                "method": "POST",
+                                "url": verify_url,
+                                "body": urlencode(values),
+                                "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+                            },
+                        )
+                attempt_html = str(fetched.get("html") or fetched.get("body") or "")
+                verify_content_type = str(fetched.get("content_type") or "text/html")
+                status = fetched.get("status")
             except ToolCallError as exc:
                 attempts.append({"values": values, "error": str(exc)})
                 observation = str(exc)
@@ -1752,6 +1764,8 @@ async def _run_inject(
                         {"values": dict(values), "snapshot": snapshot}
                     )
             if this_verify.get("found"):
+                found_values = dict(values)
+                found_method = entry_method
                 break
             lowered = attempt_html.lower()
             snippet = ""
@@ -1824,7 +1838,7 @@ async def _run_inject(
     notes.update({"tag_in_page": found, "executable": executable, "context_kind": best.get("context_kind")})
     stage("I6", found, f"tag_in_page={found} executable={executable} kind={best.get('context_kind')}")
 
-    if executable and verify is not None and read_channel != "sql_probe":
+    if found and verify is not None and read_channel != "sql_probe":
         try:
             if notes.get("verify_on") == "probe_page":
                 page_values = (
@@ -1834,11 +1848,9 @@ async def _run_inject(
                 )
                 method, target_url, fields = "POST", form.action, page_values
             else:
-                attempts = notes.get("verify_attempts") or []
-                last = attempts[-1] if attempts else {}
-                method = str((verify_entry or {}).get("method") or "POST").upper()
+                method = str(found_method or (verify_entry or {}).get("method") or "POST").upper()
                 target_url = verify_url or form.action
-                fields = dict(last.get("values") or {})
+                fields = dict(found_values)
             confirmed = await call(
                 "verify_tag",
                 {

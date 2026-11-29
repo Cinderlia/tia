@@ -146,11 +146,25 @@ class XssSinkClass:
             return Outcome(False, "WRITE_NOT_REACHED", "Tag not in DB or page: write path not reached", 20)
         if tag_in_db and not tag_in_page:
             return Outcome(False, "WRITTEN_NOT_VISIBLE", "Write succeeded but not readable on page: read selector or session issue", 40)
-        if tag_in_db and tag_in_page and not executable:
+        if tag_in_db and tag_in_page:
+            # The page run in Chrome is the acceptance authority: a static
+            # shape analysis is only a prior, and the probe is only evidence
+            # that the read path executed.
+            state = self._execution_state(facts.get("execution"))
+            if state is True:
+                return Outcome(True, "EXECUTABLE", "Written, reflected and executed in Chrome", 95)
+            if state is False:
+                return Outcome(
+                    False, "NOT_EXECUTABLE", "Written and reflected, but Chrome did not execute the payload", 50
+                )
+            if not executable:
+                return Outcome(False, "NOT_EXECUTABLE", "Written and reflected, but context not executable", 50)
+            return Outcome(True, "EXECUTABLE", "In DB, in page, and context executable", 90)
+        if not executable:
             return Outcome(False, "NOT_EXECUTABLE", "Written and reflected, but context not executable", 50)
         if self._execution_state(facts.get("execution")) is False:
             return Outcome(False, "NOT_EXECUTABLE", "Static hit, but the payload did not execute in Chrome", 50)
-        return Outcome(True, "EXECUTABLE", "In DB, in page, and context executable", 90)
+        return Outcome(True, "EXECUTABLE", "In page, and context executable", 90)
 
     def diagnose(self, observation: Observation, outcome: Outcome) -> list[str]:
         hints: list[str] = []
