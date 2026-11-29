@@ -281,6 +281,10 @@ def classify_trigger(result: Any) -> FailureReport | None:
     notes: dict[str, Any] = getattr(result, "notes", None) or {}
     if verdict in {"EXECUTED", "EXECUTABLE"}:
         return None
+    if notes.get("read_path_error") == "READ_PATH_NOT_PROVEN":
+        # Nothing was written and no write statement exists: repeating the case
+        # with the same evidence would fail the same way, so it is not retried.
+        return None
     request, response, error = _attempt_material(notes)
     plan_error = str(notes.get("write_plan_error") or "")
     if plan_error:

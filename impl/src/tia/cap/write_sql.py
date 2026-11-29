@@ -36,12 +36,16 @@ Rules:
 - Put {{PAYLOAD}} exactly once, unquoted, at the position where the payload value
   belongs; the harness substitutes a complete SQL literal (quotes included).
   Never write the payload yourself: it changes between attempts.
-- {{ROW_ID}} may be used at most once for a primary key; it is replaced by one of
-  the RETURNED ROWS below. Prefer an UPDATE of a row the executed read returned,
-  so the read path will show the change; use INSERT when no row is usable.
-  If no RETURNED ROWS are listed below, do not use {{ROW_ID}}; write an INSERT.
-- UPDATE must have a WHERE clause. One statement only. No DDL, comments,
-  semicolons inside the statement, or multiple statements.
+- Prefer an UPDATE of one row listed under RETURNED ROWS: that row is the one the
+  read path already selects, so the sink will render the new value on the next read.
+- Write the primary key value yourself, as a literal copied from RETURNED ROWS.
+  Never invent or guess a key, and never use a placeholder. An integer key is bare,
+  a text key is quoted.
+- If RETURNED ROWS is empty, reply {"sql": "", "reason": "READ_PATH_NOT_PROVEN"}:
+  writing blind cannot reach a sink with no read path, so the harness will look for
+  the read path instead of writing.
+- UPDATE must have a WHERE clause selecting the row named by the key. One statement
+  only. No DDL, comments, semicolons inside the statement, or multiple statements.
 - The sink expression uses $rows[N]; N is a 0-based index into READ COLUMN
   ORDER below. Write the payload into the column at that index.
 """
@@ -158,8 +162,8 @@ def _prompt(
                 lines.append(f"   rows: {json.dumps(sample, ensure_ascii=False, default=str)[:1500]}")
     else:
         lines.append(
-            "EXECUTED READ: none captured. Explore the schema and write an INSERT "
-            "that satisfies every NOT NULL column and foreign key."
+            "EXECUTED READ: none captured. No row is proven to reach the sink; reply "
+            '{"sql": "", "reason": "READ_PATH_NOT_PROVEN"} instead of writing blind.'
         )
     order = column_order(observed, rows)
     if order:
@@ -170,7 +174,7 @@ def _prompt(
         lines.extend(f"  {index}: {name}" for index, name in enumerate(order))
     if rows:
         lines.append(
-            f"RETURNED ROWS (primary key `{pk}`, for {{{{ROW_ID}}}}): "
+            f"RETURNED ROWS (primary key `{pk}`): "
             + json.dumps(_rows_view(rows), ensure_ascii=False, default=str)[:2000]
         )
     if error:
@@ -282,6 +286,25 @@ def derive_column(template: str) -> str:
     return ""
 
 
+_WHERE_CLAUSE = re.compile(
+    r"\bwhere\b(?P<cond>.+?)(?:\border\s+by\b|\blimit\b|$)", re.IGNORECASE | re.DOTALL
+)
+_WHERE_EQUAL = re.compile(
+    r"`?(?P<col>[A-Za-z_][A-Za-z0-9_]*)`?\s*=\s*(?:'(?P<text>[^']*)'|(?P<num>-?\d+(?:\.\d+)?))"
+)
+
+
+def where_value(sql: str, column: str) -> str | None:
+    """The literal an UPDATE's WHERE clause compares ``column`` against."""
+    match = _WHERE_CLAUSE.search(sql)
+    if match is None:
+        return None
+    for item in _WHERE_EQUAL.finditer(match.group("cond")):
+        if item.group("col").lower() == column.lower():
+            return item.group("text") if item.group("text") is not None else item.group("num")
+    return None
+
+
 async def plan_write_sql(
     model: Any,
     *,
@@ -295,14 +318,25 @@ async def plan_write_sql(
     tag: str,
     error: str = "",
     pk: str = "id",
+    read_proven: bool = True,
 ) -> dict[str, Any]:
     """Ask the model for one write statement with a payload placeholder."""
     if model is None:
         raise _bad("no model is configured for the write statement")
+    if not rows and not read_proven:
+        # Writing without a proven read path is how a payload ends up in a row the
+        # sink never renders. The caller must resolve the read path instead.
+        raise ToolError(
+            ErrorCode.UNSUPPORTED,
+            "READ_PATH_NOT_PROVEN: no row is proven to reach this sink",
+            hint="resolve the session/login query first, or mark the slice not reproducible",
+        )
     row_values = [row.get(pk) for row in rows if row.get(pk) is not None]
     if not row_values and pk != "id":
         row_values = [row.get("id") for row in rows if row.get("id") is not None]
+    # Kept for replay of templates written before the model owned the key.
     row_id = row_values[0] if row_values else None
+    allowed_keys = {str(value) for value in row_values}
     feedback = error
     attempt_error = ""
     for _ in range(2):
@@ -323,6 +357,13 @@ async def plan_write_sql(
             reply, detail = await _raw_json(model, WRITE_PROMPT, prompt)
         template = str(reply.get("sql") or "").strip() if isinstance(reply, dict) else ""
         if not template:
+            reason = str(reply.get("reason") or "") if isinstance(reply, dict) else ""
+            if "READ_PATH_NOT_PROVEN" in reason:
+                raise ToolError(
+                    ErrorCode.UNSUPPORTED,
+                    "READ_PATH_NOT_PROVEN: the model found no row that reaches this sink",
+                    hint="resolve the session/login query first",
+                )
             attempt_error = f"the model returned no SQL: {str(reply)[:300]} {detail[:300]}"
             feedback = attempt_error
             continue
@@ -357,6 +398,15 @@ async def plan_write_sql(
             attempt_error = f"the SQL does not write the payload column {column!r}"
             feedback = attempt_error + "; put {{PAYLOAD}} in that column"
             continue
+        if statement.op == "update" and allowed_keys:
+            key_value = where_value(rendered, pk)
+            if key_value is not None and key_value not in allowed_keys:
+                attempt_error = (
+                    f"the UPDATE selects `{pk}`={key_value}, but the read returned "
+                    f"{sorted(allowed_keys)}"
+                )
+                feedback = attempt_error + "; copy a key from RETURNED ROWS"
+                continue
         return {
             "template": template,
             "sql": rendered,

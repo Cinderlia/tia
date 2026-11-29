@@ -30,11 +30,14 @@ from tia.cap.entry import (
 )
 from tia.cap.forms import FormField, PageForm
 from tia.cap.locks import TableLocks
+from tia.cap.read_path import resolve_session_read_path, session_names
 from tia.cap.request_plan import plan_request
 from tia.cap.schema import fetch_brief, render_brief
+from tia.cap.session import renew_session
 from tia.cap.write_sql import compile as compile_write
 from tia.cap.write_sql import plan_write_sql
 from tia.dom.state_probe import StateProbeRequest, constant_review, run_state_probe
+from tia.inf.accounts import load_accounts
 from tia.inf.reports import write_case_report
 from tia.inf.runtime import get_runtime
 from tia.inf.settings import attempt_limit
@@ -503,6 +506,59 @@ async def _sql_probe_verify(
         "sql_probe_level": outcome.level,
     }
 
+def _account_username(label: str) -> str:
+    """The username bound to an account label, for tracing a session read path."""
+    if not label:
+        return ""
+    try:
+        accounts = load_accounts(get_runtime().settings.accounts_path)
+    except Exception:  # noqa: BLE001 - a missing account file is a fact, not a crash
+        return ""
+    account = next((item for item in accounts if item.label == label), None)
+    return account.username if account is not None else ""
+
+
+async def _renew_page_session(account: str) -> bool:
+    """Log the writing account in again so the page reads the value just written."""
+    if not account:
+        return False
+    runtime = get_runtime()
+    try:
+        accounts = load_accounts(runtime.settings.accounts_path)
+    except Exception:  # noqa: BLE001
+        return False
+    item = next((entry for entry in accounts if entry.label == account), None)
+    if item is None:
+        return False
+    session = runtime.store.find_session(account, item.base_url)
+    if session is None:
+        return False
+    await renew_session(str(session["id"]))
+    return True
+
+
+async def _resolve_session_rows(
+    kernel: Kernel, *, sink_code: str, account: str, table: str, notes: dict[str, Any]
+) -> bool:
+    """Fill ``notes['read_rows']`` from the session's login query when possible."""
+    if not session_names(sink_code):
+        return False
+    resolved = await resolve_session_read_path(
+        kernel,
+        sink_code=sink_code,
+        account_username=_account_username(account),
+        table=table,
+    )
+    notes["read_path"] = {key: value for key, value in resolved.items() if key != "rows"}
+    rows = [dict(row) for row in resolved.get("rows") or []]
+    if not rows:
+        return False
+    notes["read_rows"] = rows[:8]
+    notes["read_sql"] = [str(resolved.get("read_sql") or "")]
+    notes["read_path_source"] = resolved.get("source")
+    return True
+
+
 async def run_trigger(
     raw_slice: dict[str, Any],
     *,
@@ -784,6 +840,23 @@ async def _run_trigger(
         ][:8]
     if read_evidence.get("error"):
         notes["read_sql_error"] = read_evidence["error"]
+    # A captured read proves the path even when the table is empty (an INSERT is
+    # then the right write). Without one, follow a session value back to the login
+    # query; if that fails too, writing would only touch rows the sink never reads.
+    read_proven = bool(read_evidence.get("reads"))
+    if not read_proven and sink_class.writes_database() and table:
+        try:
+            read_proven = await _resolve_session_rows(
+                kernel,
+                sink_code=str(sink.get("code") or ""),
+                account=str(notes.get("account") or ""),
+                table=table,
+                notes=notes,
+            )
+        except ToolError as exc:
+            notes["read_path"] = {"found": False, "reason": f"{exc.code.value}: {exc.message}"}
+        if not read_proven and session_names(str(sink.get("code") or "")):
+            notes["read_path_error"] = "READ_PATH_NOT_PROVEN"
 
     schema_text = ""
     # Give the model the NOT NULL/default/FK facts whether it updates or inserts.
@@ -828,6 +901,7 @@ async def _run_trigger(
             tag=tag,
             pk=str((table_meta.get("primary_key") or ["id"])[0]),
             error=feedback or "",
+            read_proven=read_proven,
         )
     except (ToolCallError, ToolError) as exc:
         notes["write_plan_error"] = f"{exc.code.value}: {exc.message}"
@@ -945,6 +1019,7 @@ async def _run_trigger(
                         payload=payload,
                         tag=tag,
                         error=f"{feedback}\n{db_error}".strip() if feedback else db_error,
+                        read_proven=read_proven,
                     )
                 except (ToolCallError, ToolError) as replan:
                     payload_attempts.append(
@@ -984,6 +1059,13 @@ async def _run_trigger(
             row = (found.get("rows") or [None])[0]
         except ToolCallError:
             row = None
+        # A session-backed sink prints the value cached at login, so the account
+        # has to log in again before the read page can show the fresh row.
+        if change_id is not None and notes.get("read_path_source"):
+            try:
+                notes["session_renewed"] = await _renew_page_session(str(notes.get("account") or ""))
+            except ToolError as exc:
+                notes["session_renew_error"] = f"{exc.code.value}: {exc.message}"
         candidates = await entry_candidates(
             entry_plan,
             tag=tag,
@@ -1381,6 +1463,12 @@ async def _run_trigger(
             )
         verdict = TriggerVerdict(trigger_verdict(outcome))
         explanation = outcome.reason
+    if verdict is not TriggerVerdict.EXECUTED and notes.get("read_path_error") == "READ_PATH_NOT_PROVEN":
+        verdict = TriggerVerdict.READ_PATH_NOT_PROVEN
+        explanation = (
+            "no write was attempted: no row or session query is proven to reach this "
+            f"sink (write plan: {notes.get('write_plan_error', 'skipped')})"
+        )
     if constraints:
         notes["explanation"] = (
             f"{explanation}; {len(constraints)} database condition(s) were required and "
