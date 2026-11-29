@@ -27,6 +27,7 @@ from tia.cap.cleanup import (
     parent_links,
     remove_orphan_parents,
 )
+from tia.cap.db_diff import db_diff, write_statements
 from tia.cap.delivery import Delivery, DeliveryAttempt, deliver
 from tia.cap.domscan import Document, echo_snapshot, parse
 from tia.cap.entry import entry_field
@@ -2253,6 +2254,12 @@ async def _stage_i0_5_constraints(
         trigger_trace=notes.get("trigger_trace") or notes.get("trigger_read_lines") or [],
         inject_trace=notes.get("inject_trace") or notes.get("read_probe_targets") or [],
         source_window=str(notes.get("source_window") or notes.get("text") or ""),
+        db_difference=db_diff(
+            read_sql=str(notes.get("read_sql") or ""),
+            write_sqls=write_statements(notes),
+            read_rows=notes.get("read_rows") or [],
+            stored_rows=notes.get("stored_rows") or [],
+        ),
     )
     stages.append(
         StageRecord(
