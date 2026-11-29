@@ -42,6 +42,29 @@ class ScriptedModel:
                     "why": "scripted test model",
                 },
             }
+        if stage.startswith("D2"):
+            root = _field(user, "site root:")
+            return {
+                "action": "submit",
+                "result": {
+                    "url": root,
+                    "method": "GET",
+                    "params": {},
+                    "account": "",
+                    "confidence": 80,
+                    "why": "scripted test model",
+                },
+            }
+        if stage.startswith("D3"):
+            field_name = _field(user, "payload field: ") or "target"
+            return {
+                "action": "submit",
+                "result": {
+                    "payload": "<script>alert(1)</script>tia-tag-slot",
+                    "field": field_name,
+                    "why": "scripted test model uses an HTML text sink",
+                },
+            }
         if stage.startswith("P1"):
             root = _field(user, "site root:")
             return {

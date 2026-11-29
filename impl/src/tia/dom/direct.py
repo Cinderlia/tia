@@ -13,6 +13,7 @@ inspecting slice features.
 
 from __future__ import annotations
 
+import json
 import os
 import secrets
 import string
@@ -20,7 +21,7 @@ from typing import Any
 from urllib.parse import urlencode
 
 from tia.ad.llm import LlmClient
-from tia.cap.delivery import DeliveryAttempt, deliver
+from tia.cap.delivery import DeliveryAttempt
 from tia.cap.domscan import parse
 from tia.cap.entry import (
     EntryPlan,
@@ -34,15 +35,16 @@ from tia.cap.forms import (
     forms_from_formparse,
     merge_forms,
 )
-from tia.cap.tags import TAG_SLOT
-from tia.cap.trace_view import make_trace_probe
+from tia.cap.investigate import prior_facts, run_investigation
+from tia.cap.navigation import accept_location
+from tia.cap.tags import TAG_SLOT, attach_tag, roll_tag
 from tia.dom.trigger import _POST_VAR_RE, StageRecord, TriggerResult, normalize_slice
 from tia.inf.accounts import public_catalog
 from tia.inf.reports import write_case_report
 from tia.inf.runtime import get_runtime
 from tia.inf.settings import attempt_limit
 from tia.orch.kernel import Kernel, LocalToolClient, ToolCallError, ToolClient
-from tia.orch.learning import hints_for, record_case
+from tia.orch.learning import record_case
 from tia.sinks.base import Observation, trigger_verdict
 from tia.sinks.registry import sink_class_for
 
@@ -111,33 +113,29 @@ async def run_direct(
     )
     stages.append(StageRecord("D1", True, f"file={file}:{line} method={plan.method} params={post_params}"))
 
-    # D2 Entry page, parsed by the same ``form_parse`` tool the inject agent uses.
-    page = await kernel.call("http_request", {"method": "GET", "url": base_url})
-    status = int(page.get("status", 0))
-    if status >= 400:
-        notes["page_status"] = status
-        stages.append(StageRecord("D2", False, f"page status {status}"))
-        return await _finish(kernel, case_id, "READ_NOT_REFLECTED", stages, notes)
-    body = str(page.get("body", ""))
-    parsed = await kernel.call(
-        "form_parse", {"html": body, "base_url": base_url, "max_forms": 20}
+    # D2 Entry: the model locates the page and the parameter that reaches the sink.
+    entry = await _stage_d2_entry(
+        kernel,
+        base_url=base_url,
+        file=file,
+        line=line,
+        sink_code=sink_code,
+        text=text,
+        params=post_params,
+        notes=notes,
+        stages=stages,
     )
-    doc_forms = forms_from_document(parse(body), base_url)
-    forms = merge_forms(doc_forms, forms_from_formparse(parsed.get("forms") or [], base_url))
-    param = _pick_param(plan, post_params, forms)
-    method = "post" if plan.method.upper() == "POST" else None
-    form = find_form(forms, param, method=method) or find_form(forms, param)
-    if form is None:
-        stages.append(StageRecord("D2", False, "no form on the entry page"))
-        return await _finish(kernel, case_id, "NOT_EXECUTED", stages, notes)
-    notes["entry"] = {
-        "url": form.action,
-        "method": form.method,
-        "param": param,
-        "fields": form.names,
-        "csrf_candidates": list(parsed.get("forms") and (parsed["forms"][0].get("csrf_candidates") or [])),
-    }
-    stages.append(StageRecord("D2", True, f"action={form.action} method={form.method} param={param}"))
+    if entry is None:
+        return await _finish(
+            kernel, case_id, str(notes.get("d2_verdict") or "READ_NOT_REFLECTED"), stages, notes
+        )
+    form = entry["form"]
+    param = entry["param"]
+    body = entry["body"]
+    notes["entry"] = entry["entry"]
+    stages.append(
+        StageRecord("D2", True, f"action={form.action} method={form.method} param={param}")
+    )
 
     # D3 Length budget through the same ``budget_solve`` tool used elsewhere.
     field = _field_for(form, param)
@@ -152,23 +150,27 @@ async def run_direct(
         "allowed": allowed,
         "limiting_factor": limits.get("limiting_factor"),
     }
+    notes["page_excerpt"] = body[:1500]
     stages.append(StageRecord("D3", True, f"maxlength={maxlength} allowed={allowed}"))
 
-    # D4 The model plans the request from the page itself; delivery sends it and
-    # turns a failed response into the observation for the next round. No local
-    # payload shape list and no local field whitelist: both are the model's job.
-    tag = _tag()
-    hints = hints_for(get_runtime().store, raw)
-    notes["learning"] = hints
-    constraints = f"max payload length {allowed} characters" if allowed else ""
-    if shape_hint:
-        constraints = (
-            f"{constraints}; the previous attempt failed, put the tag in a {shape_hint} "
-            "payload (html_tag needs a real tag such as <script>; attr_breakout must close "
-            "the current attribute and then open a tag or event handler)"
-        ).strip("; ")
-    if feedback:
-        notes["feedback"] = feedback
+    # D4 payload by the model, then the local form submission and verification.
+    crafted = await _stage_d3_payload(
+        kernel,
+        file=file,
+        line=line,
+        sink_code=sink_code,
+        text=text,
+        form=form,
+        param=param,
+        allowed=allowed,
+        feedback=feedback,
+        shape_hint=shape_hint,
+        notes=notes,
+        stages=stages,
+    )
+    if crafted is None:
+        return await _finish(kernel, case_id, "ENV_ERROR", stages, notes)
+    payload, field_name = crafted
 
     async def _send(
         method: str,
@@ -202,7 +204,7 @@ async def run_direct(
         }
 
     async def _accept(attempt: DeliveryAttempt, page: dict[str, Any]) -> bool:
-        used_tag = attempt.tag or tag
+        used_tag = attempt.tag or ""
         verify = await kernel.call(
             "verify_tag",
             {
@@ -213,56 +215,81 @@ async def run_direct(
             },
         )
         attempt.extra = {"verify": verify, "shape": _shape_of(attempt.payload, used_tag)}
-        return bool(verify.get("found") and (verify.get("best") or {}).get("executable"))
+        best = verify.get("best") if isinstance(verify.get("best"), dict) else {}
+        return bool(verify.get("found") and best.get("executable"))
 
-    delivery = await deliver(
-        client=LlmClient.from_env(),
-        goal=(
-            "submit the form so this page echoes the tag into the sink named above; "
-            "the payload must be HTML/JavaScript for a reflected XSS sink (not SQL), "
-            "contain the tag verbatim and land in an executable context"
-        ),
-        page_url=form.action,
-        forms=[form],
-        html=body,
-        source_text=text,
-        tag="",
-        sink=f"{file}:{line}\n{sink_code}",
-        payload=TAG_SLOT,
-        hint=_HINT,
-        constraints=constraints,
-        fallback_fields={item.name: item.value for item in form.fields},
-        fallback_method=form.method.upper(),
-        observation="\n".join(
-            part for part in (feedback, "\n".join(kernel.tool_errors[-3:])) if part
-        ),
-        max_rounds=_attempts(),
-        send=_send,
-        accounts=public_catalog(get_runtime().settings.accounts_path),
-        accept=_accept,
-        trace_probe=make_trace_probe(
-            kernel.call, case_id=case_id, file=file, line=line
-        ),
-    )
-    notes["delivery"] = {
-        "plan": delivery.plan.to_dict() if delivery.plan is not None else None,
-        "attempts": [item.to_dict() for item in delivery.attempts],
-    }
-    attempts = [
-        {
-            "shape": item.extra.get("shape"),
-            "payload": item.payload,
-            "delivered": not item.error,
-            "status": item.status,
-            "found": bool((item.extra.get("verify") or {}).get("found")),
-            "executable": bool(((item.extra.get("verify") or {}).get("best") or {}).get("executable")),
-            "context_kind": ((item.extra.get("verify") or {}).get("best") or {}).get("context_kind"),
-            "verify": item.extra.get("verify"),
-            "warnings": item.warnings,
-            "error": item.error,
-        }
-        for item in delivery.attempts
-    ]
+    attempts: list[dict[str, Any]] = []
+    last_feedback = ""
+    recrafts = 0
+    for step_index in range(max(1, _attempts())):
+        attempt_tag = roll_tag()
+        tagged_payload = attach_tag(payload, attempt_tag)
+        values = {item.name: item.value for item in form.fields}
+        values[field_name or param] = tagged_payload
+        page = await _send(
+            form.method.upper(), values, {}, entry.get("account", ""), form.action, None
+        )
+        attempt = DeliveryAttempt(
+            round=len(attempts),
+            method=form.method.upper(),
+            url=form.action,
+            values=values,
+            payload=tagged_payload,
+            plan_source="investigation",
+            account=str(entry.get("account") or ""),
+            tag=attempt_tag,
+            status=page.get("status"),
+            content_type=str(page.get("content_type") or "text/html"),
+            html=str(page.get("body") or ""),
+        )
+        ok = await _accept(attempt, page)
+        verify = (attempt.extra or {}).get("verify") or {}
+        best_verify = verify.get("best")
+        best: dict[str, Any] = best_verify if isinstance(best_verify, dict) else {}
+        attempts.append(
+            {
+                "shape": (attempt.extra or {}).get("shape"),
+                "payload": attempt.payload,
+                "delivered": page.get("status") is not None,
+                "status": attempt.status,
+                "found": bool(verify.get("found")),
+                "executable": bool(best.get("executable")),
+                "context_kind": best.get("context_kind"),
+                "reason": best.get("executable_reason"),
+                "html": attempt.html,
+                "tag": attempt_tag,
+                "verify": verify,
+            }
+        )
+        if ok:
+            break
+        last_feedback = (
+            f"attempt {len(attempts)} rendered the tag as {best.get('context_kind') or 'unknown'}; "
+            f"executable={bool(best.get('executable'))}; reason={best.get('executable_reason') or 'none'}. "
+            f"markup around the tag: {(best.get('chain_html') or '')[:600]}"
+        )
+        if recrafts >= 2 or step_index + 1 >= _attempts():
+            break
+        recrafts += 1  # noqa: SIM113 - one recraft per failed attempt, not the loop index
+        again = await _stage_d3_payload(
+            kernel,
+            file=file,
+            line=line,
+            sink_code=sink_code,
+            text=text,
+            form=form,
+            param=param,
+            allowed=allowed,
+            feedback=last_feedback,
+            shape_hint=str(best.get("context_kind") or ""),
+            notes=notes,
+            stages=stages,
+            rebuild=True,
+        )
+        if again is None:
+            break
+        payload, field_name = again
+
     notes["attempts"] = attempts
     stages.append(StageRecord("D4", True, f"attempts={len(attempts)}"))
 
@@ -275,18 +302,17 @@ async def run_direct(
     verdict = trigger_verdict(outcome)
     explanation = outcome.reason
     notes["explanation"] = explanation
-    stages.append(StageRecord("D5", verdict == "EXECUTED", explanation))
-    best = next((item for item in attempts if item.get("executable")), None) or next(
+    chosen = next((item for item in attempts if item.get("executable")), None) or next(
         (item for item in attempts if item.get("found")), None
     )
-    if best is not None:
-        notes["payload"] = best.get("payload")
+    if chosen is not None:
+        notes["payload"] = chosen.get("payload")
         notes["payload_constraints"] = {
             **derive_payload_constraints(
-                best.get("verify") or {},
+                chosen.get("verify") or {},
                 column=param,
                 column_length=maxlength,
-                payload=str(best.get("payload") or ""),
+                payload=str(chosen.get("payload") or ""),
             ),
             "field": param,
             "maxlength": maxlength,
@@ -458,3 +484,224 @@ def _sink_of(raw: dict[str, Any]) -> tuple[str, int, str]:
         line_text, _, code = rest.partition(" ")
         return head, int(line_text) if line_text.isdigit() else 0, code
     return str(raw.get("sinkFile") or ""), int(raw.get("sinkLine") or 0), str(raw.get("sinkCode") or "")
+
+
+async def _stage_d2_entry(
+    kernel: Kernel,
+    *,
+    base_url: str,
+    file: str,
+    line: int,
+    sink_code: str,
+    text: str,
+    params: list[str],
+    notes: dict[str, Any],
+    stages: list[StageRecord],
+) -> dict[str, Any] | None:
+    """D2: the model names the page and the parameter that reach the sink."""
+    model = LlmClient.from_env()
+    if model is None:
+        notes["d2_verdict"] = "ENV_ERROR"
+        stages.append(StageRecord("D2", False, "no model configured for D2"))
+        return None
+    accounts = public_catalog(get_runtime().settings.accounts_path)
+    accepted: list[Any] = []
+
+    def validate(reply: dict[str, Any]) -> tuple[bool, str]:
+        location = accept_location(reply, base_url=base_url, accounts=accounts)
+        if location is None:
+            return False, (
+                "url must be an absolute same-origin http(s) page, method GET or POST, "
+                "params an object with at most 8 scalar values and no probe tag"
+            )
+        accepted.append(location)
+        return True, ""
+
+    await run_investigation(
+        model,
+        kernel.call,
+        agent="direct",
+        stage="D2 page and entry",
+        task=(
+            "Locate the page that prints this sink and name the request parameters that "
+            "make it print. Read the sink, the code that includes it and the page's forms; "
+            "answer with the page url, the method, the parameters it needs and the account."
+        ),
+        context=chr(10).join(
+            [
+                f"site root: {base_url}",
+                f"sink: {file}:{line}",
+                f"sink code: {sink_code}",
+                f"params named by the slice: {', '.join(params) or '(none)'}",
+                f"accounts: {json.dumps(accounts, ensure_ascii=False)}",
+                "source around the sink:",
+                text[:4000],
+            ]
+        ),
+        tools=[
+            "source_read",
+            "source_grep",
+            "endpoint_search",
+            "includer_trace",
+            "form_parse",
+            "flow_lookup",
+            "http_request",
+            "trace_run",
+        ],
+        submit_schema=(
+            '{"url": "http://host/path.php", "method": "GET|POST", '
+            '"params": {"<name>": "<value>"}, "account": "<label or empty>", '
+            '"why": "<what in the source shows this page reaches the sink>"}'
+        ),
+        validate=validate,
+        notes=notes,
+        prior=prior_facts(notes),
+    )
+    if not accepted:
+        notes["d2_verdict"] = "READ_NOT_REFLECTED"
+        stages.append(StageRecord("D2", False, "the model did not name a page"))
+        return None
+    location = accepted[-1]
+    request: dict[str, Any] = {"method": "GET", "url": location.url}
+    if location.params:
+        request["params"] = location.params
+    if location.account:
+        request["account_label"] = location.account
+    page = await kernel.call("http_request", request)
+    status = int(page.get("status") or 0)
+    notes["page_status"] = status
+    if status >= 400:
+        notes["d2_verdict"] = "READ_NOT_REFLECTED"
+        stages.append(StageRecord("D2", False, f"page status {status}"))
+        return None
+    body = str(page.get("body") or "")
+    parsed = await kernel.call(
+        "form_parse", {"html": body, "base_url": location.url, "max_forms": 20}
+    )
+    doc_forms = forms_from_document(parse(body), location.url)
+    forms = merge_forms(
+        doc_forms, forms_from_formparse(parsed.get("forms") or [], location.url)
+    )
+    names = {name for form in forms for name in form.names}
+    located_params = [str(key) for key in (location.params or {})]
+    param = next((name for name in located_params if name in names), "")
+    if not param:
+        param = _pick_param(infer_entry(text), params, forms)
+    form = find_form(forms, param)
+    if form is None and forms:
+        form = forms[0]
+    if form is None:
+        notes["d2_verdict"] = "NOT_EXECUTED"
+        stages.append(StageRecord("D2", False, "no form on the entry page"))
+        return None
+    notes["entry_location"] = location.to_dict()
+    return {
+        "form": form,
+        "param": param,
+        "body": body,
+        "account": location.account,
+        "entry": {
+            "url": form.action,
+            "method": form.method,
+            "param": param,
+            "fields": form.names,
+            "page_url": location.url,
+            "params": dict(location.params or {}),
+            "account": location.account,
+            "csrf_candidates": list(
+                (parsed.get("forms") or [{}])[0].get("csrf_candidates") or []
+            ),
+        },
+    }
+
+
+async def _stage_d3_payload(
+    kernel: Kernel,
+    *,
+    file: str,
+    line: int,
+    sink_code: str,
+    text: str,
+    form: PageForm,
+    param: str,
+    allowed: int,
+    feedback: str,
+    shape_hint: str,
+    notes: dict[str, Any],
+    stages: list[StageRecord],
+    rebuild: bool = False,
+) -> tuple[str, str] | None:
+    """D3: the model crafts the payload that should execute in this sink."""
+    model = LlmClient.from_env()
+    if model is None:
+        stages.append(StageRecord("D3", False, "no model configured for D3"))
+        return None
+    fields = {item.name: item.value for item in form.fields}
+    accepted: list[tuple[str, str]] = []
+
+    def validate(reply: dict[str, Any]) -> tuple[bool, str]:
+        payload = str(reply.get("payload") or "")
+        field = str(reply.get("field") or param)
+        if TAG_SLOT not in payload:
+            return False, f"payload must contain the marker {TAG_SLOT}"
+        bare = payload.replace(TAG_SLOT, "").strip()
+        if not bare or not any(ch in bare for ch in "<&\"'"):
+            return False, (
+                "the marker alone is not a payload: put the markup that should execute "
+                f"around {TAG_SLOT}"
+            )
+        if allowed and len(payload) > allowed:
+            return False, f"payload is {len(payload)} characters; the field allows {allowed}"
+        if field and fields and field not in fields:
+            return False, f"field must be one of {sorted(fields)}"
+        accepted.append((payload, field))
+        return True, ""
+
+    context_parts = [
+        f"sink: {file}:{line}",
+        f"sink code: {sink_code}",
+        f"form: {form.action} ({form.method})",
+        f"form fields: {json.dumps(fields, ensure_ascii=False)}",
+        f"payload field: {param}",
+        f"max payload length: {allowed or '(unknown)'} characters",
+        "source around the sink:",
+        text[:4000],
+    ]
+    if shape_hint:
+        context_parts.append(f"the previous read rendered the tag in this context: {shape_hint}")
+    if feedback:
+        context_parts.append(f"feedback from the last attempt: {feedback}")
+    await run_investigation(
+        model,
+        kernel.call,
+        agent="direct",
+        stage="D3 rebuild payload" if rebuild else "D3 payload",
+        task=(
+            "Craft the payload that should execute when this page prints the sink. Put the "
+            f"marker {TAG_SLOT} inside it; local code replaces the marker with one fresh tag "
+            "per attempt. Match the real context the sink prints into and the field length; "
+            "for an HTML text sink that means markup such as <script>alert(1)</script> or "
+            "<img src=x onerror=alert(1)>. Never send the marker alone."
+        ),
+        context=chr(10).join(context_parts),
+        tools=[
+            "source_read",
+            "source_grep",
+            "context_classify",
+            "filter_analyze",
+            "http_request",
+            "trace_run",
+        ],
+        submit_schema=(
+            '{"payload": "<value to submit, containing ' + TAG_SLOT + '>", '
+            '"field": "<form field name>", "why": "<what in the sink proves it executes>"}'
+        ),
+        validate=validate,
+        notes=notes,
+        prior=prior_facts(notes),
+    )
+    if not accepted:
+        stages.append(StageRecord("D3", False, "no payload was crafted"))
+        return None
+    notes["payload_from_model"] = True
+    return accepted[-1]
