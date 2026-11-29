@@ -2497,127 +2497,57 @@ def _params_from_constraint(item: dict[str, str]) -> dict[str, str]:
     return pairs
 
 
-async def _stage_i0_5_sql(
+async def _prepare_extra_constraints(
+    store: Any,
     *,
-    kernel: Kernel,
-    case_id: str,
+    run_id: str,
+    read_slice_id: str,
     base_url: str,
-    raw_slice: dict[str, Any],
-    constraints: list[dict[str, Any]],
-    text: str,
-    notes: dict[str, Any],
-    stages: list[StageRecord],
-) -> str:
-    """I0.5 SQL constraints: satisfy each condition through the application.
-
-    One constraint at a time: ask pairing for a write slice that reaches the
-    column, then let the model locate the action page that sets it, send it,
-    and prove the value landed.  No payload is involved at this step.
-    """
+    items: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """Ask pairing for a write slice per I0.5 condition, as I1 does for trigger's."""
     from tia.dom.pairing_agent import respond as respond_pairing
-    from tia.inf.runtime import get_runtime
 
-    def stage(name: str, ok: bool, note: str) -> None:
-        stages.append(StageRecord(stage=name, ok=ok, note=note))
-
-    async def call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        data = await kernel.call(tool, arguments)
-        return data if isinstance(data, dict) else {}
-
-    store = get_runtime().store
-    run_id = str(notes.get("run_id") or "")
-    read_slice_id = str(notes.get("read_slice_id") or "")
-    for item in constraints[:3]:
+    constraints: list[dict[str, Any]] = []
+    candidates: dict[str, list[dict[str, Any]]] = {}
+    for index, item in enumerate(items[:3], start=1):
         table = str(item.get("table") or "")
         column = str(item.get("column") or "")
         wanted = str(item.get("wanted") or item.get("value") or "")
         if not table or not column:
-            stage("I0.5", False, "sql constraint without a table or column")
-            return "CONSTRAINT_UNSAT"
-        candidate_raw: dict[str, Any] | None = None
-        if run_id:
-            request_id = store.add_pair_request(
-                run_id=run_id,
-                read_slice_id=read_slice_id,
-                kind="constraint",
-                table=table,
-                column=column,
-                op=str(item.get("op") or "set"),
-                value=wanted,
-                direction="constraint",
-            )
-            await respond_pairing(store, run_id)
-            row = store.get_pair_request(request_id) or {}
-            for candidate in row.get("candidates") or []:
-                slice_row = store.get_slice(str(candidate.get("write_slice_id") or ""))
-                if slice_row is not None:
-                    candidate_raw = dict(slice_row["slice"])
-                    break
-        if candidate_raw is None:
-            stage("I0.5", False, f"no write slice reaches {table}.{column}")
-            _stage_trace(notes, "I0.5", f"no write slice reaches {table}.{column}", "CONSTRAINT_UNSAT")
-            return "CONSTRAINT_UNSAT"
-        action: dict[str, Any] = {}
-
-        def _accept_action(
-            reply: dict[str, Any], sink: dict[str, Any] = action
-        ) -> tuple[bool, str]:
-            url = str(reply.get("url") or "")
-            method = str(reply.get("method") or "POST").upper()
-            values = reply.get("values")
-            if not url or not url.startswith(("http://", "https://")):
-                return False, "url must be an absolute http(s) address"
-            if method not in {"GET", "POST"}:
-                return False, "method must be GET or POST"
-            if not isinstance(values, dict):
-                return False, "values must be an object of field names to values"
-            sink.update({"url": url, "method": method, "values": {str(k): str(v) for k, v in values.items()}})
-            return True, ""
-
-        await run_investigation(
-            LlmClient.from_env(),
-            call,
-            agent="inject",
-            stage="I0.5 sql constraint",
-            task=(
-                f"Make the application store {table}.{column} = {wanted!r}. Find "
-                "the page of this site that changes it (open pages with "
-                "http_request to see the forms), then answer with the exact "
-                "request the browser would send. Write slice that reaches the "
-                f"column: {candidate_raw.get('sinkFile')}:{candidate_raw.get('sinkLine')}"
-            ),
-            context="base url: " + base_url + chr(10) + "sink code:" + chr(10) + str(candidate_raw.get("sinkCode") or text),
-            tools=["http_request", "source_read", "source_grep", "form_parse", "flow_lookup", "db_schema", "db_read"],
-            submit_schema='{"url": "<action url>", "method": "POST", "values": {"<field>": "<value>"}, "why": "<how this sets it>"}',
-            validate=_accept_action,
-            notes=notes,
+            continue
+        constraint_id = f"i0.5-{index}"
+        constraints.append(
+            {
+                "constraint_id": constraint_id,
+                "table": table,
+                "column": column,
+                "value": wanted,
+                "predicate": item.get("constraint") or "",
+                "source": "i0.5",
+            }
         )
-        if not action:
-            stage("I0.5", False, f"no action page found for {table}.{column}")
-            return "CONSTRAINT_UNSAT"
-        if action["method"] == "GET":
-            page = await call("http_request", {"method": "GET", "url": action["url"], "params": action["values"]})
-        else:
-            page = await call(
-                "http_request",
-                {"method": "POST", "url": action["url"], "body": urlencode(action["values"]), "headers": {"Content-Type": "application/x-www-form-urlencoded"}},
-            )
-        status = int(page.get("status") or 0)
-        literal = "'" + wanted.replace("'", "''") + "'"
-        check = await call(
-            "db_read",
-            {"sql": f"SELECT * FROM `{table}` WHERE `{column}` = {literal} LIMIT 1"},
+        if not run_id:
+            continue
+        request_id = store.add_pair_request(
+            run_id=run_id,
+            read_slice_id=read_slice_id,
+            kind="constraint",
+            table=table,
+            column=column,
+            op="set",
+            value=wanted,
+            direction="constraint",
         )
-        rows = list(check.get("rows") or [])
-        notes.setdefault("i0_5_sql_attempts", []).append(
-            {"constraint": item.get("constraint") or f"{table}.{column}={wanted}", "url": action["url"], "status": status, "rows": len(rows)}
-        )
-        _stage_trace(notes, "I0.5", f"{table}.{column}={wanted} via {action['url']} -> status {status}, rows {len(rows)}")
-        if not rows:
-            stage("I0.5", False, f"{table}.{column} still not {wanted} after the action")
-            return "CONSTRAINT_UNSAT"
-        stage("I0.5", True, f"{table}.{column}={wanted} through {action['url']}")
-    return ""
+        await respond_pairing(store, run_id)
+        row = store.get_pair_request(request_id) or {}
+        options: list[dict[str, Any]] = []
+        for candidate in row.get("candidates") or []:
+            option = dict(candidate)
+            option["page_url"] = base_url
+            options.append(option)
+        candidates[constraint_id] = options
+    return constraints, candidates
 
 
 async def _stage_i0_5_constraints(
@@ -3020,17 +2950,39 @@ async def _run_inject(
             else:
                 sql_items.append(item)
         if sql_items:
+            from tia.inf.runtime import get_runtime
+
             notes.setdefault("i0_5_sql_constraints", []).extend(sql_items)
-            sql_failure = await _stage_i0_5_sql(
+            extra_plan, extra_candidates = await _prepare_extra_constraints(
+                get_runtime().store,
+                run_id=str(notes.get("run_id") or ""),
+                read_slice_id=str(notes.get("read_slice_id") or ""),
+                base_url=base_url,
+                items=sql_items,
+            )
+            _stage_trace(
+                notes,
+                "I0.5",
+                f"{len(extra_plan)} sql constraints merged into I5.5",
+            )
+            merged_plan = {
+                "constraints": list((constraint_plan or {}).get("constraints") or [])
+                + extra_plan,
+            }
+            merged_candidates = dict(pair_candidates or {})
+            merged_candidates.update(extra_candidates)
+            sql_failure = await _stage_i5_5_constraints(
                 kernel=kernel,
                 case_id=result.case_id,
                 base_url=base_url,
-                raw_slice=raw_slice,
-                constraints=sql_items,
-                text=text,
+                target=target,
+                tag=tag,
+                constraint_plan=merged_plan,
+                pair_candidates=merged_candidates,
                 notes=notes,
                 stages=stages,
             )
+            _stage_trace(notes, "I5.5", "extra constraints applied", sql_failure)
             if sql_failure:
                 verdict = sql_failure
                 break
