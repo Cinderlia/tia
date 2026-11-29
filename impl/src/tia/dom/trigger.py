@@ -1232,6 +1232,12 @@ def _p4_accept(reply: dict[str, Any], *, table: str, columns: list[str]) -> tupl
         return False, "payload is required"
     if TAG_SLOT not in payload:
         return False, f"payload must contain the marker {TAG_SLOT}"
+    bare = payload.replace(TAG_SLOT, "").strip()
+    if not bare or not any(ch in bare for ch in "<&\"'"):
+        return False, (
+            "the marker alone is not a payload: put the markup that should execute "
+            f"in the sink around {TAG_SLOT}"
+        )
     if not sql:
         return False, "sql is required"
     if TAG_SLOT not in sql:
@@ -1305,7 +1311,10 @@ async def _stage_p4_craft(
             "Write the payload that reaches this sink and the single SQL statement that stores "
             f"it in {state.table}. Put the marker {TAG_SLOT} where the payload goes; local code "
             "replaces it with one fresh tag per attempt. Prefer an UPDATE of a row the read path "
-            "returns, and set the column that the sink actually prints."
+            "returns, and set the column that the sink actually prints. The sink is shown above: "
+            "write the value that should execute there — when the stored value is printed as HTML "
+            "text, that means markup such as <script>alert(1)</script> or "
+            "<img src=x onerror=alert(1)>; append the marker to it. Never send the marker alone."
         ),
         context=chr(10).join(context_parts),
         tools=["source_read", "source_grep", "context_classify", "filter_analyze", "db_schema", "trace_run"],
