@@ -153,9 +153,11 @@ async def test_inject_baseline_dirty(runtime: Any) -> None:
     assert result.verdict == "BASELINE_DIRTY"
 
 
-async def test_inject_no_form(runtime: Any) -> None:
+async def test_inject_sends_the_request_even_without_a_form(runtime: Any) -> None:
     result = await run_inject(_slice(), base_url="http://127.0.0.1/xvwa/", client=FakeInjectClient(page=PAGE_PLAIN))
-    assert result.verdict == "NO_HTTP_ENTRY"
+    # A page without a form is still an entry: the request is forged as planned.
+    assert result.notes.get("entry_free_request")
+    assert result.verdict != "NO_HTTP_ENTRY"
 
 
 class FakeTriggerClient(FakeInjectClient):

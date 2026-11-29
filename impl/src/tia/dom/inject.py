@@ -766,6 +766,8 @@ async def _stage_i2_entry(
     verify_url: str | None,
     notes: dict[str, Any],
     stages: list[StageRecord],
+    feedback: str = "",
+    depth: int = 0,
 ) -> tuple[list[_Form], list[str], dict[str, str], str, str]:
     """I2 Entry reconstruction: locate the write page, then read its form.
 
@@ -850,6 +852,25 @@ async def _stage_i2_entry(
         notes["write_location"] = relocated.to_dict()
     if int(page.get("status", 0)) >= 400:
         stage("I2", False, f"entry HTTP {page.get('status')}")
+        if depth < 2:
+            # The page the model named does not exist: hand back the raw request
+            # and the raw response, and let it choose another entry itself.
+            retry_feedback = _entry_feedback(page_url, page, [], sink_file)
+            return await _stage_i2_entry(
+                kernel=kernel,
+                base_url=base_url,
+                sink=sink,
+                sink_file=sink_file,
+                sink_line=sink_line,
+                raw_slice=raw_slice,
+                text=text,
+                params=params,
+                verify_url=verify_url,
+                notes=notes,
+                stages=stages,
+                feedback=retry_feedback,
+                depth=depth + 1,
+            )
         return [], [], {}, page_url, "PATH_UNREACHABLE"
     base_url = page_url
     document = parse(str(page.get("body") or ""))
@@ -946,19 +967,46 @@ async def _stage_i2_entry(
             notes["entry_fallback"] = "endpoint"
             notes["entry_url"] = picked[0].action
             stage("I2", True, f"entry endpoint={picked[0].method} {picked[0].action}")
-    if not forms:
-        stage("I2", False, "No POST form on page")
-        return [], [], {}, page_url, "NO_HTTP_ENTRY"
     column_params = _column_params(text)
     notes["column_params"] = column_params
+    if not forms:
+        # No form on the page is not a missing entry: the handler may be a bare
+        # script, an AJAX endpoint or a page that only accepts a forged POST.
+        # Ship the request the model asked for and let the response decide.
+        method = ((write_location.method if write_location else "POST") or "POST").lower()
+        model_params = dict(write_location.params) if write_location else {}
+        names = list(dict.fromkeys([*params, *column_params.values(), *model_params]))
+        if not names:
+            names = ["payload"]
+        forms = [
+            _Form(
+                action=page_url,
+                method=method,
+                fields={name: str(model_params.get(name, "")) for name in names},
+                types={name: "text" for name in names},
+            )
+        ]
+        notes["entry_free_request"] = {
+            "url": page_url,
+            "method": method,
+            "fields": names,
+        }
+        stage("I2", True, f"free request {method.upper()} {page_url} fields={names}")
     candidates = [
         parameter
         for column, parameter in column_params.items()
         if any(parameter in form.fields for form in forms)
     ] or [name for name in params if any(name in form.fields for form in forms)]
     if not candidates:
-        stage("I2", False, f"form fields {sorted(set().union(*[set(f.fields) for f in forms]))} do not match params {params}")
-        return [], [], {}, page_url, "ENTRY_AMBIGUOUS"
+        # The model named a parameter the page never shows; keep it anyway.
+        fallback_name = next(iter(column_params.values()), "") or (params[0] if params else "")
+        if not fallback_name:
+            fallback_name = "payload"
+            for form in forms:
+                form.fields.setdefault(fallback_name, "")
+                form.types.setdefault(fallback_name, "text")
+        candidates = [fallback_name]
+        notes["entry_forced_field"] = fallback_name
     notes["candidates"] = candidates
     stage("I2", True, f"forms={len(forms)} candidate fields={candidates}")
 
@@ -1699,6 +1747,18 @@ async def _stage_i5_deliver(
         for name, value in form.fields.items()
     }
     fallback[field_name] = payload
+    # A hidden token from the entry GET can be stale by the time the write is
+    # sent; take one fresh page and copy whatever token that page carries.
+    # Everything else is shipped as the model planned it: field formats in the
+    # browser are not a server-side rule.
+    refreshed = await _refresh_tokens(
+        call,
+        page_url=str(notes.get("entry_url") or base_url),
+        action=form.action,
+        values=fallback,
+    )
+    if refreshed:
+        notes["tokens_refreshed"] = sorted(refreshed)
     plan_forms = [
         PageForm(
             action=item.action,
@@ -2147,6 +2207,60 @@ async def _stage_i5_deliver(
 
 
     return delivery, submitted, payload, ""
+
+
+async def _refresh_tokens(
+    call: Any,
+    *,
+    page_url: str,
+    action: str,
+    values: dict[str, str],
+) -> list[str]:
+    """Copy the CSRF token from a fresh page into the request, if one exists."""
+    if not page_url:
+        return []
+    try:
+        page = await call("http_request", {"method": "GET", "url": page_url})
+    except ToolCallError:
+        return []
+    if int(page.get("status") or 0) >= 400:
+        return []
+    html_text = str(page.get("body") or "")
+    forms = forms_from_document(parse(html_text), page_url)
+    if not forms:
+        return []
+    match = next((item for item in forms if item.action == action), None) or forms[0]
+    names: list[str] = []
+    for item in match.fields:
+        wanted = item.name in values or re.search(
+            r"token|csrf|nonce|security|authenticity", item.name, re.I
+        )
+        if item.type == "hidden" and wanted and item.value:
+            values[item.name] = item.value
+            names.append(item.name)
+    return names
+
+
+def _entry_feedback(
+    url: str, page: dict[str, Any], forms: list[_Form], sink_file: str
+) -> str:
+    """Give the model the raw request and response of a failed entry attempt."""
+    status = page.get("status")
+    body = str(page.get("body") or "")
+    parts = [
+        f"the write request was {url} and the response was HTTP {status}",
+        f"the sink is {sink_file}",
+    ]
+    if body:
+        parts.append("page text: " + " ".join(body[:600].split()))
+    shown = [f"{item.method.upper()} {item.action}" for item in forms[:5]]
+    if shown:
+        parts.append("forms on that page: " + "; ".join(shown))
+    parts.append(
+        "choose the page or endpoint that actually carries the write; the same "
+        "page text above may link to it"
+    )
+    return "\n".join(parts)
 
 
 def _params_from_constraint(item: dict[str, str]) -> dict[str, str]:
