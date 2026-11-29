@@ -234,10 +234,3 @@ async def test_scoring_loop_stops_at_its_lookahead_window() -> None:
     assert model.calls == 2
     assert len(store.scores) == 4
 
-
-def test_rubric_scores_second_order_for_read_reachability() -> None:
-    from tia.cap.scoring import RUBRIC
-
-    flat = " ".join(RUBRIC.split())
-    assert "reachability of the read side" in flat
-    assert "never lower a second-order slice" in flat

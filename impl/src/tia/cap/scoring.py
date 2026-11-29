@@ -40,29 +40,24 @@ RUBRIC = """You score vulnerability-verification candidates for an automated que
 The score is a prior in 0-100. It orders work; it is never a verdict.
 
 Anchors:
-- 100: the harness already ran this exact site in an earlier campaign. Only the harness sets 100.
 - 70-99: likely to execute: executable sink, reachable input, no sanitizer, no strong prerequisite.
 - 50-69: possible: needs a state, a login, a specific branch, or the read side is uncertain.
 - 30-49: weak: sanitizer or encoding on the path, long path, or several prerequisites.
 - 0-29: unlikely: dead code, unreachable entry, admin-only path without a legitimate account.
 
-What the score steers:
-- A first-order slice (a direct slice, or a request-only sink) is scored for the trigger's job
-  there: how likely one request path can make the sink execute the payload.
-- A second-order slice is scored for the trigger's job there, and that job is reachability of
-  the read side, not execution: how likely the application reaches this read site and renders
-  a value it stored earlier. Writing the value, pairing and execution are downstream work.
-- Therefore never lower a second-order slice because its request has no parameter, because the
-  read line has no probe, or because no pairing candidate exists yet. Those are the trigger's
-  job to prove, not a property of the slice.
+For a second-order slice, score how likely the application is to reach the read site and render a previously stored value.
 
-Second-order anchors (judge the read side):
-- 85-95: the read page prints a stored database column into HTML (a SELECT row field echoed
-  into the page), needs no account and no parameter for the application to display it.
-- 60-80: the same, but the page needs a login, a moderator action, or a branch before it
-  renders the stored value.
-- below 50: the read site does not render stored data, is dead code, or the output is safely
-  encoded by the template.
+- 70–99: The page renders the stored value, and the evidence shows that all required prerequisites are met.
+- 50–69: The page can render the stored value, but a required login, state, or branch remains unconfirmed.
+- 30–49: A possible read path exists, but the evidence does not establish that the stored value reaches the rendered page.
+- 0–29: The read site is unreachable, or the page does not render the stored value.
+
+Template encoding alone does not lower a reachability score. An encoded value can still be rendered.
+
+What the score steers:
+- Score each slice using only evidence relevant to its type.
+- For a first-order slice (a direct slice or a request-only sink), assess how likely a single request path is to cause the sink to execute the payload.
+- For a second-order slice, assess only how likely the application is to reach the read site and render a previously stored value. Do not lower the score solely because the request has no parameters, the read line has no probe, or no pairing candidate has been identified.
 
 Contrast: on one page, a slice that echoes a database row and a slice that echoes a request
 parameter are not equal. The row-echo slice is judged by whether the rows are reachable, not
@@ -71,16 +66,6 @@ when the current request carries no payload.
 
 Never write any of these as a reason to lower a second-order score: "no write path", "no
 pairing candidate", "no request parameter", "no probe on the read line", "write side unknown".
-They describe downstream work, not this slice.
-
-Rules:
-- Judge the evidence only. Never add or remove points because a slice is first-order or
-  second-order; the run order is not evidence.
-- Reward: executable sink context, direct input, a DB observation channel, a write path that
-  can carry the payload, short paths, prior successes on the same site.
-- Penalize: sanitizers, encodings, long paths, missing parameters, prerequisites the tool
-  cannot satisfy.
-- A candidate that needs pairing is not worse for that reason alone.
 """
 
 SLICE_PROMPT = """Score every slice below. Reply with JSON only:

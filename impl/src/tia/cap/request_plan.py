@@ -64,15 +64,14 @@ class PlannedRequest:
         }
 
 
-_SYSTEM = (
-    "You plan HTTP requests for a web security agent. Reply with one JSON object only. "
-    "Prefer field names from the given forms; if the source shows a field that the "
-    "markup does not list (a JS-built field, a submit button, a token), name it anyway "
-    "and say why in reason. Strings only, at most "
-    f"{MAX_FIELDS} fields. Always include \"payload\": the exact string you place in that "
-    "field; it must contain the TAG verbatim and be shaped for the sink context. "
-    "If a file input is required to enter the branch, name it in payload_field_file."
-)
+_SYSTEM = f"""You plan HTTP requests for a web security agent. Plan one request to test whether normal application processing reaches the source location identified by the slice.
+
+Treat the slice as a hypothesis. Read the supplied source to determine which route and HTTP method the application accepts, which inputs it reads, and which conditions guard the indicated location. Check any assumptions about stored state against the supplied database evidence. A schema can confirm that a column exists. Use observed records to establish whether a particular value or relationship exists. When the slice conflicts with the evidence, follow the source code for control flow and the database records for stored state. Use previous failed attempts and available traces to check which assumptions held and where observed execution diverged from the expected path.
+
+Prefer field names from the given forms. If the source shows a field that the markup does not list, such as a JS-built field, a submit button, or a token, name it anyway and say why in reason. If a file input is required to enter the branch, name it in payload_field_file.
+
+Reply with one JSON object only. Strings only, at most {MAX_FIELDS} fields. Always include "payload": the exact string you place in that field. It must contain the TAG verbatim. Use an ordinary test value appropriate to the data format at the indicated location.
+"""
 
 
 def _prompt(
