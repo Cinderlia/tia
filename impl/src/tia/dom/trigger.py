@@ -30,6 +30,7 @@ from tia.cap.entry import (
 )
 from tia.cap.forms import FormField, PageForm
 from tia.cap.locks import TableLocks
+from tia.cap.read_evidence import collect_read_sql
 from tia.cap.read_path import resolve_session_read_path, session_names
 from tia.cap.request_plan import plan_request
 from tia.cap.schema import fetch_brief, render_brief
@@ -161,6 +162,127 @@ def _select_lines(lines: list[dict[str, Any]], table: str, limit: int = _MAX_REA
             if len(found) >= limit:
                 break
     return found
+
+
+#: A sink expression reaches a column through ``$row['column']`` (any variable).
+_SINK_COLUMN = re.compile(r"\[\s*['\"]([A-Za-z_][A-Za-z0-9_]*)['\"]\s*\]")
+
+
+def _observed_from_evidence(
+    evidence: dict[str, Any],
+) -> tuple[list[str], dict[str, list[str]]]:
+    """Tables an executed statement touched, with the columns it returned.
+
+    The probe reports the result metadata mysqld hands back (``org_table`` is the
+    real table behind an alias), so this needs no SQL parsing and no source guess.
+    """
+    order: list[str] = []
+    columns: dict[str, list[str]] = {}
+
+    def remember(table: str, names: list[str] | None = None) -> None:
+        name = table.strip().strip("`")
+        if not name:
+            return
+        if name not in order:
+            order.append(name)
+        if names:
+            bucket = columns.setdefault(name, [])
+            for column in names:
+                if column and column not in bucket:
+                    bucket.append(column)
+
+    for probe in evidence.get("probes") or []:
+        for query in probe.get("queries") or []:
+            by_table: dict[str, list[str]] = {}
+            for column_field in query.get("fields") or []:
+                if not isinstance(column_field, dict):
+                    continue
+                table = str(column_field.get("org_table") or column_field.get("table") or "")
+                column = str(column_field.get("org_name") or column_field.get("name") or "")
+                by_table.setdefault(table, []).append(column)
+            for table, names in by_table.items():
+                remember(table, names)
+            write = query.get("write")
+            if isinstance(write, dict):
+                remember(str(write.get("table") or ""))
+    return order, columns
+
+
+def _pick_storage(
+    observed: list[str],
+    columns: dict[str, list[str]],
+    sink_code: str,
+    flow: dict[str, Any] | None,
+) -> tuple[str, list[str], str]:
+    """Choose the table the sink prints, preferring the evidence that names it."""
+    if flow:
+        table = str(flow.get("table") or flow.get("table_name") or "")
+        if table:
+            return table, [str(column) for column in flow.get("columns") or []], "flow"
+    for column in _SINK_COLUMN.findall(sink_code or ""):
+        for table, names in columns.items():
+            if column in names:
+                return table, [column], "read_metadata"
+    if observed:
+        table = observed[0]
+        return table, list(columns.get(table) or []), "read_metadata"
+    return "", [], ""
+
+
+async def _resolve_storage(
+    kernel: Kernel,
+    *,
+    case_id: str,
+    base_url: str,
+    sink_file: str,
+    sink_line: int,
+    sink_code: str,
+    read_lines: list[dict[str, Any]],
+    inference_text: str,
+    params: list[str],
+    flow: dict[str, Any] | None,
+    notes: dict[str, Any],
+) -> dict[str, Any]:
+    """Resolve ``(table, columns)`` from the SQL the read path really executed."""
+    evidence: dict[str, Any] = {}
+    try:
+        evidence = await collect_read_sql(
+            kernel.call,
+            case_id=case_id,
+            url=base_url,
+            sink_file=sink_file,
+            sink_line=sink_line,
+            account=str(notes.get("account") or ""),
+        )
+    except Exception as exc:  # noqa: BLE001 - evidence capture is best effort
+        notes["read_evidence_error"] = str(exc)
+    observed, by_table = _observed_from_evidence(evidence)
+    table, columns, source = _pick_storage(observed, by_table, sink_code, flow)
+    if not table:
+        # Last resort only: a slice whose read path left no trace still gets one
+        # chance from the source window, and this is recorded as such.
+        inferred = _infer_target(inference_text, params)
+        table = str(inferred.get("table") or "")
+        columns = [str(column) for column in inferred.get("insert_columns") or []]
+        source = "source_fallback" if table else ""
+    if source:
+        notes["inference_source"] = source
+    reads: list[dict[str, Any]] = []
+    for probe in evidence.get("probes") or []:
+        for query in probe.get("queries") or []:
+            sql = str(query.get("sql") or "").strip()
+            if sql:
+                reads.append({"sql": sql, "rows": list(query.get("rows") or [])[:8]})
+    return {
+        "table": table,
+        "columns": columns,
+        "observed_tables": observed,
+        "read_evidence": {
+            "reads": reads,
+            "statements": list(evidence.get("statements") or []),
+            "trace_id": evidence.get("trace_id"),
+        },
+    }
 
 
 async def _capture_read_sql(
@@ -720,31 +842,16 @@ async def _run_trigger(
             for window in node_windows
         ]
     )
-    inferred = _infer_target(inference_text, params)
-    table = inferred["table"]
-    columns = inferred["insert_columns"]
-    if not table and flow:
-        table = str(flow.get("table") or flow.get("table_name") or "")
-        columns = [str(column) for column in (flow.get("columns") or [])]
-        if table:
-            notes["inference_source"] = "flow"
-    if not table:
-        stages.append(StageRecord("P1", False, "Failed to infer target table from source code"))
-        return done(TriggerResult(case_id=case_id, verdict="SQL_ERROR", residue=None,
-                                  report=await kernel.report(), stages=stages, notes=notes,
-                                  trace=kernel.trace))
+    # The target table belongs to P2b: this stage only locates the read points
+    # and the entry, and a slice without a table yet is not a failed slice.
     post_vars = sorted(set(_POST_VAR_RE.findall(source_text))) or params
     entry_plan = infer_entry(inference_text)
     read_lines = [line for line in source["lines"] if isinstance(line, dict)]
     for window in node_windows:
         read_lines.extend(line for line in window["lines"] if isinstance(line, dict))
-    read_line = _read_line(read_lines, table)
     notes.update(
         {
-            "table": table,
-            "columns": columns,
             "post_vars": post_vars,
-            "read_line": read_line,
             "read_entry": {
                 "method": entry_plan.method,
                 "has_filter": entry_plan.has_filter,
@@ -755,15 +862,7 @@ async def _run_trigger(
             },
         }
     )
-
-    targets = (
-        [{"table": table, "column": col, "mode": "insert"} for col in columns]
-        if columns
-        else [{"table": table, "mode": "insert"}]
-    )
-    kernel.set_write_targets(targets)
-    await kernel.call("case_note", {"case_id": case_id, "key": "write_targets", "value": targets})
-    stages.append(StageRecord("P1", True, f"table={table} columns={columns} post_vars={post_vars}"))
+    stages.append(StageRecord("P1", True, f"post_vars={post_vars}"))
 
     # P2 Read point reachable (no PHP probe in this environment; using HTTP + schema as fallback evidence) ----
     page = await kernel.call("http_request", {"method": "GET", "url": base_url})
@@ -787,14 +886,66 @@ async def _run_trigger(
                                   trace=kernel.trace))
     stages.append(StageRecord("P2", True, f"HTTP {status}, form fields {form_fields}"))
 
-    # P3 Prepare data ----------------------------------------------------------
-    schema = await kernel.call("db_schema", {"table": table})
-    table_meta = schema["tables"][0]
+    # P2b Resolve the storage from the executed SQL -----------------------------
+    # The table is a fact of the read path (result metadata / executed statement),
+    # never a guess from the sink's source window. A slice with no such evidence
+    # ends here honestly instead of writing blind.
+    storage = await _resolve_storage(
+        kernel,
+        case_id=case_id,
+        base_url=base_url,
+        sink_file=sink_file,
+        sink_line=sink_line,
+        sink_code=str(sink.get("code") or ""),
+        read_lines=read_lines,
+        inference_text=inference_text,
+        params=params,
+        flow=flow,
+        notes=notes,
+    )
+    table = str(storage.get("table") or "")
+    columns = [str(column) for column in storage.get("columns") or []]
+    read_evidence = dict(storage.get("read_evidence") or {})
+    observed = [str(name) for name in storage.get("observed_tables") or []]
+    if not table:
+        stages.append(
+            StageRecord("P2b", False, "READ_PATH_NOT_PROVEN: no executed statement names the storage")
+        )
+        return done(TriggerResult(case_id=case_id, verdict="READ_PATH_NOT_PROVEN", residue=None,
+                                  report=await kernel.report(), stages=stages, notes=notes,
+                                  trace=kernel.trace))
+    if table not in observed:
+        observed.insert(0, table)
+    read_line = _read_line(read_lines, table)
+    notes.update(
+        {
+            "table": table,
+            "columns": columns,
+            "read_line": read_line,
+            "observed_tables": observed,
+        }
+    )
+    targets = [{"table": name, "mode": "observed"} for name in observed]
+    kernel.set_write_targets(targets)
+    await kernel.call("case_note", {"case_id": case_id, "key": "write_targets", "value": targets})
+    stages.append(StageRecord("P2b", True, f"table={table} columns={columns} observed={len(targets)}"))
+
+    # P3 Read the schema when it is reachable -----------------------------------
+    # The model writes the statement itself; a failing statement is repaired with
+    # the database error plus this schema, so the first attempt needs no schema.
+    table_meta: dict[str, Any] = {"columns": [], "primary_key": []}
+    try:
+        schema = await kernel.call("db_schema", {"table": table})
+        table_meta = dict(schema["tables"][0])
+    except (ToolCallError, ToolError) as exc:
+        notes["schema_error"] = f"{exc.code.value}: {exc.message}"
     notes["table_meta"] = {
-        "columns": [c["name"] for c in table_meta["columns"]],
+        "columns": [c["name"] for c in table_meta.get("columns") or []],
         "primary_key": table_meta.get("primary_key", []),
     }
-    stages.append(StageRecord("P3", True, f"Table {table} has {len(table_meta['columns'])} columns"))
+    stages.append(
+        StageRecord("P3", True, f"Table {table} has {len(notes['table_meta']['columns'])} known columns")
+    )
 
     # P4 Craft payload candidates from the sink context and write them --------
     tag = _tag()
@@ -827,12 +978,13 @@ async def _run_trigger(
     ]
     column_length = {c["name"]: c.get("length") for c in table_meta["columns"]}
     payload_column = value_columns[0] if value_columns else ""
-    # Capture the statement the application actually runs before anything is
+    # P2b already captured the statement the application runs, before anything is
     # written: its SELECT list fixes which `$rows[i]` maps to which column, and
     # its rows tell the model which row the read path will render.
-    read_evidence = await _capture_read_sql(
-        kernel, case_id, sink_file, read_lines, table, base_url, tag
-    )
+    if not read_evidence.get("reads"):
+        read_evidence = await _capture_read_sql(
+            kernel, case_id, sink_file, read_lines, table, base_url, tag
+        )
     if read_evidence.get("reads"):
         notes["read_sql"] = [str(item["sql"]) for item in read_evidence["reads"]]
         notes["read_rows"] = [
@@ -859,14 +1011,20 @@ async def _run_trigger(
             notes["read_path_error"] = "READ_PATH_NOT_PROVEN"
 
     schema_text = ""
-    # Give the model the NOT NULL/default/FK facts whether it updates or inserts.
-    try:
-        brief = await fetch_brief(kernel.call, table, payload_columns=value_columns)
-    except (ToolCallError, ValueError) as exc:
-        notes["schema_brief_error"] = str(exc)
-    else:
+
+    async def read_schema_text() -> str:
+        """Fetch the table schema only when a statement failed and needs repair."""
+        nonlocal schema_text
+        if schema_text:
+            return schema_text
+        try:
+            brief = await fetch_brief(kernel.call, table, payload_columns=value_columns)
+        except (ToolCallError, ValueError) as exc:
+            notes["schema_brief_error"] = str(exc)
+            return ""
         schema_text = render_brief(brief)
         notes["schema_brief"] = brief.to_dict()
+        return schema_text
     # The application writes rows as well (the verification POST submits the
     # form), so tag-based cleanup covers both our direct writes and the app's.
     if case is not None:
@@ -894,7 +1052,7 @@ async def _run_trigger(
             sink=f"{sink.get('file')}:{sink.get('line')}\n{sink.get('code')}",
             table=table,
             columns=value_columns,
-            schema=schema_text,
+            schema="",
             observed=list(read_evidence.get("reads") or []),
             rows=list(notes.get("read_rows") or []),
             payload=payloads[0][1] if payloads else f"{payload_base}{tag}",
@@ -1013,7 +1171,7 @@ async def _run_trigger(
                         sink=f"{sink.get('file')}:{sink.get('line')}\n{sink.get('code')}",
                         table=table,
                         columns=value_columns,
-                        schema=schema_text,
+                        schema=await read_schema_text(),
                         observed=list(read_evidence.get("reads") or []),
                         rows=list(notes.get("read_rows") or []),
                         payload=payload,

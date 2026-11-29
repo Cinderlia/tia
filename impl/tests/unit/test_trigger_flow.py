@@ -139,8 +139,11 @@ async def test_trigger_stage_order_and_verdict(runtime: Any) -> None:
     result = await run_trigger(_slice(), base_url="http://127.0.0.1/xvwa/", client=client)
     assert result.verdict == "EXECUTED"
     assert result.residue == 0
-    assert [stage.stage for stage in result.stages] == ["P0", "P1", "P2", "P3", "P4", "P5", "P6", "P6"]
+    assert [stage.stage for stage in result.stages] == [
+        "P0", "P1", "P2", "P2b", "P3", "P4", "P5", "P6", "P6",
+    ]
     assert result.notes["table"] == "comments"
+    assert result.notes["inference_source"] == "source_fallback"
     assert result.notes["tag"] in result.notes["payload"]
     # DB writes and acceptance must actually occur
     assert "db_write" in client.calls and "verify_tag" in client.calls and "db_undo" in client.calls
