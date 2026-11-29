@@ -139,8 +139,13 @@ class LlmClient:
                                 headers=headers,
                             )
                         except httpx.HTTPError as exc:
-                            _LOG.debug("llm guess skipped: %s", exc)
-                            return {}
+                            # A dropped connection or a timeout is not an answer:
+                            # send the very same request again before giving up.
+                            _LOG.debug("llm request failed (%s): %s", attempt + 1, exc)
+                            if attempt >= 2:
+                                return {}
+                            await asyncio.sleep(0.5 * (attempt + 1))
+                            continue
                         if response.status_code in (400, 422, 429):
                             body = response.text or ""
                             kind = classify_rejection(response.status_code, body)
@@ -183,13 +188,26 @@ class LlmClient:
                                 snippet,
                             )
                             return {}
+                        if response.status_code >= 500:
+                            _LOG.warning(
+                                "model endpoint returned %s (attempt %s/3)",
+                                response.status_code,
+                                attempt + 1,
+                            )
+                            if attempt >= 2:
+                                return {}
+                            await asyncio.sleep(0.5 * (attempt + 1))
+                            continue
                         try:
                             response.raise_for_status()
                             body = response.json()
                             text = str(body["choices"][0]["message"]["content"] or "")
                         except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
-                            _LOG.debug("llm guess skipped: %s", exc)
-                            return {}
+                            _LOG.debug("llm reply unusable (attempt %s/3): %s", attempt + 1, exc)
+                            if attempt >= 2:
+                                return {}
+                            await asyncio.sleep(0.5 * (attempt + 1))
+                            continue
                         self._style = styles.index(style)
                         _STYLE_CACHE[key] = style
                         return _parse_object(text)

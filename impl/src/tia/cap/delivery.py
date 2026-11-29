@@ -319,34 +319,6 @@ async def deliver(
                         )
                     except Exception:  # noqa: BLE001
                         trace_diff = None
-    last_plan = delivery.plan
-    if last_plan is not None and last_plan.payload_field:
-        values = {last_plan.payload_field: last_plan.payload or payload}
-        attempt = DeliveryAttempt(
-            round=rounds,
-            method=last_plan.method,
-            values=values,
-            files=dict(last_plan.files),
-            payload=last_plan.payload or payload,
-            plan_source="single-field",
-        )
-        try:
-            page = await send(
-                attempt.method,
-                values,
-                attempt.files,
-                last_plan.account,
-                last_plan.url,
-                last_plan.headers,
-            )
-        except Exception as exc:  # noqa: BLE001
-            attempt.error = f"{type(exc).__name__}: {exc}"
-            delivery.attempts.append(attempt)
-            return delivery
-        attempt.status = page.get("status")
-        attempt.content_type = str(page.get("content_type") or "")
-        attempt.html = str(page.get("body") or page.get("html") or "")
-        attempt.probe_hit = bool(page.get("probe_hit"))
-        delivery.attempts.append(attempt)
-        await accept(attempt, page)
+    # No extra local send: every request the run makes is one the model
+    # planned and the loop above already sent.
     return delivery

@@ -878,6 +878,7 @@ async def _stage_p1_locate(state: _TriggerState) -> TriggerResult | None:
         if isinstance(node, dict) and node.get("file")
     ]
     context_parts = [
+        f"site root: {state.base_url}",
         f"sink rendered at {state.sink_file}:{state.sink_line}",
         f"slice params: {', '.join(state.params) or '(none)'}",
         f"slice nodes: {', '.join(nodes) or '(none)'}",
@@ -896,7 +897,7 @@ async def _stage_p1_locate(state: _TriggerState) -> TriggerResult | None:
     context_parts.append(
         "source around the sink and slice nodes:" + chr(10) + state.inference_text
     )
-    state.read_location = await run_investigation(
+    await run_investigation(
         LlmClient.from_env(),
         _investigate_call,
         agent="trigger",

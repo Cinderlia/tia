@@ -42,6 +42,11 @@ CATALOG: dict[str, str] = {
     "context_classify": "classify a sink context from code",
     "budget_solve": "size a payload for a column budget",
     "http_request": "GET a page on the target origin (read-only)",
+    "send_write_request": (
+        "send the write request now: method, url, values, account; the result "
+        "says the status, the redirect, whether the application write ran and "
+        "whether the row is in the database. Identical repeats are refused."
+    ),
 }
 
 SUBMIT_BIAS = (

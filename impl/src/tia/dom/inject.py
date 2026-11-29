@@ -29,7 +29,7 @@ from tia.cap.cleanup import (
     remove_orphan_parents,
 )
 from tia.cap.db_diff import write_statements
-from tia.cap.delivery import Delivery, DeliveryAttempt, deliver
+from tia.cap.delivery import Delivery, DeliveryAttempt
 from tia.cap.domscan import Document, echo_snapshot, parse
 from tia.cap.entry import entry_field
 from tia.cap.evidence import all_rows, evidence_text, payload_rows
@@ -39,7 +39,7 @@ from tia.cap.investigate import run_investigation
 from tia.cap.locks import TableLocks
 from tia.cap.navigation import PageLocation, accept_location
 from tia.cap.payload_plan import chain_context
-from tia.cap.request_plan import plan_request
+from tia.cap.request_plan import PlannedRequest, plan_request
 from tia.cap.requests import (
     endpoints_from_html,
     endpoints_from_source,
@@ -47,8 +47,7 @@ from tia.cap.requests import (
     nonces_from,
 )
 from tia.cap.schema import fetch_brief, render_brief
-from tia.cap.tags import TAG_SLOT, attach_tag
-from tia.cap.trace_view import make_trace_probe
+from tia.cap.tags import TAG_SLOT, attach_tag, roll_tag
 from tia.dom.trigger import StageRecord
 from tia.inf.accounts import public_catalog
 from tia.inf.reports import write_case_report
@@ -131,20 +130,26 @@ async def _cleanup_tagged_rows(kernel: Kernel, state: dict[str, Any]) -> int:
     if table in snapshots:
         # The snapshot turns the tag lookup into an indexed key range: only the
         # rows created after the request are examined at all.
-        residue = await cleanup_new_rows(
-            kernel, case_id=case_id, snapshots=snapshots, tag=tag
-        )
+        tags = [str(item) for item in state.get("tags") or [] if str(item)]
+        residue = 0
+        for one in tags or ([tag] if tag else []):
+            residue += await cleanup_new_rows(
+                kernel, case_id=case_id, snapshots=snapshots, tag=one
+            )
     else:
         columns = [str(column) for column in state.get("columns") or [] if str(column)]
         if not columns and state.get("column"):
             columns = [str(state["column"])]
-        residue = await cleanup_tagged_rows(
-            kernel,
-            case_id=case_id,
-            table=table,
-            columns=columns,
-            tag=tag,
-        )
+        tags = [str(item) for item in state.get("tags") or [] if str(item)]
+        residue = 0
+        for one in tags or ([tag] if tag else []):
+            residue += await cleanup_tagged_rows(
+                kernel,
+                case_id=case_id,
+                table=table,
+                columns=columns,
+                tag=one,
+            )
     snapshot = {
         str(table): int(value)
         for table, value in (state.get("parent_max") or {}).items()
@@ -156,7 +161,7 @@ async def _cleanup_tagged_rows(kernel: Kernel, state: dict[str, Any]) -> int:
 
 #: Verification attempts on the read page: bounded exploration, not one shot.
 VERIFY_ATTEMPTS = attempt_limit("verify", 4)
-WRITE_ATTEMPTS = attempt_limit("write", 2)
+WRITE_ATTEMPTS = attempt_limit("write", 3)
 _TAG_RE = re.compile(r"<tia-([a-z0-9]{4})>")
 _POST_VAR_RE = re.compile(r"\$_POST\[\s*[\'\"]([A-Za-z_][\w]*)[\'\"]\s*\]")
 
@@ -837,6 +842,10 @@ async def _stage_i2_entry(
     site_root = base_url
     accounts = public_catalog(get_runtime().settings.accounts_path)
     accepted: list[PageLocation] = []
+    model = LlmClient.from_env()
+    if model is None:
+        stage("I2", False, "no model configured for I2")
+        return [], [], {}, base_url, "ENV_ERROR"
 
     async def _investigate_call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
         data = await call(tool, arguments)
@@ -859,6 +868,7 @@ async def _stage_i2_entry(
         if isinstance(node, dict) and node.get("file")
     ]
     context_parts = [
+        f"site root: {site_root}",
         f"sink writes {sink} at {sink_file}:{sink_line}",
         f"slice params: {', '.join(params) or '(none)'}",
         f"slice nodes: {', '.join(nodes) or '(none)'}",
@@ -877,7 +887,7 @@ async def _stage_i2_entry(
         context_parts.append("previous attempt failed:" + chr(10) + feedback)
     context_parts.append("source around the sink:" + chr(10) + text)
     await run_investigation(
-        LlmClient.from_env(),
+        model,
         _investigate_call,
         agent="inject",
         stage="I2 locate write page",
@@ -906,8 +916,11 @@ async def _stage_i2_entry(
         validate=_accept_write_page,
         notes=notes,
     )
-    write_location = accepted[-1] if accepted else None
-    page_url = write_location.url if write_location else base_url
+    if not accepted:
+        stage("I2", False, "no write page was located")
+        return [], [], {}, base_url, "PATH_UNREACHABLE"
+    write_location = accepted[-1]
+    page_url = write_location.url
     notes["write_url"] = page_url
     if write_location is not None:
         notes["write_location"] = write_location.to_dict()
@@ -1812,6 +1825,11 @@ async def _stage_i5_deliver(
         data = await kernel.call(tool, arguments)
         return data if isinstance(data, dict) else {}
 
+    model = LlmClient.from_env()
+    if model is None:
+        stage("I5", False, "no model configured for I5")
+        return None, {}, payload, "ENV_ERROR"
+
     # ---- I4/I5 delivery: use the application's own form ----
     # The model plans the request; local code only fills a page every field
     # blank and validates the plan. Execution (probe/verify) decides if it worked.
@@ -1832,22 +1850,6 @@ async def _stage_i5_deliver(
     )
     if refreshed:
         notes["tokens_refreshed"] = sorted(refreshed)
-    plan_forms = [
-        PageForm(
-            action=item.action,
-            method=item.method,
-            fields=[
-                FormField(
-                    name=name,
-                    type=item.types.get(name, "text"),
-                    value=value,
-                )
-                for name, value in item.fields.items()
-            ],
-            files=list(item.files),
-        )
-        for item in forms
-    ]
     def _diagnose(html: str, status: Any, probe_hit: bool) -> str:
         parts = [f"HTTP {status}"]
         if not probe_hit:
@@ -2035,44 +2037,216 @@ async def _stage_i5_deliver(
             _merge_chain_columns(target, chain_steps)
         else:
             notes["chain_failure"] = walked["failed_kind"]
-    delivery_page_url = (
-        forms[0].action if notes.get("entry_fallback") == "endpoint" else base_url
-    )
     entry_method = "GET" if notes.get("entry_method") == "GET" else "POST"
     skip_delivery = (copy_only and copy_paths) or (chain_only and chain_steps)
-    delivery = None if skip_delivery else await deliver(
-        client=LlmClient.from_env(),
-        goal=(
-            "submit this form so the application stores the payload as a record of "
-            f"{target['table']} (creating a new row is expected); the application's "
-            "own write path decides the columns, the payload only has to end up in "
-            "the column the read path renders"
-        ),
-        page_url=delivery_page_url,
-        forms=plan_forms,
-        fallback_method=entry_method,
-        html=str(notes.get("page_html") or ""),
-        source_text=text,
-        tag=tag,
-        payload=payload,
-        hint=(
-            f"send the payload through parameter {field_name}; a new record is the "
-            "normal outcome, do not try to reproduce a specific SQL statement"
-        ),
-        constraints=", ".join(f"{name}: {kind}" for name, kind in column_limits.items()),
-        fallback_fields=fallback,
-        observation="\n".join(
-            [*kernel.tool_errors[-3:], *([feedback] if feedback else [])]
-        ),
-        max_rounds=WRITE_ATTEMPTS,
-        send=_send,
-        accept=_accept,
-        accounts=public_catalog(get_runtime().settings.accounts_path),
-        trace_probe=make_trace_probe(
-            call, case_id=case_id, file=read_file, line=read_line
-        ),
-        schema=schema_text,
-    )
+    delivery: Delivery | None = None
+    if not skip_delivery:
+        attempts: list[DeliveryAttempt] = []
+        hits: set[tuple[Any, ...]] = set()
+        seen: set[tuple[Any, ...]] = set()
+        last_page: dict[str, Any] = {}
+        catalog_accounts = public_catalog(get_runtime().settings.accounts_path)
+
+        def _fingerprint(
+            method: str, url: str, values: dict[str, str], account: str
+        ) -> tuple[Any, ...]:
+            return (method.upper(), url, tuple(sorted(values.items())), account)
+
+        async def _send_tool(arguments: dict[str, Any]) -> dict[str, Any]:
+            method = str(arguments.get("method") or entry_method).upper()
+            url = str(arguments.get("url") or form.action)
+            raw_values = arguments.get("values")
+            values = {
+                str(key): str(value)
+                for key, value in (raw_values or {}).items()
+                if value is not None
+            }
+            account = str(arguments.get("account") or "")
+            # The payload is the framework's material: whatever the model sent
+            # for the carrier field, the tag-bearing payload replaces it.  The
+            # marker is still a marker here, so identical repeats dedupe.
+            values[field_name] = payload
+            fingerprint = _fingerprint(method, url, values, account)
+            if fingerprint in seen:
+                return {
+                    "accepted": False,
+                    "status": last_page.get("status"),
+                    "probe_hit": bool(last_page.get("probe_hit")),
+                    "error": (
+                        "you already sent exactly this request; the page gave the "
+                        "same answer, change what you send or which account sends it"
+                    ),
+                }
+            if len(attempts) >= WRITE_ATTEMPTS:
+                return {
+                    "accepted": False,
+                    "error": f"the write attempt budget ({WRITE_ATTEMPTS} sends) is spent",
+                }
+            seen.add(fingerprint)
+            # Roll the tag for this one request and put it where the marker is.
+            attempt_tag = roll_tag()
+            tagged = {
+                str(key): attach_tag(str(value), attempt_tag)
+                for key, value in values.items()
+            }
+            notes.setdefault("attempt_tags", []).append(attempt_tag)
+            page = await _send(method, tagged, {}, account, url)
+            attempt = DeliveryAttempt(
+                round=len(attempts),
+                method=method,
+                url=url,
+                values=tagged,
+                payload=attach_tag(payload, attempt_tag),
+                plan_source="investigation",
+                account=account,
+                tag=attempt_tag,
+                status=page.get("status"),
+                content_type=str(page.get("content_type") or "text/html"),
+                html=str(page.get("body") or ""),
+                probe_hit=bool(page.get("probe_hit")),
+            )
+            attempt.extra["raw"] = page.get("raw") or {}
+            attempts.append(attempt)
+            last_page.clear()
+            last_page.update(
+                {"status": attempt.status, "probe_hit": attempt.probe_hit}
+            )
+            ok = int(attempt.status or 0) < 400 and (not armed or attempt.probe_hit)
+            if ok:
+                hits.add(fingerprint)
+            raw = page.get("raw") or {}
+            queries = [item for item in raw.get("queries") or [] if isinstance(item, dict)]
+            write_sql = [
+                str(item.get("sql") or "")
+                for item in queries
+                if str(item.get("operation") or "").lower()
+                in {"insert", "update", "delete"}
+                or item.get("write")
+            ]
+            body = str(page.get("body") or "")
+            return {
+                "accepted": ok,
+                "status": attempt.status,
+                "redirect_to": str((raw.get("http") or {}).get("location") or ""),
+                "probe_hit": attempt.probe_hit,
+                "write_sql": write_sql,
+                "tag_in_db": bool(attempt.probe_hit),
+                "body": body[:600],
+                "accounts": [
+                    f"{item['label']}({','.join(item.get('roles') or [])})"
+                    for item in catalog_accounts
+                ],
+            }
+
+        submitted_plan: list[tuple[str, str, dict[str, str], str]] = []
+
+        async def _investigate_call(
+            tool: str, arguments: dict[str, Any]
+        ) -> dict[str, Any]:
+            if tool == "send_write_request":
+                return await _send_tool(arguments)
+            return await call(tool, arguments)
+
+        def _accept_submit(reply: dict[str, Any]) -> tuple[bool, str]:
+            method = str(reply.get("method") or entry_method).upper()
+            url = str(reply.get("url") or form.action)
+            raw_values = reply.get("values")
+            if raw_values is not None and not isinstance(raw_values, dict):
+                return False, "values must be an object of name: value"
+            values = {
+                str(key): str(value)
+                for key, value in (raw_values or {}).items()
+                if value is not None
+            }
+            account = str(reply.get("account") or "")
+            values[field_name] = payload
+            if _fingerprint(method, url, values, account) not in hits:
+                return False, (
+                    "that request has not reached the write point yet; call "
+                    "send_write_request and read the result before submitting"
+                )
+            submitted_plan.append((method, url, values, account))
+            return True, ""
+
+        i5_context = [
+            f"write handler: {form.action} ({entry_method})",
+            f"payload goes through field: {field_name}",
+            f"page the form came from: {str(notes.get('entry_url') or base_url)}",
+            "candidate fields: " + ", ".join(sorted(form.fields)),
+            "page fields and their empty values: "
+            + json.dumps(
+                {
+                    name: _default_field_value(
+                        name, form.types.get(name, "text"), value
+                    )
+                    for name, value in form.fields.items()
+                },
+                ensure_ascii=False,
+            ),
+        ]
+        if feedback:
+            i5_context.append("previous attempt failed:" + chr(10) + feedback)
+        await run_investigation(
+            model,
+            _investigate_call,
+            agent="inject",
+            stage="I5 deliver",
+            task=(
+                "Send the payload through the application's own write path. Use "
+                "send_write_request with the method, url, fields and account a "
+                "browser would use; read the observation it returns (status, "
+                "redirect, whether the write statement ran, whether the tag is "
+                "in the database) and adjust the request a few times if needed. "
+                "Submit only once a request has actually reached the write point. "
+                "If the page bounces you to a login page with no permission, "
+                "switch the account instead of giving up."
+            ),
+            context=chr(10).join(i5_context),
+            tools=[
+                "send_write_request",
+                "source_read",
+                "source_grep",
+                "form_parse",
+                "db_read",
+                "http_request",
+                "trace_run",
+            ],
+            submit_schema=(
+                '{"method": "GET|POST", "url": "<write handler>", '
+                '"values": {"<name>": "<value>"}, "account": "<label or empty>", '
+                '"note": "<which observation proved it arrived>"}'
+            ),
+            validate=_accept_submit,
+            notes=notes,
+        )
+        if submitted_plan:
+            method, url, values, account = submitted_plan[-1]
+            planned = PlannedRequest(
+                url=url,
+                method=method,
+                values=values,
+                payload_field=field_name,
+                payload=payload,
+                source="investigation",
+                account=account,
+                reason=str(notes.get("investigations") or ""),
+            )
+            delivery = Delivery(plan=planned, attempts=attempts, tag=tag)
+            sent_values.clear()
+            sent_values.update(values)
+            submitted = dict((attempts[-1].extra.get("raw") or {}) if attempts else {})
+        elif attempts:
+            notes["write_failure_evidence"] = {
+                "attempts": [item.to_dict() for item in attempts],
+                "last_status": attempts[-1].status,
+            }
+            notes["stage_trace"] = list(notes.get("stage_trace") or []) + [
+                {
+                    "stage": "I5",
+                    "note": f"{len(attempts)} sends, write point never reached",
+                    "verdict": "WRITE_NOT_REACHED",
+                }
+            ]
     if delivery is not None:
         notes["write_attempts"] = [item.to_dict() for item in delivery.attempts]
     if delivery is not None and delivery.plan is not None:
@@ -2662,6 +2836,10 @@ async def _run_inject(
     if delivery_failure:
         result.verdict = delivery_failure
         return await _finish(kernel, result)
+    if delivery is not None and delivery.last is not None and delivery.last.tag:
+        tag = delivery.last.tag
+        notes["attempt_tag"] = tag
+        state["tags"] = list(notes.get("attempt_tags") or [])
 
     # ---- I5.5 database constraints: replay the branch conditions trigger found ----
     constraint_failure = await _stage_i5_5_constraints(

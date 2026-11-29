@@ -86,7 +86,7 @@ async def test_failed_login_page_offers_the_switchable_identities() -> None:
     assert "SWITCHABLE USERS" in llm.prompts[0]
     assert "admin" in llm.prompts[0]
     assert "LOGIN GATE" in llm.prompts[1]
-    assert sent == ["", "", ""]
+    assert sent == ["", ""]
 
 
 async def test_a_normal_result_is_not_treated_as_a_login_gate() -> None:
