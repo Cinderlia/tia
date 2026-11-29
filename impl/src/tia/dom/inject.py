@@ -30,6 +30,7 @@ from tia.cap.cleanup import (
 from tia.cap.delivery import Delivery, DeliveryAttempt, deliver
 from tia.cap.domscan import Document, echo_snapshot, parse
 from tia.cap.entry import entry_field
+from tia.cap.extra_constraints import derive_constraints
 from tia.cap.forms import FormField, PageForm, find_form, forms_from_document
 from tia.cap.locks import TableLocks
 from tia.cap.navigation import locate_page, page_feedback
@@ -2104,6 +2105,63 @@ async def _stage_i5_deliver(
     return delivery, submitted, payload, ""
 
 
+def _params_from_constraint(item: dict[str, str]) -> dict[str, str]:
+    """Pull name=value pairs out of a request constraint's action text."""
+    text = " ".join([item.get("action") or "", item.get("constraint") or "", item.get("wanted") or ""])
+    pairs: dict[str, str] = {}
+    for name, value in re.findall(r"([A-Za-z_][A-Za-z0-9_]*)=([^\s&,;]+)", text):
+        if name.lower() in {"http", "https"}:
+            continue
+        if value.startswith("//"):
+            continue
+        pairs[name] = value
+    return pairs
+
+
+async def _stage_i0_5_constraints(
+    *,
+    kernel: Kernel,
+    case_id: str,
+    target: dict[str, Any],
+    sink_file: str,
+    sink_line: int,
+    text: str,
+    notes: dict[str, Any],
+    stages: list[StageRecord],
+) -> tuple[list[dict[str, str]], str]:
+    """I0.5 Extra constraints: the row is in the database but not on the page.
+
+    The read page worked for the trigger run, so the difference is state.  Ask
+    the model which extra conditions explain it; local code only validates.
+    """
+    attempts = int(notes.get("i0_5_attempts") or 0)
+    if attempts >= 3:
+        stages.append(StageRecord(stage="I0.5", ok=False, note="I0_5_EXHAUSTED: three rounds already"))
+        return [], "I0_5_EXHAUSTED"
+    notes["i0_5_attempts"] = attempts + 1
+    try:
+        client = LlmClient.from_env()
+    except Exception:  # pragma: no cover - configuration errors are already logged
+        client = None
+    constraints = await derive_constraints(
+        client,
+        sink_code=text,
+        read_sql=str(notes.get("read_sql") or ""),
+        trigger_trace=notes.get("trigger_trace") or notes.get("trigger_read_lines") or [],
+        inject_trace=notes.get("inject_trace") or notes.get("read_probe_targets") or [],
+        source_window=str(notes.get("source_window") or notes.get("text") or ""),
+    )
+    stages.append(
+        StageRecord(
+            stage="I0.5",
+            ok=bool(constraints),
+            note=f"{len(constraints)} extra constraints for {sink_file}:{sink_line}",
+        )
+    )
+    notes["i0_5_constraints"] = constraints
+    return constraints, ""
+
+
 async def _run_inject(
     raw_slice: dict[str, Any],
     base_url: str,
@@ -2334,6 +2392,60 @@ async def _run_inject(
         notes=notes,
         stages=stages,
     )
+
+    # ---- I0.5 extra constraints: the row is stored but the page filters it ----
+    rounds = 0
+    while verdict == "WRITTEN_NOT_VISIBLE" and rounds < 3:
+        rounds += 1
+        found, failure = await _stage_i0_5_constraints(
+            kernel=kernel,
+            case_id=result.case_id,
+            target=target,
+            sink_file=sink_file,
+            sink_line=sink_line,
+            text=text,
+            notes=notes,
+            stages=stages,
+        )
+        if failure or not found:
+            break
+        request_params: dict[str, str] = {}
+        sql_items: list[dict[str, str]] = []
+        for item in found:
+            if item.get("kind") == "request":
+                request_params.update(_params_from_constraint(item))
+            else:
+                sql_items.append(item)
+        if sql_items:
+            notes.setdefault("i0_5_sql_constraints", []).extend(sql_items)
+        if not request_params:
+            break
+        merged_values = dict(verify_values or {})
+        merged_values.update(request_params)
+        verify_values = merged_values
+        notes["i0_5_request_params"] = request_params
+        verdict = await _stage_i6_accept(
+            kernel=kernel,
+            case_id=result.case_id,
+            target=target,
+            tag=tag,
+            payload=payload,
+            form=form,
+            flow=flow,
+            raw_slice=raw_slice,
+            verify_url=verify_url,
+            verify_entry=verify_entry,
+            verify_values=verify_values,
+            submitted=submitted,
+            delivery=delivery,
+            read_file=read_file,
+            read_line=read_line,
+            sink_class=sink_class,
+            constraints=constraints,
+            text=text,
+            notes=notes,
+            stages=stages,
+        )
 
     # ---- I7 cleanup: delete self-generated data, keep change record for rollback ----
     await _stage_i7_cleanup(

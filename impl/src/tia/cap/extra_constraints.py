@@ -1,0 +1,195 @@
+"""I0.5 extra constraints: why the row is in the database but not on the page.
+
+The trigger proved a read page that renders the row.  The inject-side read page
+is the same page, so a ``WRITTEN_NOT_VISIBLE`` means something else about the
+state: a filter in the read SQL, a permission branch, a language column, a
+status that a moderator has to set.  The constraint is derived from the
+difference between the two runs' traces, not from a guess about the source.
+
+Only the LLM decides which constraint is missing; local code validates the
+shape and executes it.
+"""
+
+from __future__ import annotations
+
+import json
+from collections import Counter
+from typing import Any
+
+MAX_CONSTRAINTS = 5
+MAX_TRACE_CHARS = 6_000
+MAX_DIFF_CHARS = 2_400
+
+CONSTRAINT_PROMPT = """You are looking at the same read page fetched twice.
+
+The first fetch was made by the trigger agent right after it wrote the row: the
+row WAS rendered.  The second fetch was made by the inject agent after it wrote
+the row through the application: the row was NOT rendered.  Both runs are real;
+the difference is state, not code.
+
+From the code, the executed SQL and the two traces, name the extra conditions
+that must hold before the read path shows the row.  Common ones:
+
+- a status/flag column that the application sets only through a workflow
+  (`status=1`, `approved`, `published`, `deleted=0`),
+- a language or site column that the request must select,
+- a session/permission branch that needs another role, or
+- a request parameter that narrows the page (category, id, page number).
+
+Return at most five constraints as JSON:
+{"constraints": [
+  {"kind": "sql" | "request",
+   "constraint": "one sentence, in plain language",
+   "evidence": "file:line or the SQL predicate that proves it",
+   "table": "table name (sql only)",
+   "column": "column name (sql only)",
+   "wanted": "the value the column must have (sql only)",
+   "action": "the application action/page that sets it, if the trace shows one",
+   "why": "why this explains the difference"}
+]}
+
+Rules:
+- Only report constraints the evidence supports; an empty list is a valid answer.
+- Never propose writing the target column directly; the constraint must be
+  satisfiable through the application.
+"""
+
+
+def compact(value: Any, limit: int = MAX_TRACE_CHARS) -> str:
+    """Render a trace-ish value as a bounded, readable string."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        text = value
+    else:
+        text = json.dumps(value, ensure_ascii=False, default=str)
+    if len(text) > limit:
+        return text[:limit] + "…"
+    return text
+
+
+def _lines(trace: Any) -> set[tuple[str, int]]:
+    """Pull ``(file, line)`` pairs out of any of the trace shapes we store."""
+    pairs: set[tuple[str, int]] = set()
+    if isinstance(trace, dict):
+        raw = trace.get("entries") or trace.get("lines") or trace.get("executed") or []
+    else:
+        raw = trace or []
+    for item in raw:
+        if isinstance(item, dict):
+            file_name = item.get("file") or item.get("file_name") or ""
+            line = item.get("line") or item.get("line_no") or 0
+            if file_name and line:
+                pairs.add((str(file_name), int(line)))
+        elif isinstance(item, (list, tuple)) and len(item) >= 2:
+            pairs.add((str(item[0]), int(item[1])))
+    return pairs
+
+
+def trace_diff(first: Any, second: Any) -> str:
+    """Return the lines that ran in exactly one of the two runs.
+
+    Both traces are directed: the sink file and the files that appear most
+    often in the slice.  Lines common to both runs are noise; the lines that
+    ran only in one run are where the branch diverged.
+    """
+    left = _lines(first)
+    right = _lines(second)
+    only_left = sorted(left - right)
+    only_right = sorted(right - left)
+    if not only_left and not only_right:
+        return "both traces executed the same lines"
+    parts: list[str] = []
+    if only_left:
+        parts.append("ran only in the trigger run:")
+        parts.extend(f"  {name}:{line}" for name, line in only_left[:40])
+    if only_right:
+        parts.append("ran only in the inject run:")
+        parts.extend(f"  {name}:{line}" for name, line in only_right[:40])
+    text = "\n".join(parts)
+    if len(text) > MAX_DIFF_CHARS:
+        text = text[:MAX_DIFF_CHARS] + "…"
+    return text
+
+
+def frequent_files(nodes: Any, limit: int = 4) -> list[str]:
+    """The files the slice mentions most often, excluding the sink's own file."""
+    counts: Counter[str] = Counter()
+    for node in nodes or []:
+        if isinstance(node, dict):
+            file_name = str(node.get("file") or node.get("file_name") or "")
+        elif isinstance(node, str) and ":" in node:
+            file_name = node.rsplit(":", 1)[0]
+        else:
+            file_name = ""
+        if file_name:
+            counts[file_name] += 1
+    return [name for name, _ in counts.most_common(limit)]
+
+
+def _clean(value: Any, limit: int = 200) -> str:
+    return " ".join(str(value or "").split())[:limit]
+
+
+def accept_constraints(reply: Any) -> list[dict[str, str]]:
+    """Validate the model's constraint list; drop what cannot be executed."""
+    if not isinstance(reply, dict):
+        return []
+    raw = reply.get("constraints")
+    if not isinstance(raw, list):
+        return []
+    accepted: list[dict[str, str]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("kind") or "").strip().lower()
+        if kind not in {"request", "sql"}:
+            continue
+        constraint = _clean(item.get("constraint"))
+        if not constraint:
+            continue
+        row = {
+            "kind": kind,
+            "constraint": constraint,
+            "evidence": _clean(item.get("evidence")),
+            "why": _clean(item.get("why")),
+        }
+        if kind == "sql":
+            table = _clean(item.get("table"), 64)
+            column = _clean(item.get("column"), 64)
+            wanted = _clean(item.get("wanted"), 200)
+            if not table or not column:
+                continue
+            row.update({"table": table, "column": column, "wanted": wanted})
+            row["action"] = _clean(item.get("action"))
+        accepted.append(row)
+        if len(accepted) >= MAX_CONSTRAINTS:
+            break
+    return accepted
+
+
+async def derive_constraints(
+    model: Any,
+    *,
+    sink_code: str,
+    read_sql: str = "",
+    trigger_trace: Any = None,
+    inject_trace: Any = None,
+    source_window: str = "",
+) -> list[dict[str, str]]:
+    """Ask the model for the state constraints that explain the missing row."""
+    if model is None:
+        return []
+    payload = {
+        "sink_code": compact(sink_code, 2_000),
+        "read_sql": compact(read_sql, 1_200),
+        "trigger_trace": compact(trigger_trace),
+        "inject_trace": compact(inject_trace),
+        "trace_diff": trace_diff(trigger_trace, inject_trace),
+        "source_window": compact(source_window, 2_000),
+    }
+    try:
+        reply = await model.complete_json(CONSTRAINT_PROMPT, payload)
+    except Exception:  # pragma: no cover - the model layer already logs failures
+        return []
+    return accept_constraints(reply)
