@@ -1639,6 +1639,32 @@ class Store:
             loaded.append(item)
         return loaded
 
+    def list_unscored_slices(self, run_id: str, *, limit: int = 25) -> list[dict[str, Any]]:
+        """Pending slices that still carry only their local prior score."""
+        sql = (
+            "SELECT * FROM slice WHERE run_id=? AND status='pending' AND scored_by=''"
+            " ORDER BY score DESC, created_at LIMIT ?"
+        )
+        with self._conn() as conn:
+            rows = conn.execute(sql, (run_id, max(1, min(limit, 500)))).fetchall()
+        loaded: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            item["slice"] = json.loads(item.pop("slice_json"))
+            loaded.append(item)
+        return loaded
+
+    def count_pending_scores(self, run_id: str) -> tuple[int, int]:
+        """(already scored, still unscored) among the pending slices of a run."""
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT SUM(CASE WHEN scored_by='' THEN 0 ELSE 1 END) AS scored,"
+                " SUM(CASE WHEN scored_by='' THEN 1 ELSE 0 END) AS unscored"
+                " FROM slice WHERE run_id=? AND status='pending'",
+                (run_id,),
+            ).fetchone()
+        return int(row["scored"] or 0), int(row["unscored"] or 0)
+
     def get_slice(self, slice_id: str) -> dict[str, Any] | None:
         with self._conn() as conn:
             row = conn.execute("SELECT * FROM slice WHERE id=?", (slice_id,)).fetchone()

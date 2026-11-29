@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
 import pytest
 
 from tia.cap.scoring import CONFIRMED_SCORE, band_of, batches, score_records
-from tia.dom.pipeline import _score_seeded_slices
+from tia.dom.pipeline import _score_loop, _score_seeded_slices
 
 
 class FakeModel:
@@ -72,6 +73,22 @@ class FakeStore:
             if row["id"] == slice_id:
                 return row
         return None
+
+
+class FakeQueueStore(FakeStore):
+    """FakeStore with the two counters the bounded scoring loop needs."""
+
+    def list_unscored_slices(self, run_id: str, *, limit: int = 25) -> list[dict[str, Any]]:
+        return [
+            row
+            for row in self.rows
+            if row.get("status") == "pending" and not row.get("scored_by")
+        ][:limit]
+
+    def count_pending_scores(self, run_id: str) -> tuple[int, int]:
+        pending = [row for row in self.rows if row.get("status") == "pending"]
+        scored = [row for row in pending if row.get("scored_by")]
+        return len(scored), len(pending) - len(scored)
 
 
 def _record(index: int, *, pad: int = 0) -> dict[str, Any]:
@@ -175,6 +192,47 @@ async def test_scoring_is_a_producer_not_a_prepass() -> None:
     second = await _score_seeded_slices(store, "run-1", scorer=model, limit=1)
     assert second == 1
     assert len(store.scores) == 2
+
+
+async def test_scoring_loop_stops_at_its_lookahead_window() -> None:
+    rows = [
+        {
+            "id": f"s{index}",
+            "slice": _raw(line=index + 1),
+            "status": "pending",
+            "order_mode": "second",
+            "scored_by": "",
+            "score": 50,
+        }
+        for index in range(8)
+    ]
+    store = FakeQueueStore(rows)
+    model = FakeModel({f"s{index}": 70 for index in range(8)})
+    stop = asyncio.Event()
+    task = asyncio.create_task(
+        _score_loop(store, "run-1", model, stop, batch=2, window=2)
+    )
+    await asyncio.sleep(0.15)
+    stop.set()
+    await asyncio.wait_for(task, timeout=2)
+    # One batch fills the window; the loop must not sprint through the queue.
+    assert model.calls == 1
+    assert len(store.scores) == 2
+    scored, unscored = store.count_pending_scores("run-1")
+    assert (scored, unscored) == (2, 6)
+
+    # A consumer drains the head, which opens room for exactly one more batch.
+    for row in rows[:2]:
+        row["status"] = "executed"
+    stop = asyncio.Event()
+    task = asyncio.create_task(
+        _score_loop(store, "run-1", model, stop, batch=2, window=2)
+    )
+    await asyncio.sleep(0.15)
+    stop.set()
+    await asyncio.wait_for(task, timeout=2)
+    assert model.calls == 2
+    assert len(store.scores) == 4
 
 
 def test_rubric_scores_second_order_for_read_reachability() -> None:

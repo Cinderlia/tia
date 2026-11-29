@@ -84,11 +84,14 @@ async def _score_seeded_slices(
     """
     if scorer is None:
         return 0
-    rows = [
-        row
-        for row in store.list_slice_rows(run_id=run_id, limit=max(limit * 4, 100))
-        if row.get("status") == "pending" and not row.get("scored_by")
-    ][: max(1, limit)]
+    if hasattr(store, "list_unscored_slices"):
+        rows = store.list_unscored_slices(run_id, limit=max(1, limit))
+    else:
+        rows = [
+            row
+            for row in store.list_slice_rows(run_id=run_id, limit=max(limit * 4, 100))
+            if row.get("status") == "pending" and not row.get("scored_by")
+        ][: max(1, limit)]
     if not rows:
         return 0
     history = store.verdict_history()
@@ -160,14 +163,40 @@ async def _score_seeded_slices(
 
 
 async def _score_loop(
-    store: Any, run_id: str, scorer: Any | None, stop: asyncio.Event, *, batch: int = 25
+    store: Any,
+    run_id: str,
+    scorer: Any | None,
+    stop: asyncio.Event,
+    *,
+    batch: int = 25,
+    window: int = 25,
 ) -> None:
-    """Keep scoring pending slices while the consumers drain the queue."""
+    """Keep just enough scored slices ahead of the consumers.
+
+    Scoring used to sprint through the whole queue before consumers got a turn,
+    competing with them for the same model. It now holds a bounded look-ahead:
+    it scores only while fewer than ``window`` pending slices carry a model
+    score and pauses while the consumers drain that head.
+    """
     if scorer is None:
         return
+    window = max(batch, window)
     while not stop.is_set():
         try:
-            scored = await _score_seeded_slices(store, run_id, scorer=scorer, limit=batch)
+            scored_ahead, unscored = store.count_pending_scores(run_id)
+        except Exception:  # noqa: BLE001 - scoring never breaks the campaign
+            scored_ahead, unscored = 0, 0
+        if unscored <= 0:
+            await asyncio.sleep(0.5)
+            continue
+        room = window - scored_ahead
+        if room <= 0:
+            await asyncio.sleep(0.5)
+            continue
+        try:
+            scored = await _score_seeded_slices(
+                store, run_id, scorer=scorer, limit=min(batch, room)
+            )
         except Exception:  # noqa: BLE001 - scoring never breaks the campaign
             scored = 0
         if scored == 0:
@@ -926,7 +955,13 @@ async def run_pipeline(
     pool_task = asyncio.create_task(pool.run(pool_stop))
     score_stop = asyncio.Event()
     score_task = asyncio.create_task(
-        _score_loop(store, trigger_run_id, scorer, score_stop)
+        _score_loop(
+            store,
+            trigger_run_id,
+            scorer,
+            score_stop,
+            window=max(25, 8 * max(1, trigger_workers)),
+        )
     )
     await asyncio.gather(*consumers)
     pool_stop.set()
