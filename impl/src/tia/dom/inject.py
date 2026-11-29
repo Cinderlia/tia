@@ -2741,6 +2741,7 @@ async def _apply_constraint_via_entry(
     info["values"] = values
     info["action"] = form.action
     info["parameter"] = parameter
+    info["fields"] = sorted(values)
 
     payload_column = str(target.get("column") or "")
     for account in accounts or [{"label": ""}]:
@@ -2783,6 +2784,26 @@ async def _apply_constraint_via_entry(
                 observed = str(rows[0].get("v"))
         info["observed"] = observed
         if observed == value:
+            info["entry"] = {
+                "method": "POST",
+                "url": form.action,
+                "fields": sorted(values),
+                "account": label,
+            }
+            info["path"] = {
+                "entry": info["entry"],
+                "nodes": [
+                    {"file": str(point.get("file")), "line": int(point.get("line") or 0)}
+                ],
+                "sink": {
+                    "file": str(point.get("file")),
+                    "line": int(point.get("line") or 0),
+                    "kind": "SqlWrite",
+                },
+                "params": sorted(values),
+                "table": table,
+                "column": column,
+            }
             stage("I0.6", True, f"{table}.{column} = {value} through {form.action}")
             return {"ok": True, "info": info}
     stage("I0.6", False, f"CONSTRAINT_UNSATISFIED {table}.{column}")
@@ -3298,14 +3319,24 @@ async def _run_inject(
                 extra_plan.remove(constraint)
                 point = dict(info.get("write_point") or {})
                 if run_id and point.get("file"):
+                    path = dict(info.get("path") or {})
                     synthetic = {
                         "slice_id": f"cs-{tag}-{constraint_id}".replace(".", "_"),
-                        "sinkFile": point.get("file"),
+                        "sinkFile": str(point.get("file") or ""),
                         "sinkLine": int(point.get("line") or 0),
                         "kind": "SqlWrite",
                         "origin": "constraint",
-                        "nodes": [{"file": point.get("file"), "line": point.get("line")}],
-                        "params": [str(info.get("parameter") or "")],
+                        "entry": path.get("entry") or {},
+                        "nodes": path.get("nodes")
+                        or [{"file": point.get("file"), "line": point.get("line")}],
+                        "params": list(path.get("params") or [info.get("parameter") or ""]),
+                        "table": str(constraint.get("table") or ""),
+                        "columns": [str(constraint.get("column") or "")],
+                        "evidence": {
+                            "request": info.get("values"),
+                            "observed": info.get("observed"),
+                            "write_point": point,
+                        },
                     }
                     ids = store.seed_slices(run_id, [synthetic], order_mode="second")
                     notes.setdefault("synthetic_write_slices", []).extend(ids)
