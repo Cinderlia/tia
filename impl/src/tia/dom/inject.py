@@ -731,6 +731,215 @@ async def _stage_i4_intersect(
     return state
 
 
+async def _stage_i2_entry(
+    *,
+    kernel: Kernel,
+    base_url: str,
+    sink: str,
+    sink_file: str,
+    sink_line: int,
+    raw_slice: dict[str, Any],
+    text: str,
+    params: list[str],
+    verify_url: str | None,
+    notes: dict[str, Any],
+    stages: list[StageRecord],
+) -> tuple[list[_Form], list[str], dict[str, str], str, str]:
+    """I2 Entry reconstruction: locate the write page, then read its form.
+
+    Returns (forms, candidates, column_params, page_url, failed_verdict);
+    the verdict is empty when an entry was found.
+    """
+
+    def stage(name: str, ok: bool, note: str) -> None:
+        stages.append(StageRecord(stage=name, ok=ok, note=note))
+
+    async def call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        data = await kernel.call(tool, arguments)
+        return data if isinstance(data, dict) else {}
+
+    # ---- I2 Entry reconstruction: locate the page, then read its form ----
+    site_root = base_url
+    write_location = await locate_page(
+        LlmClient.from_env(),
+        role="write",
+        base_url=site_root,
+        sink_file=sink_file,
+        sink_line=sink_line,
+        sink_code=str(raw_slice.get("sinkCode") or sink),
+        source_window=text,
+        page_hint=verify_url or "",
+    )
+    page_url = write_location.url if write_location else base_url
+    notes["write_url"] = page_url
+    if write_location is not None:
+        notes["write_location"] = write_location.to_dict()
+    form_fetch_attempts = 0
+    page: dict[str, Any] = {}
+    while True:
+        try:
+            page = await call(
+                "http_request",
+                {
+                    "method": "GET",
+                    "url": page_url,
+                    "params": dict(write_location.params) if write_location else {},
+                },
+            )
+        except ToolCallError as exc:
+            stage("I2", False, f"GET failed: {exc}")
+            return [], [], {}, page_url, "ENV_ERROR"
+        page_status = int(page.get("status", 0))
+        if page_status < 400:
+            break
+        form_fetch_attempts += 1
+        if form_fetch_attempts > 2:
+            break
+        # The page the model named is not a page: give it the failure and the
+        # sink file, and let it name another one (include chain, form action,
+        # router, site navigation).
+        feedback_text = page_feedback(
+            url=page_url,
+            status=page_status,
+            body=str(page.get("body") or ""),
+            sink_file=sink_file,
+            problem="The write page did not load.",
+        )
+        relocated = await locate_page(
+            LlmClient.from_env(),
+            role="write",
+            base_url=site_root,
+            sink_file=sink_file,
+            sink_line=sink_line,
+            sink_code=str(raw_slice.get("sinkCode") or sink),
+            source_window=text,
+            page_hint=(write_location.why if write_location else ""),
+            feedback=feedback_text,
+        )
+        if relocated is None or relocated.url == page_url:
+            break
+        page_url = relocated.url
+        write_location = relocated
+        notes["write_url"] = page_url
+        notes["write_location"] = relocated.to_dict()
+    if int(page.get("status", 0)) >= 400:
+        stage("I2", False, f"entry HTTP {page.get('status')}")
+        return [], [], {}, page_url, "PATH_UNREACHABLE"
+    base_url = page_url
+    document = parse(str(page.get("body") or ""))
+    discovered = _forms(document, base_url)
+    forms = [f for f in discovered if f.method == "post"]
+    if not forms:
+        # A GET endpoint carries the attack in the query string; the same
+        # candidate and delivery machinery applies, only the sender differs.
+        forms = [f for f in discovered if f.method == "get"]
+        if forms:
+            notes["entry_method"] = "GET"
+    if not forms and verify_url and verify_url != base_url:
+        # A write handler is not always a page: the form that posts to it may
+        # live on another page (commonly the page the reader came from). Accept
+        # a fallback page only when one of its forms really targets this handler.
+        stem = Path(str(raw_slice.get("sinkFile") or "")).stem
+        if stem:
+            try:
+                fallback_page = await call("http_request", {"method": "GET", "url": verify_url})
+            except ToolCallError as exc:
+                notes["entry_fallback_error"] = str(exc)
+            else:
+                fallback_document = parse(str(fallback_page.get("body") or ""))
+                matched = [
+                    item
+                    for item in _forms(fallback_document, verify_url)
+                    if item.method == "post" and stem in item.action
+                ]
+                if matched:
+                    forms = matched
+                    notes["entry_url"] = verify_url
+                    notes["entry_fallback"] = stem
+                    stage("I2", True, f"write form found on {verify_url} (targets {stem})")
+    if not forms:
+        # The entry is often not a <form>: an AJAX handler, a link with a query
+        # string, an admin-post endpoint mentioned only in source. Build request
+        # shapes from the page, its scripts and the source, keep the ones whose
+        # names can carry this record, and resolve their hidden tokens.
+        html_text = str(page.get("body") or "")
+        wanted = set(params) | set(_column_params(text))
+        shapes = endpoints_from_html(html_text, base_url)
+        shapes += endpoints_from_source(text or "", base_url, base_url=base_url)
+        picked: list[_Form] = []
+        endpoint_notes: list[dict[str, Any]] = []
+        page_nonces = nonces_from(html_text, base_url)
+        stem = Path(str(raw_slice.get("sinkFile") or "")).stem
+        for shape in shapes:
+            direct = bool(set(shape.names) & wanted) or bool(stem and stem in shape.url)
+            scripted = shape.method.upper() == "POST" and shape.origin in {
+                "ajax",
+                "script",
+                "source",
+            }
+            if not (direct or scripted):
+                continue
+            tokens: dict[str, str] = {}
+            missing = False
+            for source_nonce in list(shape.nonces) or page_nonces:
+                token = extract_token(html_text, source_nonce)
+                if not token and source_nonce.page_url:
+                    try:
+                        token_page = await call(
+                            "http_request",
+                            {"method": "GET", "url": source_nonce.page_url},
+                        )
+                    except ToolCallError:
+                        token = ""
+                    else:
+                        token = extract_token(
+                            str(token_page.get("body") or ""), source_nonce
+                        )
+                if not token:
+                    missing = True
+                    break
+                tokens[source_nonce.name] = token
+            if missing:
+                continue
+            fields = {name: shape.fields.get(name, "") for name in shape.names}
+            for name in sorted(wanted):
+                fields.setdefault(name, "")
+            fields.update(tokens)
+            picked.append(
+                _Form(
+                    action=shape.url,
+                    method=shape.method.lower(),
+                    fields=fields,
+                    types={name: "text" for name in fields},
+                )
+            )
+            endpoint_notes.append(shape.to_dict())
+        if picked:
+            forms = picked
+            notes["entry_endpoint"] = endpoint_notes
+            notes["entry_fallback"] = "endpoint"
+            notes["entry_url"] = picked[0].action
+            stage("I2", True, f"entry endpoint={picked[0].method} {picked[0].action}")
+    if not forms:
+        stage("I2", False, "No POST form on page")
+        return [], [], {}, page_url, "NO_HTTP_ENTRY"
+    column_params = _column_params(text)
+    notes["column_params"] = column_params
+    candidates = [
+        parameter
+        for column, parameter in column_params.items()
+        if any(parameter in form.fields for form in forms)
+    ] or [name for name in params if any(name in form.fields for form in forms)]
+    if not candidates:
+        stage("I2", False, f"form fields {sorted(set().union(*[set(f.fields) for f in forms]))} do not match params {params}")
+        return [], [], {}, page_url, "ENTRY_AMBIGUOUS"
+    notes["candidates"] = candidates
+    stage("I2", True, f"forms={len(forms)} candidate fields={candidates}")
+
+
+    return forms, candidates, column_params, page_url, ""
+
+
 async def _run_inject(
     raw_slice: dict[str, Any],
     base_url: str,
@@ -835,186 +1044,22 @@ async def _run_inject(
         notes["schema_brief"] = brief.to_dict()
 
     # ---- I2 Entry reconstruction: locate the page, then read its form ----
-    site_root = base_url
-    write_location = await locate_page(
-        LlmClient.from_env(),
-        role="write",
-        base_url=site_root,
+    forms, candidates, column_params, base_url, entry_failure = await _stage_i2_entry(
+        kernel=kernel,
+        base_url=base_url,
+        sink=sink,
         sink_file=sink_file,
         sink_line=sink_line,
-        sink_code=str(raw_slice.get("sinkCode") or sink),
-        source_window=text,
-        page_hint=verify_url or "",
+        raw_slice=raw_slice,
+        text=text,
+        params=params,
+        verify_url=verify_url,
+        notes=notes,
+        stages=stages,
     )
-    page_url = write_location.url if write_location else base_url
-    notes["write_url"] = page_url
-    if write_location is not None:
-        notes["write_location"] = write_location.to_dict()
-    form_fetch_attempts = 0
-    page: dict[str, Any] = {}
-    while True:
-        try:
-            page = await call(
-                "http_request",
-                {
-                    "method": "GET",
-                    "url": page_url,
-                    "params": dict(write_location.params) if write_location else {},
-                },
-            )
-        except ToolCallError as exc:
-            stage("I2", False, f"GET failed: {exc}")
-            result.verdict = "ENV_ERROR"
-            return await _finish(kernel, result)
-        page_status = int(page.get("status", 0))
-        if page_status < 400:
-            break
-        form_fetch_attempts += 1
-        if form_fetch_attempts > 2:
-            break
-        # The page the model named is not a page: give it the failure and the
-        # sink file, and let it name another one (include chain, form action,
-        # router, site navigation).
-        feedback_text = page_feedback(
-            url=page_url,
-            status=page_status,
-            body=str(page.get("body") or ""),
-            sink_file=sink_file,
-            problem="The write page did not load.",
-        )
-        relocated = await locate_page(
-            LlmClient.from_env(),
-            role="write",
-            base_url=site_root,
-            sink_file=sink_file,
-            sink_line=sink_line,
-            sink_code=str(raw_slice.get("sinkCode") or sink),
-            source_window=text,
-            page_hint=(write_location.why if write_location else ""),
-            feedback=feedback_text,
-        )
-        if relocated is None or relocated.url == page_url:
-            break
-        page_url = relocated.url
-        write_location = relocated
-        notes["write_url"] = page_url
-        notes["write_location"] = relocated.to_dict()
-    if int(page.get("status", 0)) >= 400:
-        stage("I2", False, f"entry HTTP {page.get('status')}")
-        result.verdict = "PATH_UNREACHABLE"
+    if entry_failure:
+        result.verdict = entry_failure
         return await _finish(kernel, result)
-    base_url = page_url
-    document = parse(str(page.get("body") or ""))
-    discovered = _forms(document, base_url)
-    forms = [f for f in discovered if f.method == "post"]
-    if not forms:
-        # A GET endpoint carries the attack in the query string; the same
-        # candidate and delivery machinery applies, only the sender differs.
-        forms = [f for f in discovered if f.method == "get"]
-        if forms:
-            notes["entry_method"] = "GET"
-    if not forms and verify_url and verify_url != base_url:
-        # A write handler is not always a page: the form that posts to it may
-        # live on another page (commonly the page the reader came from). Accept
-        # a fallback page only when one of its forms really targets this handler.
-        stem = Path(str(raw_slice.get("sinkFile") or "")).stem
-        if stem:
-            try:
-                fallback_page = await call("http_request", {"method": "GET", "url": verify_url})
-            except ToolCallError as exc:
-                notes["entry_fallback_error"] = str(exc)
-            else:
-                fallback_document = parse(str(fallback_page.get("body") or ""))
-                matched = [
-                    item
-                    for item in _forms(fallback_document, verify_url)
-                    if item.method == "post" and stem in item.action
-                ]
-                if matched:
-                    forms = matched
-                    notes["entry_url"] = verify_url
-                    notes["entry_fallback"] = stem
-                    stage("I2", True, f"write form found on {verify_url} (targets {stem})")
-    if not forms:
-        # The entry is often not a <form>: an AJAX handler, a link with a query
-        # string, an admin-post endpoint mentioned only in source. Build request
-        # shapes from the page, its scripts and the source, keep the ones whose
-        # names can carry this record, and resolve their hidden tokens.
-        html_text = str(page.get("body") or "")
-        wanted = set(params) | set(_column_params(text))
-        shapes = endpoints_from_html(html_text, base_url)
-        shapes += endpoints_from_source(text or "", base_url, base_url=base_url)
-        picked: list[_Form] = []
-        endpoint_notes: list[dict[str, Any]] = []
-        page_nonces = nonces_from(html_text, base_url)
-        stem = Path(str(raw_slice.get("sinkFile") or "")).stem
-        for shape in shapes:
-            direct = bool(set(shape.names) & wanted) or bool(stem and stem in shape.url)
-            scripted = shape.method.upper() == "POST" and shape.origin in {
-                "ajax",
-                "script",
-                "source",
-            }
-            if not (direct or scripted):
-                continue
-            tokens: dict[str, str] = {}
-            missing = False
-            for source_nonce in list(shape.nonces) or page_nonces:
-                token = extract_token(html_text, source_nonce)
-                if not token and source_nonce.page_url:
-                    try:
-                        token_page = await call(
-                            "http_request",
-                            {"method": "GET", "url": source_nonce.page_url},
-                        )
-                    except ToolCallError:
-                        token = ""
-                    else:
-                        token = extract_token(
-                            str(token_page.get("body") or ""), source_nonce
-                        )
-                if not token:
-                    missing = True
-                    break
-                tokens[source_nonce.name] = token
-            if missing:
-                continue
-            fields = {name: shape.fields.get(name, "") for name in shape.names}
-            for name in sorted(wanted):
-                fields.setdefault(name, "")
-            fields.update(tokens)
-            picked.append(
-                _Form(
-                    action=shape.url,
-                    method=shape.method.lower(),
-                    fields=fields,
-                    types={name: "text" for name in fields},
-                )
-            )
-            endpoint_notes.append(shape.to_dict())
-        if picked:
-            forms = picked
-            notes["entry_endpoint"] = endpoint_notes
-            notes["entry_fallback"] = "endpoint"
-            notes["entry_url"] = picked[0].action
-            stage("I2", True, f"entry endpoint={picked[0].method} {picked[0].action}")
-    if not forms:
-        stage("I2", False, "No POST form on page")
-        result.verdict = "NO_HTTP_ENTRY"
-        return await _finish(kernel, result)
-    column_params = _column_params(text)
-    notes["column_params"] = column_params
-    candidates = [
-        parameter
-        for column, parameter in column_params.items()
-        if any(parameter in form.fields for form in forms)
-    ] or [name for name in params if any(name in form.fields for form in forms)]
-    if not candidates:
-        stage("I2", False, f"form fields {sorted(set().union(*[set(f.fields) for f in forms]))} do not match params {params}")
-        result.verdict = "ENTRY_AMBIGUOUS"
-        return await _finish(kernel, result)
-    notes["candidates"] = candidates
-    stage("I2", True, f"forms={len(forms)} candidate fields={candidates}")
 
     # ---- I3 Length budget: pick the widest writable column that fits the payload ----
     payload, widths, column_limits, sink_class, constraints = await _stage_i3_payload(
