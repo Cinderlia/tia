@@ -13,6 +13,7 @@ import contextlib
 import os
 import re
 import secrets
+import sys
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -535,12 +536,20 @@ async def run_trigger(
         )
     finally:
         case_id = str(case.get("case_id") or "")
-        if case_id:
-            await _revert_pending_writes(case_id)
-        await _sweep_tagged_rows(case.get("cleanup"))
+        try:
+            if case_id:
+                await _revert_pending_writes(case_id)
+            await _sweep_tagged_rows(case.get("cleanup"))
+        except Exception as exc:  # noqa: BLE001 - cleanup must not mask the verdict
+            print(
+                f"[trigger] cleanup failed: {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
         locks = case.get("locks")
         if locks is not None:
-            locks.release()
+            with contextlib.suppress(Exception):
+                locks.release()
 
 
 async def _revert_pending_writes(case_id: str) -> None:
@@ -837,7 +846,20 @@ async def _run_trigger(
     locks: TableLocks | None = None
     if sink_class.writes_database() and table:
         locks = TableLocks(get_runtime().store, owner=case_id, tables=[table])
-        await locks.acquire()
+        try:
+            await locks.acquire()
+        except ToolError as exc:
+            # Losing the race for a table is a retryable case failure, never a
+            # reason to take the whole campaign down.
+            notes["lock_error"] = f"{exc.code.value}: {exc.message}"
+            return TriggerResult(
+                case_id=case_id,
+                verdict="LOCK_TIMEOUT",
+                residue=None,
+                report="",
+                stages=[StageRecord("P4", False, "table lock timed out")],
+                notes=notes,
+            )
     if case is not None:
         case["locks"] = locks
     change: dict[str, Any] | None = None

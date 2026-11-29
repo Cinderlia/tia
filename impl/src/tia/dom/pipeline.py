@@ -13,8 +13,10 @@ timeout. Pairing/verdict failures are data for the report, not loop ends.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
+import sys
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -42,12 +44,40 @@ from tia.inf.runtime import get_runtime
 from tia.orch.kernel import LocalToolClient, ToolCallError, ToolClient
 from tia.orch.learning import hints_for
 from tia.orch.slicing import score_slice, slice_digest
+from tia.schemas.envelope import ToolError
 from tia.schemas.objects import CaseOutcome
 from tia.sinks.registry import sink_class_for
 
 _RETRYABLE_INJECT = frozenset(
     {"WRITE_NOT_REACHED", "WRITE_NOT_REACHED_ENV", "ENV_ERROR", "TIMEOUT", "PATH_UNREACHABLE"}
 )
+_RETRYABLE_TRIGGER = frozenset({"LOCK_TIMEOUT", "ENV_ERROR", "TIMEOUT"})
+
+
+def _error_payload(exc: ToolCallError | ToolError) -> dict[str, Any]:
+    """A JSON-safe error body for either error flavour."""
+    envelope = getattr(exc, "envelope", None)
+    if envelope is not None:
+        return dict(envelope.model_dump())
+    return {"code": exc.code.value, "message": exc.message}
+
+
+def _settle_slice(
+    store: Any, leased: dict[str, Any], verdict: str, *, case_id: str = ""
+) -> bool:
+    """Archive a finished slice; a retryable failure goes back to the queue.
+
+    A table-lock race or a transient environment error is not a verdict about
+    the site. Requeue it with a small penalty until it used its attempts; a
+    slice that keeps losing the race is archived so the queue keeps moving.
+    """
+    slice_id = str(leased["id"])
+    attempts = int(leased.get("attempts") or 0)
+    if verdict in _RETRYABLE_TRIGGER and attempts < 3:
+        store.requeue_slice(slice_id, delta=-4)
+        return False
+    store.archive_slice(slice_id, verdict, case_id=case_id)
+    return True
 
 
 def _default_scorer() -> Any | None:
@@ -497,7 +527,7 @@ async def _run_second_order_round(
             client=trigger_client,
             slice_id=str(leased["id"]),
         )
-    except ToolCallError as exc:
+    except (ToolCallError, ToolError) as exc:
         # A broken slice must not stop the loop: archive it and pick the next.
         store.archive_slice(str(leased["id"]), "ERROR")
         result.rounds.append(
@@ -509,7 +539,7 @@ async def _run_second_order_round(
                 "queue_items": 0,
                 "injections": [],
                 "stopped_at": "error",
-                "error": exc.envelope.model_dump(),
+                "error": _error_payload(exc),
             }
         )
         return
@@ -542,7 +572,20 @@ async def _run_second_order_round(
                 }
                 retried.notes["rollback"] = rollback_note
                 trigger = retried
-    store.archive_slice(str(leased["id"]), trigger.verdict, case_id=trigger.case_id)
+    if not _settle_slice(store, leased, trigger.verdict, case_id=trigger.case_id):
+        result.rounds.append(
+            {
+                "round": round_index,
+                "trigger_slice": str(leased["id"]),
+                "trigger_case": trigger.case_id,
+                "trigger_verdict": trigger.verdict,
+                "queue_items": 0,
+                "injections": [],
+                "stopped_at": "retry",
+                "error": trigger.notes.get("lock_error") or trigger.verdict,
+            }
+        )
+        return
     result.outcomes.append(
         CaseOutcome(
             slice_id=str(leased["id"]),
@@ -724,23 +767,39 @@ async def _consume_rounds(
         if leased is None:
             result.stop_reason = "EXHAUSTED" if result.rounds else "NO_TRIGGER_SLICE"
             break
-        await run_trigger_round(
-            store=store,
-            result=result,
-            leased=leased,
-            write_slices=write_slices,
-            trigger_run_id=trigger_run_id,
-            base_url=base_url,
-            payload_base=payload_base,
-            budget=budget,
-            queue_cap=queue_cap,
-            trigger_client=trigger_client,
-            url_for=url_for,
-            published=published,
-            reports=reports,
-            reader=reader,
-            scorer=scorer,
-        )
+        try:
+            await run_trigger_round(
+                store=store,
+                result=result,
+                leased=leased,
+                write_slices=write_slices,
+                trigger_run_id=trigger_run_id,
+                base_url=base_url,
+                payload_base=payload_base,
+                budget=budget,
+                queue_cap=queue_cap,
+                trigger_client=trigger_client,
+                url_for=url_for,
+                published=published,
+                reports=reports,
+                reader=reader,
+                scorer=scorer,
+            )
+        except Exception as exc:  # noqa: BLE001 - one bad case must not kill the lane
+            with contextlib.suppress(Exception):
+                store.archive_slice(str(leased["id"]), "ERROR")
+            result.rounds.append(
+                {
+                    "round": len(result.rounds),
+                    "trigger_slice": str(leased.get("id") or ""),
+                    "trigger_case": None,
+                    "trigger_verdict": "ERROR",
+                    "queue_items": 0,
+                    "injections": [],
+                    "stopped_at": "exception",
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            )
         if pool is not None:
             pool.on_trigger_round_end()
         if once:
@@ -963,7 +1022,13 @@ async def run_pipeline(
             window=max(25, 8 * max(1, trigger_workers)),
         )
     )
-    await asyncio.gather(*consumers)
+    for outcome in await asyncio.gather(*consumers, return_exceptions=True):
+        if isinstance(outcome, BaseException):
+            print(
+                f"[pipeline] consumer stopped: {type(outcome).__name__}: {outcome}",
+                file=sys.stderr,
+                flush=True,
+            )
     pool_stop.set()
     await asyncio.gather(pool_task)
     await pool.close()
@@ -975,7 +1040,13 @@ async def run_pipeline(
     score_stop.set()
     await asyncio.gather(score_task)
     stop_lane.set()
-    await asyncio.gather(*tasks)
+    for outcome in await asyncio.gather(*tasks, return_exceptions=True):
+        if isinstance(outcome, BaseException):
+            print(
+                f"[pipeline] inject worker stopped: {type(outcome).__name__}: {outcome}",
+                file=sys.stderr,
+                flush=True,
+            )
     _close_unproven_tasks(store, trigger_run_id, published)
 
     index = reports.finish(result.stop_reason, len(result.rounds), len(result.outcomes))
@@ -1022,7 +1093,7 @@ async def _run_first_order_round(
                 client=client,
                 slice_id=str(leased["id"]),
             )
-    except ToolCallError as exc:
+    except (ToolCallError, ToolError) as exc:
         store.archive_slice(str(leased["id"]), "ERROR")
         result.rounds.append(
             {
@@ -1034,7 +1105,7 @@ async def _run_first_order_round(
                 "queue_items": 0,
                 "injections": [],
                 "stopped_at": "error",
-                "error": exc.envelope.model_dump(),
+                "error": _error_payload(exc),
             }
         )
         return
@@ -1067,7 +1138,21 @@ async def _run_first_order_round(
                 }
                 retried.notes["rollback"] = rollback_note
                 direct = retried
-    store.archive_slice(str(leased["id"]), direct.verdict, case_id=direct.case_id)
+    if not _settle_slice(store, leased, direct.verdict, case_id=direct.case_id):
+        result.rounds.append(
+            {
+                "round": round_index,
+                "stage": "direct",
+                "trigger_slice": str(leased["id"]),
+                "trigger_case": direct.case_id,
+                "trigger_verdict": direct.verdict,
+                "queue_items": 0,
+                "injections": [],
+                "stopped_at": "retry",
+                "error": direct.notes.get("lock_error") or direct.verdict,
+            }
+        )
+        return
     reports.add(direct.case_id, "direct", direct.verdict, _slice_label(raw))
     if direct.verdict == "EXECUTED":
         finding_first_order(store, direct.case_id)

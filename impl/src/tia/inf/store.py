@@ -1176,6 +1176,16 @@ class Store:
             )
             return cursor.rowcount > 0
 
+    def requeue_slice(self, slice_id: str, *, delta: int = 0) -> bool:
+        """Return a leased slice to the queue after a retryable failure."""
+        with self._conn() as conn:
+            cursor = conn.execute(
+                "UPDATE slice SET status='pending', score=MAX(0, score + ?), updated_at=?"
+                " WHERE id=?",
+                (delta, now_iso(), slice_id),
+            )
+            return cursor.rowcount > 0
+
     def skip_slice(self, slice_id: str, reason: str, *, status: str = "skipped") -> bool:
         with self._conn() as conn:
             cursor = conn.execute(

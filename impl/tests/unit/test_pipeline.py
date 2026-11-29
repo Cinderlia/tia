@@ -185,3 +185,60 @@ async def test_direct_round_dispatches_a_sql_read_slice_to_the_prover(
 
     assert calls == ["prover"]
     assert result.outcomes[0].verdict == "EXECUTED"
+
+
+@pytest.mark.asyncio
+async def test_lock_timeout_goes_back_to_the_slice_queue(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    store = Store(tmp_path / "tia.db")
+
+    async def fake_trigger(raw: dict[str, Any], **kwargs: Any) -> _Result:
+        return _Result("LOCK_TIMEOUT")
+
+    monkeypatch.setattr(pipeline_mod, "run_trigger", fake_trigger)
+
+    result = await run_pipeline(
+        store,
+        trigger_run_id="run-1",
+        trigger_slices=_trigger_slices(1),
+        write_slices=_write_slices(),
+        base_url="http://x/",
+        timeout_sec=30,
+        max_slices=1,
+    )
+    rows = store.list_slice_rows(run_id="run-1")
+    assert rows and rows[0]["status"] == "pending"
+    assert result.outcomes == []
+    assert result.rounds and result.rounds[0]["stopped_at"] == "retry"
+    assert result.rounds[0]["trigger_verdict"] == "LOCK_TIMEOUT"
+
+
+@pytest.mark.asyncio
+async def test_a_crashing_round_does_not_kill_the_consumer(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    store = Store(tmp_path / "tia.db")
+    calls = {"n": 0}
+
+    async def fake_trigger(raw: dict[str, Any], **kwargs: Any) -> _Result:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # Not a tool error: nothing below the consumer can classify it.
+            raise RuntimeError("boom")
+        return _Result("EXECUTED")
+
+    monkeypatch.setattr(pipeline_mod, "run_trigger", fake_trigger)
+
+    result = await run_pipeline(
+        store,
+        trigger_run_id="run-1",
+        trigger_slices=_trigger_slices(2),
+        write_slices=_write_slices(),
+        base_url="http://x/",
+        timeout_sec=30,
+        max_slices=2,
+    )
+    assert calls["n"] >= 2
+    assert any(row.get("stopped_at") == "exception" for row in result.rounds)
+    assert [outcome.verdict for outcome in result.outcomes] == ["EXECUTED"]
