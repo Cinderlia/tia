@@ -1148,33 +1148,10 @@ async def _stage_i5_5_constraints(
             "predicate": constraint.get("predicate"),
         }
         if chosen is None:
-            acted = await _satisfy_constraint_by_action(
-                kernel=kernel,
-                case_id=case_id,
-                base_url=base_url,
-                table=c_table,
-                column=c_column,
-                value=c_value,
-                predicate=str(constraint.get("predicate") or ""),
-                read_point=constraint.get("read_point")
-                if isinstance(constraint.get("read_point"), dict)
-                else None,
-                payload_column=str(target.get("column") or ""),
-                tag=tag,
-                notes=notes,
-                index=len(constraint_steps),
-            )
-            step["action"] = acted
+            step["error"] = "no injection slice can rewrite this condition"
             constraint_steps.append(step)
-            if not acted.get("confirmed"):
-                stage(
-                    "I5.5",
-                    False,
-                    f"CONSTRAINT_UNSATISFIED {c_table}.{c_column}",
-                )
-                return "CONSTRAINT_UNSATISFIED"
-            stage("I5.5", True, f"{c_table}.{c_column} = {c_value} (app action)")
-            continue
+            stage("I5.5", False, f"CONSTRAINT_UNSATISFIED {c_table}.{c_column}")
+            return "CONSTRAINT_UNSATISFIED"
         other = get_runtime().store.get_slice(str(chosen.get("write_slice_id") or ""))
         if other is None:
             step["error"] = "the paired write slice disappeared"
@@ -2573,168 +2550,312 @@ async def _prepare_extra_constraints(
     return constraints, candidates
 
 
-async def _satisfy_constraint_by_action(
+async def _stage_i0_6_write_point(
     *,
     kernel: Kernel,
-    case_id: str,
-    base_url: str,
-    table: str,
-    column: str,
-    value: str,
-    predicate: str,
+    constraint: dict[str, Any],
     read_point: dict[str, Any] | None,
-    payload_column: str,
-    tag: str,
+    accounts: list[dict[str, Any]],
     notes: dict[str, Any],
-    index: int,
-) -> dict[str, Any]:
-    """Find the app action that sets ``table.column`` and perform it.
+) -> dict[str, Any] | None:
+    """Locate the code that writes ``table.column`` for an extra SQL condition.
 
-    Used when pairing has no write slice for an I0.5 condition: the condition is
-    still satisfied through the application, never by a direct db_write.
+    Anchored on the condition's read point: the model looks for the assignment
+    or statement that writes this column, never for a role or a screen name.
     """
+
     model = LlmClient.from_env()
     if model is None:
-        return {"error": "no model configured for the constraint action"}
+        return None
 
     async def call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
         data = await kernel.call(tool, arguments)
         return data if isinstance(data, dict) else {}
 
-    source_hint = ""
+    table = str(constraint.get("table") or "")
+    column = str(constraint.get("column") or "")
+    window = ""
     if isinstance(read_point, dict) and read_point.get("file"):
         with contextlib.suppress(ToolCallError):
-            window = await call(
+            source = await call(
                 "source_read",
                 {
                     "file": str(read_point.get("file")),
-                    "around": {"line": int(read_point.get("line") or 1), "n": 60},
+                    "around": {"line": int(read_point.get("line") or 1), "n": 80},
                 },
             )
-            source_hint = "\n".join(
-                f"{item.get('n')}: {item.get('text')}" for item in window.get("lines") or []
+            window = "\n".join(
+                f"{item.get('n')}: {item.get('text')}" for item in source.get("lines") or []
             )
 
     accepted: list[dict[str, Any]] = []
-    accounts = public_catalog(get_runtime().settings.accounts_path)
 
-    def _accept_action(reply: dict[str, Any]) -> tuple[bool, str]:
-        location = accept_location(reply, base_url=base_url, accounts=accounts)
-        if location is None:
-            return False, (
-                "url must be an absolute http(s) address on the target origin; "
-                "method GET or POST; at most 8 scalar params"
-            )
-        params = dict(location.params)
-        params[column] = value
+    def _accept(reply: dict[str, Any]) -> tuple[bool, str]:
+        file = str(reply.get("file") or "").strip()
+        try:
+            line = int(reply.get("line") or 0)
+        except (TypeError, ValueError):
+            line = 0
+        if not file or line <= 0:
+            return False, "file and a positive line are required"
+        if not str(reply.get("code") or "").strip():
+            return False, "code is required: the line that writes this column"
         accepted.append(
             {
-                "method": location.method,
-                "url": location.url,
-                "params": params,
-                "account": location.account,
-                "why": location.why,
+                "file": file,
+                "line": line,
+                "code": str(reply.get("code"))[:400],
+                "evidence": str(reply.get("evidence") or "")[:400],
             }
         )
         return True, ""
 
     context = "\n".join(
         [
-            f"site root: {base_url}",
-            f"condition to satisfy: {table}.{column} = {value}",
-            f"predicate: {predicate or '(none)'}",
-            f"the row just written carries the marker {tag} in {payload_column}",
-            "accounts: "
-            + ", ".join(
-                f"{item['label']}({','.join(item.get('roles') or [])})" for item in accounts
-            )
-            if accounts
-            else "accounts: (none configured)",
-            source_hint and f"source around the read point:\n{source_hint}" or "",
-            "previous probe evidence:" + json.dumps(notes.get("i6_probe") or {}, ensure_ascii=False)[:2500],
+            f"condition: {table}.{column} = {constraint.get('value')!r}",
+            f"predicate: {constraint.get('predicate') or '(none)'}",
+            f"read point: {json.dumps(read_point or {}, ensure_ascii=False)}",
+            window and f"source around the read point:\n{window}" or "",
         ]
     )
-    result = await run_investigation(
+    found = await run_investigation(
         model,
         call,
         agent="inject",
-        stage=f"I5.5 satisfy {table}.{column}",
+        stage=f"I0.6 write point {table}.{column}",
         task=(
-            f"Find the request the application uses to set {table}.{column} to {value!r} "
-            "and submit it. Use the application's own action (form or GET link); "
-            "do not invent a direct SQL endpoint."
+            f"Find the code that writes {table}.{column}. Look for the assignment "
+            "or statement that sets this column on this table, and report the exact "
+            "file, line and code. Do not guess from a screen name or a role."
         ),
         context=context,
-        tools=[
-            "source_read",
-            "source_grep",
-            "db_schema",
-            "db_read",
-            "http_request",
-        ],
+        tools=["source_grep", "source_read", "includer_trace", "form_parse"],
         submit_schema=(
-            '{"method":"GET|POST","url":"http(s) same-origin","params":{"name":"value"},'
-            '"account":"optional label","why":"evidence"}'
+            '{"file":"relative path","line":123,"code":"the line that writes the column",'
+            '"evidence":"how you found it"}'
         ),
-        validate=_accept_action,
+        validate=_accept,
         notes=notes,
     )
-    if result is None:
-        return {"error": "no action was located"}
+    return accepted[-1] if found is not None and accepted else None
 
-    method = str(result["method"])
-    url = str(result["url"])
-    params = dict(result["params"])
-    try:
-        if method == "GET":
-            response = await call(
-                "http_request",
-                {
-                    "method": "GET",
-                    "url": url,
-                    "params": params,
-                    "capture_html": True,
-                    "account_label": str(result.get("account") or ""),
-                },
-            )
-        else:
-            response = await call(
+
+async def _apply_constraint_via_entry(
+    *,
+    kernel: Kernel,
+    case_id: str,
+    base_url: str,
+    constraint: dict[str, Any],
+    read_point: dict[str, Any] | None,
+    target: dict[str, Any],
+    tag: str,
+    notes: dict[str, Any],
+    stages: list[StageRecord],
+    accounts: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """I0.6 → I1 → I2: satisfy one condition through the app's own entry."""
+
+    def stage(name: str, ok: bool, note: str) -> None:
+        stages.append(StageRecord(stage=name, ok=ok, note=note))
+
+    table = str(constraint.get("table") or "")
+    column = str(constraint.get("column") or "")
+    value = str(constraint.get("value") or "")
+    info: dict[str, Any] = {
+        "constraint_id": constraint.get("constraint_id"),
+        "table": table,
+        "column": column,
+        "value": value,
+    }
+    point = await _stage_i0_6_write_point(
+        kernel=kernel,
+        constraint=constraint,
+        read_point=read_point,
+        accounts=accounts,
+        notes=notes,
+    )
+    if point is None:
+        stage("I0.6", False, f"CONSTRAINT_UNSATISFIED no write point for {table}.{column}")
+        info["error"] = "no write point was located"
+        return {"ok": False, "info": info}
+    info["write_point"] = point
+    stage("I0.6", True, f"{point['file']}:{point['line']} writes {table}.{column}")
+
+    synthetic = {
+        "sinkFile": point["file"],
+        "sinkLine": point["line"],
+        "kind": "SqlWrite",
+        "nodes": [{"file": point["file"], "line": point["line"]}],
+        "params": [],
+        "origin": "constraint",
+    }
+    _, _, i1_verdict, text, _ = await _stage_i1_write_path(
+        kernel=kernel,
+        raw_slice=synthetic,
+        sink="update",
+        sink_file=point["file"],
+        sink_line=point["line"],
+        params=[],
+        pair_hints=[],
+        stages=stages,
+        notes=notes,
+    )
+    if i1_verdict:
+        info["error"] = f"I1 {i1_verdict}"
+        return {"ok": False, "info": info}
+
+    forms, _, column_params, page_url, i2_verdict = await _stage_i2_entry(
+        kernel=kernel,
+        base_url=base_url,
+        sink="update",
+        sink_file=point["file"],
+        sink_line=point["line"],
+        raw_slice=synthetic,
+        text=text,
+        params=[],
+        verify_url=None,
+        notes=notes,
+        stages=stages,
+    )
+    info["entry_page"] = page_url
+    if i2_verdict or not forms:
+        info["error"] = f"I2 {i2_verdict or 'no form'}"
+        return {"ok": False, "info": info}
+
+    parameter = column_params.get(column) or column
+    form = forms[0]
+    values: dict[str, str] = {}
+    field_map = getattr(form, "fields", None)
+    skip = {"submit", "button", "checkbox", "radio"}
+    if isinstance(field_map, dict):
+        kinds = getattr(form, "types", {}) or {}
+        for name, default in field_map.items():
+            if kinds.get(name, "") not in skip:
+                values[str(name)] = str(default or "")
+    else:
+        for item in field_map or []:
+            name = str(getattr(item, "name", ""))
+            if name and getattr(item, "type", "") not in skip:
+                values[name] = str(getattr(item, "value", "") or "")
+    values[parameter] = value
+    info["values"] = values
+    info["action"] = form.action
+    info["parameter"] = parameter
+
+    payload_column = str(target.get("column") or "")
+    for account in accounts or [{"label": ""}]:
+        label = str(account.get("label") or "")
+        try:
+            response = await kernel.call(
                 "http_request",
                 {
                     "method": "POST",
-                    "url": url,
-                    "body": urlencode(params),
+                    "url": form.action,
+                    "body": urlencode(values),
                     "headers": {"Content-Type": "application/x-www-form-urlencoded"},
                     "capture_html": True,
-                    "account_label": str(result.get("account") or ""),
+                    "account_label": label,
                 },
             )
-    except ToolCallError as exc:
-        return {"error": f"action request failed: {exc}", "request": result}
+        except ToolCallError as exc:
+            info["error"] = f"action request failed: {exc}"
+            continue
+        response = response if isinstance(response, dict) else {}
+        info["status"] = response.get("status")
+        info["account"] = label
+        observed = ""
+        with contextlib.suppress(ToolCallError):
+            check = await kernel.call(
+                "db_read",
+                {
+                    "sql": (
+                        f"SELECT `{column}` AS v FROM `{table}` "
+                        f"WHERE `{payload_column}` LIKE '%{tag}%' LIMIT 1"
+                    )
+                    if payload_column and tag
+                    else f"SELECT `{column}` AS v FROM `{table}` "
+                    f"WHERE `{column}` = '{value}' LIMIT 1"
+                },
+            )
+            check = check if isinstance(check, dict) else {}
+            rows = check.get("rows") or []
+            if rows:
+                observed = str(rows[0].get("v"))
+        info["observed"] = observed
+        if observed == value:
+            stage("I0.6", True, f"{table}.{column} = {value} through {form.action}")
+            return {"ok": True, "info": info}
+    stage("I0.6", False, f"CONSTRAINT_UNSATISFIED {table}.{column}")
+    info["error"] = "the action did not set the column"
+    return {"ok": False, "info": info}
 
-    observed = ""
-    with contextlib.suppress(ToolCallError):
-        check = await call(
-            "db_read",
+
+async def _try_sql_injection_once(
+    *,
+    kernel: Kernel,
+    case_id: str,
+    info: dict[str, Any],
+    tag: str,
+    notes: dict[str, Any],
+) -> None:
+    """One SQL injection attempt on a proven constraint write point.
+
+    It only proves whether the parameter reaches the executed statement as
+    text; it never writes through the database directly.
+    """
+    action = str(info.get("action") or "")
+    parameter = str(info.get("parameter") or "")
+    values = dict(info.get("values") or {})
+    point = dict(info.get("write_point") or {})
+    if not (action and parameter and point.get("file")):
+        return
+    payload = "'" + tag + "'"
+    values[parameter] = payload
+    probe_output = f"sqli-{tag}.json"
+    armed = False
+    try:
+        await kernel.call(
+            "probe_arm",
             {
-                "sql": (
-                    f"SELECT `{column}` AS v FROM `{table}` "
-                    f"WHERE `{payload_column}` LIKE '%{tag}%' LIMIT 1"
-                )
-                if payload_column and tag
-                else f"SELECT `{column}` AS v FROM `{table}` "
-                f"WHERE `{column}` = '{value}' LIMIT 1"
+                "case_id": case_id,
+                "targets": [{"file": point["file"], "line": int(point.get("line") or 0)}],
+                "output": probe_output,
             },
         )
-        rows = check.get("rows") or []
-        if rows:
-            observed = str(rows[0].get("v"))
-    return {
-        "confirmed": observed == value,
-        "request": result,
-        "status": response.get("status"),
-        "observed": observed,
-    }
+        armed = True
+        response = await kernel.call(
+            "probe_run",
+            {
+                "case_id": case_id,
+                "url": action,
+                "method": "POST",
+                "body": urlencode(values),
+                "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+                "capture_html": True,
+                "account_label": str(info.get("account") or ""),
+            },
+        )
+    except ToolCallError as exc:
+        notes.setdefault("synthetic_sqli", []).append(
+            {"write_point": point, "payload": payload, "error": str(exc)}
+        )
+        return
+    finally:
+        if armed:
+            with contextlib.suppress(ToolCallError):
+                await kernel.call("probe_disarm", {"case_id": case_id})
+    response = response if isinstance(response, dict) else {}
+    queries = response.get("queries") or []
+    seen = any(tag in str(item.get("sql") or "") for item in queries)
+    notes.setdefault("synthetic_sqli", []).append(
+        {
+            "write_point": point,
+            "payload": payload,
+            "status": response.get("status"),
+            "parameter_reached_sql": seen,
+            "queries": queries[:3],
+        }
+    )
 
 
 async def _stage_i0_5_constraints(
@@ -3147,6 +3268,58 @@ async def _run_inject(
                 base_url=base_url,
                 items=sql_items,
             )
+            store = get_runtime().store
+            run_id = str(notes.get("run_id") or "")
+            accounts = public_catalog(get_runtime().settings.accounts_path)
+            unresolved = ""
+            for constraint in list(extra_plan):
+                constraint_id = str(constraint.get("constraint_id") or "")
+                if extra_candidates.get(constraint_id):
+                    continue
+                applied = await _apply_constraint_via_entry(
+                    kernel=kernel,
+                    case_id=result.case_id,
+                    base_url=base_url,
+                    constraint=constraint,
+                    read_point=constraint.get("read_point")
+                    if isinstance(constraint.get("read_point"), dict)
+                    else None,
+                    target=target,
+                    tag=tag,
+                    notes=notes,
+                    stages=stages,
+                    accounts=accounts,
+                )
+                info = dict(applied.get("info") or {})
+                notes.setdefault("constraint_steps", []).append(info)
+                if not applied.get("ok"):
+                    unresolved = f"{constraint.get('table')}.{constraint.get('column')}"
+                    break
+                extra_plan.remove(constraint)
+                point = dict(info.get("write_point") or {})
+                if run_id and point.get("file"):
+                    synthetic = {
+                        "slice_id": f"cs-{tag}-{constraint_id}".replace(".", "_"),
+                        "sinkFile": point.get("file"),
+                        "sinkLine": int(point.get("line") or 0),
+                        "kind": "SqlWrite",
+                        "origin": "constraint",
+                        "nodes": [{"file": point.get("file"), "line": point.get("line")}],
+                        "params": [str(info.get("parameter") or "")],
+                    }
+                    ids = store.seed_slices(run_id, [synthetic], order_mode="second")
+                    notes.setdefault("synthetic_write_slices", []).extend(ids)
+                    await _try_sql_injection_once(
+                        kernel=kernel,
+                        case_id=result.case_id,
+                        info=info,
+                        tag=tag,
+                        notes=notes,
+                    )
+            if unresolved:
+                _stage_trace(notes, "I0.5", f"CONSTRAINT_UNSATISFIED {unresolved}")
+                result.verdict = "CONSTRAINT_UNSATISFIED"
+                break
             _stage_trace(
                 notes,
                 "I0.5",
