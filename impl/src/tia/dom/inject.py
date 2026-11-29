@@ -1415,6 +1415,17 @@ async def _stage_i6_accept(
                         )
                         fetched = dict(probe_page.get("http") or {})
                         notes.setdefault("read_probe", []).append(probe_page.get("by_target"))
+                        # Keep the one request I6 made, with its probe output, so
+                        # I0.5 reads the failure as it happened instead of asking
+                        # the page again.
+                        notes["i6_probe"] = {
+                            "url": verify_url,
+                            "method": entry_method,
+                            "params": dict(values),
+                            "status": fetched.get("status"),
+                            "queries": probe_page.get("queries") or [],
+                            "by_target": probe_page.get("by_target"),
+                        }
                     except ToolCallError as exc:
                         notes.setdefault("read_probe_errors", []).append(
                             {"values": dict(values), "error": str(exc)}
@@ -1489,6 +1500,7 @@ async def _stage_i6_accept(
             attempts.append(
                 {
                     "values": values,
+                    "request": {"url": verify_url, "method": entry_method},
                     "status": status,
                     "found": bool(this_verify.get("found")),
                     "shape": notes.get("payload_shape"),
