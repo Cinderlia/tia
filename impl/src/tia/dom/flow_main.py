@@ -19,7 +19,6 @@ from typing import Any
 
 from tia.cap.entry import infer_read_entry
 from tia.cap.read_evidence import collect_read_sql
-from tia.dom.constraint_steps import build_steps
 from tia.dom.direct import run_direct
 from tia.dom.inject import run_inject
 from tia.dom.main import MainResult, _read_target, _report
@@ -515,28 +514,30 @@ async def run_flow_queue(
                     if isinstance(raw_candidate, dict):
                         writers.append((str(row.get("id")), dict(raw_candidate)))
                         seen_writers.add(str(row.get("id")))
-                if writers:
-                    from tia.inf.accounts import public_catalog
-
-                    planner = None
-                    try:
-                        from tia.ad.llm import LlmClient
-
-                        planner = LlmClient.from_env()
-                    except Exception:  # noqa: BLE001 - the planner is optional
-                        planner = None
-                    plan = await build_steps(
-                        _call,
-                        flow,
-                        writers,
-                        base_url,
-                        url_for,
-                        public_catalog(get_runtime().settings.accounts_path),
-                        read_raw=target_raw,
-                        read_sql=read_sql,
-                        read_trace=read_trace,
-                        planner=planner,
-                    )
+                # Static constraint planning is disabled on purpose (see pipeline.py):
+                # inject resolves the constraint against the live page in I5.5.
+                # if writers:
+                #     from tia.inf.accounts import public_catalog
+                #
+                #     planner = None
+                #     try:
+                #         from tia.ad.llm import LlmClient
+                #
+                #         planner = LlmClient.from_env()
+                #     except Exception:  # noqa: BLE001 - the planner is optional
+                #         planner = None
+                #     plan = await build_steps(
+                #         _call,
+                #         flow,
+                #         writers,
+                #         base_url,
+                #         url_for,
+                #         public_catalog(get_runtime().settings.accounts_path),
+                #         read_raw=target_raw,
+                #         read_sql=read_sql,
+                #         read_trace=read_trace,
+                #         planner=planner,
+                #     )
             entry = _read_entry_for(reader, target_raw)
             pair_map = _constraint_candidates(flow, plan, store, url_for, base_url)
             hint = {

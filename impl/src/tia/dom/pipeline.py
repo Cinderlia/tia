@@ -41,7 +41,7 @@ from tia.inf.findings import finding_db_only, finding_first_order
 from tia.inf.queue_probe import QUEUE_LOG_ENV, QueueProbe
 from tia.inf.reports import RunReports
 from tia.inf.runtime import get_runtime
-from tia.orch.kernel import LocalToolClient, ToolCallError, ToolClient
+from tia.orch.kernel import ToolCallError, ToolClient
 from tia.orch.learning import hints_for
 from tia.orch.slicing import score_slice, slice_digest
 from tia.schemas.envelope import ToolError
@@ -634,19 +634,22 @@ async def _run_second_order_round(
 
     task_id = pairing.run_id or f"task-{round_index}"
     notes = dict(trigger.notes or {})
-    if not notes.get("constraint_plan"):
-        plan = await _constraint_plan_for(
-            store,
-            trigger_client or LocalToolClient("trigger"),
-            raw,
-            trigger=trigger,
-            pair_run_id=pair_run_id,
-            pairing=pairing,
-            base_url=base_url,
-            url_for=url_for,
-        )
-        if plan.get("constraints"):
-            notes["constraint_plan"] = plan
+    # The static constraint-plan entry is disabled on purpose: it guessed replay
+    # URLs from source before inject opened any page, which duplicated the live
+    # resolution inject already does in I5.5 (paired write page -> form -> POST).
+    # if not notes.get("constraint_plan"):
+    #     plan = await _constraint_plan_for(
+    #         store,
+    #         trigger_client or LocalToolClient("trigger"),
+    #         raw,
+    #         trigger=trigger,
+    #         pair_run_id=pair_run_id,
+    #         pairing=pairing,
+    #         base_url=base_url,
+    #         url_for=url_for,
+    #     )
+    #     if plan.get("constraints"):
+    #         notes["constraint_plan"] = plan
     queue_items = publish_pairing(
         store,
         run_id=trigger_run_id,
