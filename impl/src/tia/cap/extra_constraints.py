@@ -173,7 +173,7 @@ async def derive_constraints(
     trigger_trace: Any = None,
     inject_trace: Any = None,
     source_window: str = "",
-    db_difference: str = "",
+    raw_evidence: str = "",
 ) -> list[dict[str, str]]:
     """Ask the model for the state constraints that explain the missing row."""
     if model is None:
@@ -184,7 +184,7 @@ async def derive_constraints(
         "trigger_trace": compact(trigger_trace),
         "inject_trace": compact(inject_trace),
         "trace_diff": trace_diff(trigger_trace, inject_trace),
-        "db_diff": compact(db_difference, 2_400),
+        "raw_evidence": compact(raw_evidence, 6_000),
         "source_window": compact(source_window, 2_000),
     }
     try:

@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import string
+from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,10 +28,11 @@ from tia.cap.cleanup import (
     parent_links,
     remove_orphan_parents,
 )
-from tia.cap.db_diff import db_diff, write_statements
+from tia.cap.db_diff import write_statements
 from tia.cap.delivery import Delivery, DeliveryAttempt, deliver
 from tia.cap.domscan import Document, echo_snapshot, parse
 from tia.cap.entry import entry_field
+from tia.cap.evidence import evidence_text
 from tia.cap.extra_constraints import derive_constraints
 from tia.cap.forms import FormField, PageForm, find_form, forms_from_document
 from tia.cap.locks import TableLocks
@@ -2232,6 +2234,7 @@ async def _stage_i0_5_constraints(
     text: str,
     notes: dict[str, Any],
     stages: list[StageRecord],
+    tag: str = "",
 ) -> tuple[list[dict[str, str]], str]:
     """I0.5 Extra constraints: the row is in the database but not on the page.
 
@@ -2247,6 +2250,40 @@ async def _stage_i0_5_constraints(
         client = LlmClient.from_env()
     except Exception:  # pragma: no cover - configuration errors are already logged
         client = None
+    probe_queries: list[dict[str, Any]] = []
+    if tag:
+        targets: dict[tuple[str, int], dict[str, Any]] = {
+            (sink_file, sink_line): {"file": sink_file, "line": sink_line}
+        }
+        for item in notes.get("read_probe_targets") or []:
+            if isinstance(item, dict) and item.get("file"):
+                targets[(str(item["file"]), int(item.get("line") or 0))] = {
+                    "file": str(item["file"]),
+                    "line": int(item.get("line") or 0),
+                }
+        target_list = [item for item in targets.values() if item["line"] > 0][:8]
+        if target_list:
+            output_name = f"i05-{tag}.json"
+            try:
+                await kernel.call(
+                    "probe_arm",
+                    {"case_id": case_id, "targets": target_list, "output": output_name},
+                )
+                run = await kernel.call(
+                    "probe_run",
+                    {
+                        "case_id": case_id,
+                        "url": str(notes.get("read_url") or notes.get("verify_url") or ""),
+                        "method": "GET",
+                        "capture_html": True,
+                    },
+                )
+                probe_queries = [q for q in run.get("queries") or [] if isinstance(q, dict)]
+            except ToolCallError as exc:
+                notes["i0_5_probe_error"] = str(exc)
+            finally:
+                with suppress(ToolCallError):
+                    await kernel.call("probe_disarm", {"case_id": case_id, "output": output_name})
     constraints = await derive_constraints(
         client,
         sink_code=text,
@@ -2254,11 +2291,12 @@ async def _stage_i0_5_constraints(
         trigger_trace=notes.get("trigger_trace") or notes.get("trigger_read_lines") or [],
         inject_trace=notes.get("inject_trace") or notes.get("read_probe_targets") or [],
         source_window=str(notes.get("source_window") or notes.get("text") or ""),
-        db_difference=db_diff(
-            read_sql=str(notes.get("read_sql") or ""),
-            write_sqls=write_statements(notes),
-            read_rows=notes.get("read_rows") or [],
-            stored_rows=notes.get("stored_rows") or [],
+        raw_evidence=evidence_text(
+            trigger_read_sql=str(notes.get("read_sql") or ""),
+            trigger_rows=notes.get("read_rows") or [],
+            write_statements=write_statements(notes),
+            probe_queries=probe_queries,
+            tag=tag,
         ),
     )
     stages.append(
@@ -2527,6 +2565,7 @@ async def _run_inject(
             text=text,
             notes=notes,
             stages=stages,
+            tag=tag,
         )
         if failure or not found:
             _stage_trace(notes, "I0.5", "no extra constraint", failure or "none found")
