@@ -624,105 +624,80 @@ async def _stage_i3_payload(
     constraints = dict(payload_constraints or {})
     sink_class = sink_class_for(str(raw_slice.get("kind") or "Xss"))
     learned_shape = preferred_payload_shape(learning, constraints.get("context_kind"))
-    if learned_shape:
-        payload = sink_class.render(learned_shape, tag)
-        notes["payload_shape"] = learned_shape
-        stage("I3", True, f"learned payload shape {learned_shape} for this site")
-    else:
-        payload = f"{payload_base}{tag}"
-    rebuilt = ""
-    if feedback or shape_hint:
-        # The previous payload was written and rendered, but did not execute:
-        # the model rebuilds it from the markup the read page produced and may
-        # inspect the sink, the filters and the column before answering.
-        budget_value = constraints.get("max_length") if constraints else None
-        accepted_payloads: list[tuple[str, str]] = []
+    budget_value = constraints.get("max_length") if constraints else None
+    accepted_payloads: list[tuple[str, str]] = []
 
-        def _accept_payload(reply: dict[str, Any]) -> tuple[bool, str]:
-            candidate = str(reply.get("payload") or "")
-            if not candidate:
-                return False, "payload must not be empty"
-            if TAG_SLOT not in candidate:
-                return False, (
-                    "payload must contain the literal placeholder "
-                    f"{TAG_SLOT}; the framework replaces it with a random tag "
-                    "after the last model call, so do not invent a tag yourself"
-                )
-            if isinstance(budget_value, int) and len(candidate) > budget_value:
-                return False, (
-                    f"payload is {len(candidate)} chars, the column accepts at "
-                    f"most {budget_value}"
-                )
-            accepted_payloads.append((candidate, str(reply.get("why") or "")))
-            return True, ""
+    def _accept_payload(reply: dict[str, Any]) -> tuple[bool, str]:
+        candidate = str(reply.get("payload") or "")
+        if not candidate:
+            return False, "payload must not be empty"
+        if TAG_SLOT not in candidate:
+            return False, (
+                "payload must contain the literal placeholder "
+                f"{TAG_SLOT}; the framework replaces it with a random tag "
+                "after the last model call, so do not invent a tag yourself"
+            )
+        if isinstance(budget_value, int) and len(candidate) > budget_value:
+            return False, (
+                f"payload is {len(candidate)} chars, the column accepts at "
+                f"most {budget_value}"
+            )
+        accepted_payloads.append((candidate, str(reply.get("why") or "")))
+        return True, ""
 
-        rebuild_context = [
-            f"target column: {target.get('table')}.{target.get('column')} "
-            f"({column_limits.get(str(target.get('column') or ''), '?')})",
-            f"context the output sits in: {constraints.get('context_kind') or notes.get('context_kind') or 'unknown'}",
-            f"payload that was written before: {payload}",
-            f"failure seen on the read page: {feedback or notes.get('verify_feedback') or '(none)'}",
-        ]
-        markup = chain_context(notes)
-        if markup:
-            rebuild_context.append("markup around the rendered value:" + chr(10) + markup)
-        rebuild_context.append("sink source:" + chr(10) + str(notes.get("read_sink_code") or text or ""))
-        await run_investigation(
-            LlmClient.from_env(),
-            call,
-            agent="inject",
-            stage="I3 rebuild payload",
-            task=(
-                "The value reached the page but did not execute. Rebuild the "
-                "payload so it escapes into executable markup in the exact "
-                "context shown, within the column length budget. Keep the "
-                f"placeholder {TAG_SLOT} where the framework must place the tag."
-            ),
-            context=chr(10).join(rebuild_context),
-            tools=[
-                "source_read",
-                "source_grep",
-                "context_classify",
-                "filter_analyze",
-                "db_schema",
-                "trace_run",
-            ],
-            submit_schema=(
-                '{"payload": "<payload containing ' + TAG_SLOT + '>", '
-                '"column": "<column it is written to>", "why": "<what in the '
-                'markup proves it executes>"}'
-            ),
-            validate=_accept_payload,
-            notes=notes,
-        )
-        if accepted_payloads:
-            rebuilt, rebuilt_why = accepted_payloads[-1]
-            payload = attach_tag(rebuilt, tag)
-            notes["payload_from_model"] = True
-            notes["payload_model_reason"] = rebuilt_why
-            stage("I3", True, "payload rebuilt from the rendered markup")
-    if shape_hint and not rebuilt:
-        # A previous attempt proved the write path and the read request; the
-        # only thing that failed is the shape the output context expects.
-        shaped = sink_class.render(shape_hint, tag)
-        if shaped and shaped != payload:
-            payload = shaped
-            notes["payload_shape"] = shape_hint
-            notes["payload_from_rollback"] = True
-            stage("I3", True, f"payload regenerated as {shape_hint} after a failed attempt")
+    context = [
+        f"target column: {target.get('table')}.{target.get('column')} "
+        f"({column_limits.get(str(target.get('column') or ''), '?')})",
+        f"context the output sits in: {constraints.get('context_kind') or notes.get('context_kind') or 'unknown'}",
+        f"column length budget: {budget_value if budget_value is not None else 'unknown'}",
+        f"shape the site's learning suggests: {learned_shape or '(none)'}",
+        "sink source:" + chr(10) + str(notes.get("read_sink_code") or text or ""),
+    ]
+    if feedback:
+        context.append("what failed last time on the read page:" + chr(10) + feedback)
+    markup = chain_context(notes)
+    if markup:
+        context.append("markup around the rendered value:" + chr(10) + markup)
+    await run_investigation(
+        LlmClient.from_env(),
+        call,
+        agent="inject",
+        stage="I3 rebuild payload" if feedback else "I3 payload",
+        task=(
+            "Craft the payload that will be stored in the target column so the "
+            "read page renders it as executable markup. Keep the literal "
+            f"placeholder {TAG_SLOT} where the framework must place its tag; "
+            "stay within the column length budget. Read the sink and filters "
+            "before answering."
+        ),
+        context=chr(10).join(context),
+        tools=[
+            "source_read",
+            "source_grep",
+            "context_classify",
+            "filter_analyze",
+            "db_schema",
+            "trace_run",
+        ],
+        submit_schema=(
+            '{"payload": "<payload containing ' + TAG_SLOT + '>", '
+            '"column": "<column it is written to>", "why": "<what in the '
+            'sink proves it executes>"}'
+        ),
+        validate=_accept_payload,
+        notes=notes,
+    )
+    if not accepted_payloads:
+        stage("I3", False, "no payload was crafted for this column")
+        return "", widths, column_limits, sink_class, constraints
+    payload = attach_tag(accepted_payloads[-1][0], tag)
+    notes["payload_from_model"] = True
+    notes["payload_model_reason"] = accepted_payloads[-1][1]
+    stage("I3", True, "payload crafted by the model")
     if feedback:
         notes["feedback"] = feedback
     if constraints:
         notes["payload_constraints"] = constraints
-        max_length = constraints.get("max_length")
-        overhead = len(tag)
-        if isinstance(max_length, int) and max_length > overhead and len(payload) > max_length:
-            keep = max_length - overhead
-            trimmed = payload_base[:keep]
-            payload = f"{trimmed}{tag}"
-            notes["payload_trimmed"] = {"max_length": max_length, "base_chars": len(trimmed)}
-            stage("I3", True, f"payload trimmed to {len(payload)} chars for column limit {max_length}")
-
     return payload, widths, column_limits, sink_class, constraints
 
 
@@ -802,7 +777,6 @@ async def _stage_i4_intersect(
         notes["lock_error"] = f"{exc.code.value}: {exc.message}"
         state["locks"] = None
     notes["_cleanup_needed"] = True
-    stage("I3", True, f"payload {len(payload)} chars, column {chosen_column} width={widths.get(chosen_column)}")
     stage("I4", True, f"intersect: field={field_name}, column={chosen_column}, payload {len(payload)} chars")
 
 
@@ -2780,6 +2754,12 @@ async def _run_inject(
         notes=notes,
         stages=stages,
     )
+
+    if not payload:
+        result.verdict = "ENV_ERROR"
+        notes["error"] = "I3 produced no payload"
+        _stage_trace(notes, "I3", "no payload crafted", "ENV_ERROR")
+        return await _finish(kernel, result)
 
     # ---- I4 Intersect: field and column that fit the payload ----
     state = await _stage_i4_intersect(

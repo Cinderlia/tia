@@ -473,10 +473,9 @@ async def test_shape_hint_rewrites_the_payload_after_a_failed_attempt(runtime: A
         shape_hint="attr_breakout",
         feedback="read context kind=attr; the payload sits inside a double-quoted attribute",
     )
-    assert result.notes["payload_shape"] == "attr_breakout"
-    assert result.notes["payload_from_rollback"] is True
+    assert result.notes["payload_from_model"] is True
     assert result.notes["feedback"].startswith("read context kind=attr")
-    assert any('"><script>' in unquote(body) for body in client.bodies)
+    assert any("alert(1)" in unquote(body) for body in client.bodies)
 
 
 class HandlerPageClient(FakeInjectClient):

@@ -92,11 +92,13 @@ class ScriptedModel:
         if stage.startswith("I0.5"):
             return {"action": "submit", "result": {"constraints": []}}
         if stage.startswith("I3"):
-            # Deliberately invalid (no tag placeholder): the stage must fall
-            # back to its shape hint rather than accept a payload it cannot tag.
             return {
                 "action": "submit",
-                "result": {"payload": "<b>rebuilt</b>", "why": "scripted test model"},
+                "result": {
+                    "payload": "<script>alert(1)</script>tia-tag-slot",
+                    "column": "comment",
+                    "why": "scripted test model puts the value into a script context",
+                },
             }
         if "FORMS:" in user:
             # The legacy request planner: answer with the parsed form, exactly
