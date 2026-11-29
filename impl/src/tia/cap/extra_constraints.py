@@ -27,14 +27,12 @@ row WAS rendered.  The second fetch was made by the inject agent after it wrote
 the row through the application: the row was NOT rendered.  Both runs are real;
 the difference is state, not code.
 
-From the code, the executed SQL and the two traces, name the extra conditions
-that must hold before the read path shows the row.  Common ones:
-
-- a status/flag column that the application sets only through a workflow
-  (`status=1`, `approved`, `published`, `deleted=0`),
-- a language or site column that the request must select,
-- a session/permission branch that needs another role, or
-- a request parameter that narrows the page (category, id, page number).
+RAW EVIDENCE below holds what both runs actually produced: the SQL the trigger
+run executed together with the rows it returned, the SQL the inject run executed,
+the probe output of the failed request and the row that contains the tag.  Read
+it against the slice and the source, find where the two runs diverge, and name
+the extra conditions that must hold before the read path shows the row.  The
+evidence decides; do not assume a shape.
 
 Return at most five constraints as JSON:
 {"constraints": [
