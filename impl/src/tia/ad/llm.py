@@ -25,23 +25,13 @@ from typing import Any
 
 import httpx
 
+from tia.cap.llm_errors import CAPACITY, STYLE, classify_rejection, record_rejection
+
 _LOG = logging.getLogger(__name__)
 
 #: One accepted request shape per endpoint+model, shared by every client instance
 #: in this process: the failure mode should be probed once, not once per call.
 _STYLE_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
-
-#: A 400 that talks about capacity is not a rejected payload shape.
-_TRANSIENT_WORDS = (
-    "concurren",
-    "rate limit",
-    "too many",
-    "overload",
-    "busy",
-    "queue full",
-    "max request",
-)
-
 
 class LlmClient:
     """Small chat-completions wrapper that only ever returns a JSON object."""
@@ -152,8 +142,17 @@ class LlmClient:
                             _LOG.debug("llm guess skipped: %s", exc)
                             return {}
                         if response.status_code in (400, 422, 429):
-                            snippet = (response.text or "")[:240].replace("\n", " ")
-                            if any(word in snippet.lower() for word in _TRANSIENT_WORDS):
+                            body = response.text or ""
+                            kind = classify_rejection(response.status_code, body)
+                            where = record_rejection(
+                                model=self.model,
+                                status=response.status_code,
+                                kind=kind,
+                                style=style,
+                                body=body,
+                            )
+                            snippet = body[:240].replace("\n", " ")
+                            if kind == CAPACITY:
                                 _LOG.warning(
                                     "model endpoint is busy (%s): %s; retrying the same request",
                                     response.status_code,
@@ -163,16 +162,27 @@ class LlmClient:
                                     return {}
                                 await asyncio.sleep(0.5 * (attempt + 1))
                                 continue
+                            if kind == STYLE:
+                                _LOG.warning(
+                                    "model %s rejected request style %s (%s): %s",
+                                    self.model,
+                                    style,
+                                    response.status_code,
+                                    snippet,
+                                )
+                                if _STYLE_CACHE.get(key) == style:
+                                    _STYLE_CACHE.pop(key, None)
+                                break
+                            # The request body itself is malformed: another style
+                            # cannot fix it, and retrying wastes the campaign.
                             _LOG.warning(
-                                "model %s rejected request style %s (%s): %s",
+                                "model %s rejected the request body (%s, full body in %s): %s",
                                 self.model,
-                                style,
                                 response.status_code,
+                                where or "an unwritable log",
                                 snippet,
                             )
-                            if _STYLE_CACHE.get(key) == style:
-                                _STYLE_CACHE.pop(key, None)
-                            break
+                            return {}
                         try:
                             response.raise_for_status()
                             body = response.json()
@@ -231,7 +241,19 @@ class LlmClient:
                     if supported is None:
                         supported = style
                 else:
-                    entry["error"] = response.text[:300]
+                    body_text = response.text or ""
+                    kind = classify_rejection(response.status_code, body_text)
+                    where = record_rejection(
+                        model=self.model,
+                        status=response.status_code,
+                        kind=kind,
+                        style=style,
+                        body=body_text,
+                    )
+                    entry["error"] = body_text[:300]
+                    entry["kind"] = kind
+                    if where:
+                        entry["log"] = where
                 attempts.append(entry)
         return {
             "model": self.model,

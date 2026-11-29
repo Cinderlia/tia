@@ -16,6 +16,7 @@ from typing import Any
 
 import httpx
 
+from tia.cap.llm_errors import classify_rejection, record_rejection
 from tia.cap.sqlparse import WriteStatement, parse_write
 from tia.schemas.envelope import ErrorCode, ToolError
 
@@ -203,7 +204,19 @@ async def _raw_json(model: Any, system: str, user: str) -> tuple[dict[str, Any],
     except httpx.HTTPError as exc:
         return {}, f"{type(exc).__name__}: {exc}"
     if response.status_code != 200:
-        return {}, f"status {response.status_code}: {response.text[:200]}"
+        body_text = response.text or ""
+        kind = classify_rejection(response.status_code, body_text)
+        where = record_rejection(
+            model=str(getattr(model, "model", "")),
+            status=response.status_code,
+            kind=kind,
+            style={"raw": True},
+            body=body_text,
+        )
+        detail = body_text[:2000]
+        if where:
+            detail += f" (full body in {where})"
+        return {}, f"status {response.status_code} [{kind}]: {detail}"
     try:
         text = str(response.json()["choices"][0]["message"]["content"] or "")
     except (KeyError, IndexError, TypeError, ValueError) as exc:
