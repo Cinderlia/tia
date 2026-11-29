@@ -520,6 +520,7 @@ async def _stage_i1_write_path(
     pair_hints: list[dict[str, Any]],
     stages: list[StageRecord],
     notes: dict[str, Any],
+    known: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, list[str], str, str, dict[str, Any]]:
     """I1 Write path symbolic: find the INSERT target of the write path.
 
@@ -544,7 +545,23 @@ async def _stage_i1_write_path(
         # The trigger slice carries no source parameters; recover POST fields from the write path itself.
         params = sorted(set(_POST_VAR_RE.findall(text)))
         notes["params_from_source"] = params
-    target = _infer_target(text, str(raw_slice.get("sinkCode") or sink), params)
+    target: dict[str, Any] | None = (
+        {
+            "table": str(known.get("table") or ""),
+            "columns": [str(known.get("column") or "")],
+            "column": str(known.get("column") or ""),
+            "source": "constraint",
+        }
+        if known and known.get("table") and known.get("column")
+        else _infer_target(text, str(raw_slice.get("sinkCode") or sink), params)
+    )
+    if target is None and known and known.get("table"):
+        target = {
+            "table": str(known.get("table")),
+            "columns": [str(known.get("column") or "")],
+            "column": str(known.get("column") or ""),
+            "source": "constraint",
+        }
     hint = _best_pair_hint(pair_hints)
     inferred_table = str((target or {}).get("table") or "")
     if hint is not None:
@@ -2615,6 +2632,7 @@ async def _apply_constraint_via_entry(
         pair_hints=[],
         stages=stages,
         notes=notes,
+        known={"table": table, "column": column},
     )
     if i1_verdict:
         info["error"] = f"I1 {i1_verdict}"
