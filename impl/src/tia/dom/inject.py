@@ -12,7 +12,6 @@ import os
 import re
 import secrets
 import string
-from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -2144,86 +2143,6 @@ def _params_from_constraint(item: dict[str, str]) -> dict[str, str]:
     return pairs
 
 
-async def _stage_i0_5_apply_sql(
-    *,
-    kernel: Kernel,
-    case_id: str,
-    base_url: str,
-    constraints: list[dict[str, str]],
-    text: str,
-    notes: dict[str, Any],
-    stages: list[StageRecord],
-) -> str:
-    """I0.5 SQL constraints: reach the required state through the application.
-
-    The trigger already proved these actions work; the inject side only proves
-    the state is legal.  Never write the target column directly.
-    """
-    client = LlmClient.from_env()
-    if client is None:
-        stages.append(StageRecord(stage="I0.5", ok=False, note="I0.5: no model for the SQL constraints"))
-        return "CONSTRAINT_UNSATISFIED"
-    for item in constraints:
-        table = item.get("table") or ""
-        column = item.get("column") or ""
-        wanted = item.get("wanted") or ""
-        goal = (
-            f"Bring {table}.{column} to {wanted!r} through the application's own UI. "
-            f"{item.get('constraint') or ''} Use the normal form that changes this field; "
-            "do not send a payload and do not write the database directly."
-        )
-        try:
-            plan = await plan_request(
-                client=client,
-                goal=goal,
-                page_url=base_url,
-                forms=[],
-                source_text=text,
-                payload="",
-                hint=str(item.get("action") or ""),
-                accounts=public_catalog(get_runtime().settings.accounts_path),
-            )
-        except Exception:
-            plan = None
-        if plan is None or not plan.url:
-            stages.append(StageRecord(stage="I0.5", ok=False, note=f"I0.5: no action for {table}.{column}"))
-            return "CONSTRAINT_UNSATISFIED"
-        try:
-            if plan.method.upper() == "GET":
-                await kernel.call(
-                    "http_request",
-                    {"url": plan.url, "method": "GET", "params": dict(plan.values),
-                     "account_label": plan.account, "follow_redirects": True},
-                )
-            else:
-                await kernel.call(
-                    "http_request",
-                    {"url": plan.url, "method": "POST",
-                     "body": urlencode(dict(plan.values)), "account_label": plan.account,
-                     "follow_redirects": True},
-                )
-        except Exception as exc:
-            stages.append(StageRecord(stage="I0.5", ok=False, note=f"I0.5: action failed: {exc}"))
-            return "CONSTRAINT_UNSATISFIED"
-        rows = await kernel.call(
-            "db_read",
-            {"sql": f"SELECT * FROM `{table}` WHERE `{column}` = {_sql_literal(wanted)} LIMIT 1",
-             "case_id": case_id},
-        )
-        if not rows.get("rows"):
-            stages.append(StageRecord(stage="I0.5", ok=False, note=f"I0.5: {table}.{column} still not {wanted!r}"))
-            return "CONSTRAINT_UNSATISFIED"
-        stages.append(StageRecord(stage="I0.5", ok=True, note=f"I0.5: {table}.{column} = {wanted!r} through the app"))
-    return ""
-
-
-def _sql_literal(value: str) -> str:
-    text = str(value)
-    if re.fullmatch(r"-?\d+", text):
-        return text
-    return "'" + text.replace("'", "''") + "'"
-
-
 async def _stage_i0_5_constraints(
     *,
     kernel: Kernel,
@@ -2234,7 +2153,6 @@ async def _stage_i0_5_constraints(
     text: str,
     notes: dict[str, Any],
     stages: list[StageRecord],
-    tag: str = "",
 ) -> tuple[list[dict[str, str]], str]:
     """I0.5 Extra constraints: the row is in the database but not on the page.
 
@@ -2250,40 +2168,6 @@ async def _stage_i0_5_constraints(
         client = LlmClient.from_env()
     except Exception:  # pragma: no cover - configuration errors are already logged
         client = None
-    probe_queries: list[dict[str, Any]] = []
-    if tag:
-        targets: dict[tuple[str, int], dict[str, Any]] = {
-            (sink_file, sink_line): {"file": sink_file, "line": sink_line}
-        }
-        for item in notes.get("read_probe_targets") or []:
-            if isinstance(item, dict) and item.get("file"):
-                targets[(str(item["file"]), int(item.get("line") or 0))] = {
-                    "file": str(item["file"]),
-                    "line": int(item.get("line") or 0),
-                }
-        target_list = [item for item in targets.values() if item["line"] > 0][:8]
-        if target_list:
-            output_name = f"i05-{tag}.json"
-            try:
-                await kernel.call(
-                    "probe_arm",
-                    {"case_id": case_id, "targets": target_list, "output": output_name},
-                )
-                run = await kernel.call(
-                    "probe_run",
-                    {
-                        "case_id": case_id,
-                        "url": str(notes.get("read_url") or notes.get("verify_url") or ""),
-                        "method": "GET",
-                        "capture_html": True,
-                    },
-                )
-                probe_queries = [q for q in run.get("queries") or [] if isinstance(q, dict)]
-            except ToolCallError as exc:
-                notes["i0_5_probe_error"] = str(exc)
-            finally:
-                with suppress(ToolCallError):
-                    await kernel.call("probe_disarm", {"case_id": case_id, "output": output_name})
     constraints = await derive_constraints(
         client,
         sink_code=text,
@@ -2295,9 +2179,10 @@ async def _stage_i0_5_constraints(
             trigger_read_sql=str(notes.get("read_sql") or ""),
             trigger_rows=notes.get("read_rows") or [],
             write_statements=write_statements(notes),
-            probe_queries=probe_queries,
-            tag=tag,
+            probe_queries=(notes.get("i6_probe") or {}).get("queries") or [],
+            tag=str(notes.get("attempt_tag") or ""),
         ),
+        read_slice=notes.get("read_slice"),
     )
     stages.append(
         StageRecord(
@@ -2323,6 +2208,7 @@ async def _run_inject(
     verify_values: dict[str, str] | None = None,
     read_sql: str = "",
     read_trace: dict[str, Any] | None = None,
+    read_slice: dict[str, Any] | None = None,
     payload_constraints: dict[str, Any] | None = None,
     slice_id: str | None = None,
     learning: dict[str, Any] | None = None,
@@ -2344,6 +2230,14 @@ async def _run_inject(
     result = InjectResult(case_id="", verdict="ENV_ERROR")
     stages = result.stages
     notes = result.notes
+    if read_sql:
+        notes["read_sql"] = read_sql
+        if read_slice:
+            notes["read_slice"] = read_slice
+    if read_trace:
+        notes["read_trace"] = read_trace
+    if read_slice:
+        notes["read_slice"] = read_slice
     if flow:
         notes["flow_id"] = str(flow.get("flow_id") or "")
         notes["flow_class"] = str(flow.get("sink_class") or "")
@@ -2565,7 +2459,6 @@ async def _run_inject(
             text=text,
             notes=notes,
             stages=stages,
-            tag=tag,
         )
         if failure or not found:
             _stage_trace(notes, "I0.5", "no extra constraint", failure or "none found")
@@ -2580,17 +2473,14 @@ async def _run_inject(
                 sql_items.append(item)
         if sql_items:
             notes.setdefault("i0_5_sql_constraints", []).extend(sql_items)
-            apply_failure = await _stage_i0_5_apply_sql(
-                kernel=kernel,
-                case_id=result.case_id,
-                base_url=base_url,
-                constraints=sql_items,
-                text=text,
-                notes=notes,
-                stages=stages,
-            )
-            if apply_failure:
-                verdict = apply_failure
+            if sql_items:
+                notes["i0_5_sql_pending"] = sql_items
+                _stage_trace(
+                    notes,
+                    "I0.5",
+                    f"{len(sql_items)} sql constraints await I1",
+                    "handed to the write-slice request",
+                )
                 break
         if not request_params and not sql_items:
             break
@@ -2650,6 +2540,7 @@ async def run_inject(
     verify_values: dict[str, str] | None = None,
     read_sql: str = "",
     read_trace: dict[str, Any] | None = None,
+    read_slice: dict[str, Any] | None = None,
     payload_constraints: dict[str, Any] | None = None,
     slice_id: str | None = None,
     learning: dict[str, Any] | None = None,
@@ -2683,6 +2574,7 @@ async def run_inject(
             verify_entry=verify_entry,
             verify_values=verify_values,
             payload_constraints=payload_constraints,
+            read_slice=read_slice,
             slice_id=slice_id,
             learning=learning,
             read_target=read_target,

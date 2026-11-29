@@ -13,6 +13,7 @@ shape and executes it.
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter
 from typing import Any
 
@@ -42,6 +43,7 @@ Return at most five constraints as JSON:
    "table": "table name (sql only)",
    "column": "column name (sql only)",
    "wanted": "the value the column must have (sql only)",
+   "read_point": "file:line of the read-path line that applies the constraint",
    "action": "the application action/page that sets it, if the trace shows one",
    "why": "why this explains the difference"}
 ]}
@@ -67,7 +69,13 @@ def _lines(trace: Any) -> set[tuple[str, int]]:
     """Pull ``(file, line)`` pairs out of any of the trace shapes we store."""
     pairs: set[tuple[str, int]] = set()
     if isinstance(trace, dict):
-        raw = trace.get("entries") or trace.get("lines") or trace.get("executed") or []
+        raw = (
+            trace.get("entries")
+            or trace.get("lines")
+            or trace.get("executed")
+            or trace.get("nodes")
+            or []
+        )
     else:
         raw = trace or []
     for item in raw:
@@ -126,7 +134,9 @@ def _clean(value: Any, limit: int = 200) -> str:
     return " ".join(str(value or "").split())[:limit]
 
 
-def accept_constraints(reply: Any) -> list[dict[str, str]]:
+def accept_constraints(
+    reply: Any, read_slice: Any = None
+) -> list[dict[str, str]]:
     """Validate the model's constraint list; drop what cannot be executed."""
     if not isinstance(reply, dict):
         return []
@@ -157,6 +167,12 @@ def accept_constraints(reply: Any) -> list[dict[str, str]]:
                 continue
             row.update({"table": table, "column": column, "wanted": wanted})
             row["action"] = _clean(item.get("action"))
+            point = _clean(item.get("read_point"), 200)
+            allowed = _lines(read_slice) if read_slice is not None else set()
+            if point:
+                match = re.fullmatch(r"(.+):(\d+)", point)
+                if match and (not allowed or (match.group(1), int(match.group(2))) in allowed):
+                    row["read_point"] = point
         accepted.append(row)
         if len(accepted) >= MAX_CONSTRAINTS:
             break
@@ -172,6 +188,7 @@ async def derive_constraints(
     inject_trace: Any = None,
     source_window: str = "",
     raw_evidence: str = "",
+    read_slice: Any = None,
 ) -> list[dict[str, str]]:
     """Ask the model for the state constraints that explain the missing row."""
     if model is None:
@@ -182,6 +199,7 @@ async def derive_constraints(
         "trigger_trace": compact(trigger_trace),
         "inject_trace": compact(inject_trace),
         "trace_diff": trace_diff(trigger_trace, inject_trace),
+        "read_slice": compact(read_slice, 6_000),
         "raw_evidence": compact(raw_evidence, 6_000),
         "source_window": compact(source_window, 2_000),
     }
@@ -191,4 +209,4 @@ async def derive_constraints(
         )
     except Exception:  # pragma: no cover - the model layer already logs failures
         return []
-    return accept_constraints(reply)
+    return accept_constraints(reply, read_slice)
