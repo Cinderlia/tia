@@ -33,6 +33,7 @@ from tia.cap.entry import entry_field
 from tia.cap.forms import FormField, PageForm, find_form, forms_from_document
 from tia.cap.locks import TableLocks
 from tia.cap.navigation import locate_page, page_feedback
+from tia.cap.payload_plan import chain_context, plan_payload
 from tia.cap.request_plan import plan_request
 from tia.cap.requests import (
     endpoints_from_html,
@@ -41,6 +42,7 @@ from tia.cap.requests import (
     nonces_from,
 )
 from tia.cap.schema import fetch_brief, render_brief
+from tia.cap.tags import attach_tag
 from tia.cap.trace_view import make_trace_probe
 from tia.dom.trigger import StageRecord
 from tia.inf.accounts import public_catalog
@@ -753,7 +755,29 @@ async def _run_inject(
         stage("I3", True, f"learned payload shape {learned_shape} for this site")
     else:
         payload = f"{payload_base}{tag}"
-    if shape_hint:
+    rebuilt = ""
+    if feedback or shape_hint:
+        # The previous payload was written and rendered, but did not execute:
+        # only its shape is wrong, so the model rebuilds it from the markup the
+        # read page actually produced.
+        budget_value = constraints.get("max_length") if constraints else None
+        rebuilt, rebuilt_why = await plan_payload(
+            LlmClient.from_env(),
+            sink_code=str(notes.get("read_sink_code") or text or ""),
+            context_kind=str(
+                (constraints or {}).get("context_kind") or notes.get("context_kind") or ""
+            ),
+            chain_html=chain_context(notes),
+            length_budget=budget_value if isinstance(budget_value, int) else None,
+            failure=feedback or str(notes.get("verify_feedback") or ""),
+            previous=str(payload),
+        )
+        if rebuilt:
+            payload = attach_tag(rebuilt, tag)
+            notes["payload_from_model"] = True
+            notes["payload_model_reason"] = rebuilt_why
+            stage("I3", True, "payload rebuilt from the rendered markup")
+    if shape_hint and not rebuilt:
         # A previous attempt proved the write path and the read request; the
         # only thing that failed is the shape the output context expects.
         shaped = sink_class.render(shape_hint, tag)
