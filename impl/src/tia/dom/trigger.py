@@ -25,11 +25,10 @@ from tia.cap.cleanup import cleanup_new_rows, cleanup_tagged_rows, key_snapshot
 from tia.cap.entry import (
     EntryCandidate,
     derive_payload_constraints,
-    entry_candidates,
-    infer_entry,
 )
 from tia.cap.forms import FormField, PageForm
 from tia.cap.locks import TableLocks
+from tia.cap.navigation import locate_page, page_feedback
 from tia.cap.read_evidence import collect_read_sql
 from tia.cap.read_path import resolve_session_read_path, session_names
 from tia.cap.request_plan import plan_request
@@ -821,6 +820,9 @@ async def _run_trigger(
         record_case(rt.store, {"sinkFile": sink_file}, result.verdict, result.notes)
         return result
 
+    # The origin never changes; a located page may.
+    site_root = base_url
+
     # P0 Create case ------------------------------------------------------------
     opened = await kernel.call("case_open", {"slice": slice_doc, "agent": "trigger", "write_targets": []})
     case_id = str(opened["case_id"])
@@ -845,29 +847,77 @@ async def _run_trigger(
     # The target table belongs to P2b: this stage only locates the read points
     # and the entry, and a slice without a table yet is not a failed slice.
     post_vars = sorted(set(_POST_VAR_RE.findall(source_text))) or params
-    entry_plan = infer_entry(inference_text)
     read_lines = [line for line in source["lines"] if isinstance(line, dict)]
     for window in node_windows:
         read_lines.extend(line for line in window["lines"] if isinstance(line, dict))
-    notes.update(
-        {
-            "post_vars": post_vars,
-            "read_entry": {
-                "method": entry_plan.method,
-                "has_filter": entry_plan.has_filter,
-                "mutating": entry_plan.mutating,
-                "fields": [
-                    {"name": f.name, "usage": f.usage, "numeric": f.numeric} for f in entry_plan.fields
-                ],
-            },
-        }
+    # The page is a decision, not a path transformation: the model reads the slice,
+    # the source window and any flow hint, then names the page and its parameters.
+    read_location = await locate_page(
+        LlmClient.from_env(),
+        role="read",
+        base_url=base_url,
+        sink_file=sink_file,
+        sink_line=sink_line,
+        sink_code=str(sink.get("code") or ""),
+        source_window=inference_text,
+        page_hint=str((flow or {}).get("read_url") or ""),
     )
-    stages.append(StageRecord("P1", True, f"post_vars={post_vars}"))
+    read_url = read_location.url if read_location else base_url
+    notes.update({"post_vars": post_vars, "read_url": read_url})
+    if read_location is not None:
+        notes["read_location"] = read_location.to_dict()
+    stages.append(StageRecord("P1", True, f"read_url={read_url}"))
 
-    # P2 Read point reachable (no PHP probe in this environment; using HTTP + schema as fallback evidence) ----
-    page = await kernel.call("http_request", {"method": "GET", "url": base_url})
-    body = str(page.get("body", ""))
-    status = int(page.get("status", 0))
+    # P2 Read point reachable ------------------------------------------------
+    # A page that failed to load (or that the model now knows was wrong) is
+    # re-located with the failure text, at most twice.
+    page: dict[str, Any] = {}
+    page_attempts = 0
+    while True:
+        try:
+            page = await kernel.call(
+                "http_request",
+                {
+                    "method": "GET",
+                    "url": read_url,
+                    "params": dict(read_location.params) if read_location else {},
+                },
+            )
+        except (ToolCallError, ToolError) as exc:
+            page = {"status": 599, "body": "", "error": f"{exc.code.value}: {exc.message}"}
+        status = int(page.get("status", 0))
+        body = str(page.get("body", ""))
+        if status < 400 and body:
+            break
+        page_attempts += 1
+        if page_attempts > 2:
+            break
+        feedback_text = page_feedback(
+            url=read_url,
+            status=status,
+            body=body,
+            sink_file=sink_file,
+            problem=str(page.get("error") or "The page did not load."),
+        )
+        relocated = await locate_page(
+            LlmClient.from_env(),
+            role="read",
+            base_url=base_url,
+            sink_file=sink_file,
+            sink_line=sink_line,
+            sink_code=str(sink.get("code") or ""),
+            source_window=inference_text,
+            page_hint=(read_location.why if read_location else ""),
+            feedback=feedback_text,
+        )
+        if relocated is None or relocated.url == read_url:
+            break
+        read_url = relocated.url
+        read_location = relocated
+        notes["read_url"] = read_url
+        notes["read_location"] = relocated.to_dict()
+    base_url = read_url
+    notes["base_url"] = read_url
     form_action = _FORM_ACTION_RE.search(body)
     form_method = _FORM_METHOD_RE.search(body)
     form_fields = sorted(set(_INPUT_NAME_RE.findall(body)))
@@ -888,22 +938,71 @@ async def _run_trigger(
 
     # P2b Resolve the storage from the executed SQL -----------------------------
     # The table is a fact of the read path (result metadata / executed statement),
-    # never a guess from the sink's source window. A slice with no such evidence
-    # ends here honestly instead of writing blind.
-    storage = await _resolve_storage(
-        kernel,
-        case_id=case_id,
-        base_url=base_url,
-        sink_file=sink_file,
-        sink_line=sink_line,
-        sink_code=str(sink.get("code") or ""),
-        read_lines=read_lines,
-        inference_text=inference_text,
-        params=params,
-        flow=flow,
-        notes=notes,
-    )
-    table = str(storage.get("table") or "")
+    # never a guess from the sink's source window. A page that executed no query
+    # is fed back to the page locator: the URL may simply be the wrong page.
+    storage: dict[str, Any] = {}
+    storage_attempts = 0
+    while True:
+        storage = await _resolve_storage(
+            kernel,
+            case_id=case_id,
+            base_url=read_url,
+            sink_file=sink_file,
+            sink_line=sink_line,
+            sink_code=str(sink.get("code") or ""),
+            read_lines=read_lines,
+            inference_text=inference_text,
+            params=params,
+            flow=flow,
+            notes=notes,
+        )
+        table = str(storage.get("table") or "")
+        if table:
+            break
+        storage_attempts += 1
+        if storage_attempts > 2:
+            break
+        executed = [
+            f"{item.get('file')}:{item.get('line')} {str(item.get('text') or '')[:80]}"
+            for item in (storage.get("read_evidence") or {}).get("executed") or []
+        ][:10]
+        feedback_text = page_feedback(
+            url=read_url,
+            status=status,
+            body="",
+            sink_file=sink_file,
+            trace="\n".join(executed),
+            problem="The page ran no statement that names the database storage behind this sink.",
+        )
+        relocated = await locate_page(
+            LlmClient.from_env(),
+            role="read",
+            base_url=site_root,
+            sink_file=sink_file,
+            sink_line=sink_line,
+            sink_code=str(sink.get("code") or ""),
+            source_window=inference_text,
+            page_hint=(read_location.why if read_location else ""),
+            feedback=feedback_text,
+        )
+        if relocated is None or relocated.url == read_url:
+            break
+        read_url = relocated.url
+        read_location = relocated
+        base_url = read_url
+        notes["read_url"] = read_url
+        notes["read_location"] = relocated.to_dict()
+        try:
+            page = await kernel.call(
+                "http_request",
+                {"method": "GET", "url": read_url, "params": dict(read_location.params)},
+            )
+        except (ToolCallError, ToolError) as exc:
+            notes["relocated_page_error"] = f"{exc.code.value}: {exc.message}"
+            status = 0
+        else:
+            status = int(page.get("status", 0))
+            notes["page_status"] = status
     columns = [str(column) for column in storage.get("columns") or []]
     read_evidence = dict(storage.get("read_evidence") or {})
     observed = [str(name) for name in storage.get("observed_tables") or []]
@@ -1202,21 +1301,6 @@ async def _run_trigger(
             payload_attempts.append({"shape": shape, "payload": payload, "written": True})
             break
 
-        row: dict[str, Any] | None = None
-        order = f" ORDER BY `{pk_columns[0]}` DESC" if pk_columns else ""
-        try:
-            found = await kernel.call(
-                "db_read",
-                {
-                    "sql": (
-                        f"SELECT * FROM `{table}` WHERE `{payload_column}` LIKE '%{tag}%'"
-                        f"{order} LIMIT 1"
-                    )
-                },
-            )
-            row = (found.get("rows") or [None])[0]
-        except ToolCallError:
-            row = None
         # A session-backed sink prints the value cached at login, so the account
         # has to log in again before the read page can show the fresh row.
         if change_id is not None and notes.get("read_path_source"):
@@ -1224,27 +1308,38 @@ async def _run_trigger(
                 notes["session_renewed"] = await _renew_page_session(str(notes.get("account") or ""))
             except ToolError as exc:
                 notes["session_renew_error"] = f"{exc.code.value}: {exc.message}"
-        candidates = await entry_candidates(
-            entry_plan,
-            tag=tag,
-            row=row,
-            pk_columns=pk_columns,
-            context=source_text,
-            client=LlmClient.from_env(),
-            limit=ENTRY_ATTEMPTS,
-        )
-        variants = _entry_variants(candidates, ENTRY_ATTEMPTS)
+        variants: list[EntryCandidate] = []
+        if read_location is not None and read_location.params:
+            variants.append(
+                EntryCandidate(
+                    method=read_location.method,
+                    values=dict(read_location.params),
+                    confidence=read_location.confidence,
+                    basis={"page": read_location.why or "located"},
+                )
+            )
+        if not variants:
+            # The page itself is still a valid first attempt: the sink may render
+            # without any parameter, and the verification result is what tells us.
+            variants.append(
+                EntryCandidate(
+                    method="GET",
+                    values={},
+                    confidence=40,
+                    basis={"page": "no located parameters"},
+                )
+            )
         planned = await plan_request(
             client=LlmClient.from_env(),
             goal="open this page so the row that carries the tag is selected and rendered",
-            page_url=base_url,
+            page_url=read_url,
             forms=[
                 PageForm(
-                    action=base_url,
-                    method=entry_plan.method.lower() or "get",
+                    action=read_url,
+                    method=(read_location.method if read_location else "GET").lower(),
                     fields=[
-                        FormField(name=item.name, type="numeric" if item.numeric else "text")
-                        for item in entry_plan.fields
+                        FormField(name=name, type="text")
+                        for name in notes.get("form_fields") or []
                     ],
                 )
             ],
@@ -1252,7 +1347,7 @@ async def _run_trigger(
             payload=tag,
             hint="the payload was just written; choose parameters that make the page query and render that row",
             fallback_fields=variants[0].values if variants else {},
-            fallback_method=entry_plan.method.upper() or "GET",
+            fallback_method=(read_location.method if read_location else "GET").upper(),
         )
         if planned is not None and planned.values:
             plan_note = {

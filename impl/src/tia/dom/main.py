@@ -7,7 +7,6 @@ LLM planner (reasoning for slice selection) can be added later, simply replacing
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -134,7 +133,6 @@ async def run_injection_queue(
     budget: int = 120,
     trigger_client: ToolClient | None = None,
     inject_client: ToolClient | None = None,
-    url_for: Callable[[dict[str, Any]], str] | None = None,
 ) -> MainResult:
     """Walk the pairing queue: trigger the read slice, inject the paired write slice.
 
@@ -156,8 +154,8 @@ async def run_injection_queue(
             continue
         read_raw = dict(read_row["slice"])
         write_raw = dict(write_row["slice"])
-        read_url = url_for(read_raw) if url_for is not None else base_url
-        write_url = url_for(write_raw) if url_for is not None else base_url
+        read_url = base_url
+        write_url = base_url
         started = time.monotonic()
         trigger = await run_trigger(
             normalize_slice(read_raw),
@@ -357,7 +355,6 @@ async def run_queue(
     inject_client: ToolClient | None = None,
     max_consecutive_failures: int = 3,
     max_switches: int = 3,
-    url_for: Callable[[dict[str, Any]], str] | None = None,
     trigger_only: bool = False,
 ) -> MainResult:
     """M0->M6 over the persisted queue: lease, run, archive; the queue is the source of truth.
@@ -381,7 +378,7 @@ async def run_queue(
         sid = str(item["id"])
         seen.add(sid)
         pairs = queue_store.pairs_for_slice(sid, limit=3)
-        page_url = url_for(raw) if url_for is not None else base_url
+        page_url = base_url
         started = time.monotonic()
         trigger = await run_trigger(
             normalize_slice(raw),

@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -278,7 +277,6 @@ def _constraint_candidates(
     flow: dict[str, Any],
     plan: dict[str, Any],
     store: Any,
-    url_for: Callable[[dict[str, Any]], str] | None,
     base_url: str,
 ) -> dict[str, list[dict[str, Any]]]:
     """Give every planned constraint the flow's write sites as legal replay candidates."""
@@ -290,14 +288,13 @@ def _constraint_candidates(
         row = store.get_slice(str(writer_id))
         if row is None:
             continue
-        raw = dict(row["slice"])
         options.append(
             {
                 "write_slice_id": str(writer_id),
                 "score": int(flow.get("score") or 60),
                 "table": flow.get("table_name") or flow.get("table") or "",
                 "columns": list(flow.get("columns") or []),
-                "page_url": url_for(raw) if url_for is not None else base_url,
+                "page_url": base_url,
             }
         )
     return {str(constraint.get("constraint_id") or ""): list(options) for constraint in constraints}
@@ -313,7 +310,6 @@ async def run_flow_queue(
     budget: int = 120,
     trigger_client: ToolClient | None = None,
     inject_client: ToolClient | None = None,
-    url_for: Callable[[dict[str, Any]], str] | None = None,
     reader: Reader | None = None,
     producer: Any | None = None,
     max_minutes: float | None = None,
@@ -342,7 +338,7 @@ async def run_flow_queue(
             store.archive_flow(str(flow["flow_id"]), "failed", "MISSING_SITE")
             continue
         target_raw = dict(target_row["slice"])
-        read_url = url_for(target_raw) if url_for is not None else base_url
+        read_url = base_url
         started = time.monotonic()
         if flow.get("family") == "direct":
             # First-order flows have no database step. A sink class that never
@@ -457,7 +453,7 @@ async def run_flow_queue(
                 if row is not None:
                     writer_raw, writer_id = dict(row["slice"]), str(candidate_id)
                     break
-            write_url = url_for(writer_raw) if url_for is not None else base_url
+            write_url = base_url
             raw_plan = (probe.notes or {}).get("constraint_plan")
             plan: dict[str, Any] = raw_plan if isinstance(raw_plan, dict) else {}
             client = inject_client or trigger_client or LocalToolClient("inject")
@@ -531,15 +527,14 @@ async def run_flow_queue(
                 #         flow,
                 #         writers,
                 #         base_url,
-                #         url_for,
-                #         public_catalog(get_runtime().settings.accounts_path),
+                #                 #         public_catalog(get_runtime().settings.accounts_path),
                 #         read_raw=target_raw,
                 #         read_sql=read_sql,
                 #         read_trace=read_trace,
                 #         planner=planner,
                 #     )
             entry = _read_entry_for(reader, target_raw)
-            pair_map = _constraint_candidates(flow, plan, store, url_for, base_url)
+            pair_map = _constraint_candidates(flow, plan, store, base_url)
             hint = {
                 "pair_id": str(flow["flow_id"]),
                 "table": flow.get("table_name") or flow.get("table") or "",

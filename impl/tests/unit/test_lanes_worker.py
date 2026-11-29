@@ -72,7 +72,6 @@ async def test_workers_share_one_queue_without_duplicates(
         payload_base="x",
         budget=10,
         inject_client=None,
-        url_for=None,
         reader=None,
         reports=reports,  # type: ignore[arg-type]
         outcomes=outcomes,
@@ -123,7 +122,6 @@ async def test_a_failed_payload_parks_low_and_drops_its_task(
         payload_base="x",
         budget=10,
         inject_client=None,
-        url_for=None,
         reader=None,
         reports=reports,  # type: ignore[arg-type]
         outcomes=outcomes,

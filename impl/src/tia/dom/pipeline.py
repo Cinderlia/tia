@@ -422,7 +422,6 @@ async def _constraint_plan_for(
     pair_run_id: str,
     pairing: Any,
     base_url: str,
-    url_for: Callable[[dict[str, Any]], str] | None,
 ) -> dict[str, Any]:
     """Translate the predicate the read page proved into inject replay steps."""
 
@@ -441,7 +440,7 @@ async def _constraint_plan_for(
             writers.append((str(row.get("id")), dict(candidate)))
     if not writers:
         return {}
-    page_url = url_for(raw) if url_for is not None else base_url
+    page_url = base_url
 
     async def calling(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         envelope = await client.call(name, arguments)
@@ -485,7 +484,6 @@ async def _constraint_plan_for(
         flow,
         writers,
         base_url,
-        url_for,
         public_catalog(get_runtime().settings.accounts_path),
         read_raw=raw,
         read_sql=read_sql,
@@ -507,7 +505,6 @@ async def _run_second_order_round(
     budget: int,
     queue_cap: int,
     trigger_client: ToolClient | None,
-    url_for: Callable[[dict[str, Any]], str] | None,
     published: dict[str, str],
     reports: RunReports,
     reader: Any,
@@ -517,7 +514,7 @@ async def _run_second_order_round(
 
     round_index = len(result.rounds)
     raw = dict(leased["slice"])
-    trigger_url = url_for(raw) if url_for is not None else base_url
+    trigger_url = base_url
     try:
         trigger = await run_trigger(
             normalize_slice(raw),
@@ -683,7 +680,6 @@ async def run_trigger_round(
     budget: int,
     queue_cap: int,
     trigger_client: ToolClient | None,
-    url_for: Callable[[dict[str, Any]], str] | None,
     published: dict[str, str],
     reports: RunReports,
     reader: Any,
@@ -703,8 +699,7 @@ async def run_trigger_round(
             result,
             leased,
             base_url,
-            url_for,
-            reports,
+                reports,
             payload_base=payload_base,
             budget=budget,
             client=trigger_client,
@@ -721,7 +716,6 @@ async def run_trigger_round(
         budget=budget,
         queue_cap=queue_cap,
         trigger_client=trigger_client,
-        url_for=url_for,
         published=published,
         reports=reports,
         reader=reader,
@@ -740,7 +734,6 @@ async def _consume_rounds(
     budget: int,
     queue_cap: int,
     trigger_client: ToolClient | None,
-    url_for: Callable[[dict[str, Any]], str] | None,
     deadline: float,
     max_slices: int,
     mode: str,
@@ -782,7 +775,6 @@ async def _consume_rounds(
                 budget=budget,
                 queue_cap=queue_cap,
                 trigger_client=trigger_client,
-                url_for=url_for,
                 published=published,
                 reports=reports,
                 reader=reader,
@@ -911,7 +903,6 @@ async def run_pipeline(
     queue_cap: int = 10,
     trigger_client: ToolClient | None = None,
     inject_client: ToolClient | None = None,
-    url_for: Callable[[dict[str, Any]], str] | None = None,
     direct_slices: list[dict[str, Any]] | None = None,
     mode: str = "second",
     inject_workers: int = 2,
@@ -945,7 +936,6 @@ async def run_pipeline(
             budget=budget,
             queue_cap=queue_cap,
             trigger_client=trigger_client,
-            url_for=url_for,
             deadline=deadline,
             max_slices=max_slices,
             mode=mode,
@@ -973,7 +963,6 @@ async def run_pipeline(
         payload_base=payload_base,
         budget=budget,
         inject_client=inject_client,
-        url_for=url_for,
         reader=reader,
         reports=reports,
         outcomes=result.outcomes,
@@ -1000,7 +989,6 @@ async def run_pipeline(
                 budget=budget,
                 queue_cap=queue_cap,
                 trigger_client=trigger_client,
-                url_for=url_for,
                 deadline=deadline,
                 max_slices=max_slices,
                 mode=mode,
@@ -1063,7 +1051,6 @@ async def _run_first_order_round(
     result: PipelineResult,
     leased: dict[str, Any],
     base_url: str,
-    url_for: Callable[[dict[str, Any]], str] | None,
     reports: RunReports,
     *,
     payload_base: str = "<script>alert(1)</script>",
@@ -1073,7 +1060,7 @@ async def _run_first_order_round(
     """Trigger, first-order variant: the sink class decides how it is proved."""
     round_index = len(result.rounds)
     raw = dict(leased["slice"])
-    page_url = url_for(raw) if url_for is not None else base_url
+    page_url = base_url
     sink_class = sink_class_for(str(raw.get("kind") or "Xss"))
     try:
         if sink_class.writes_database():
@@ -1190,7 +1177,6 @@ async def _prepare_constraints(
     run_id: str,
     read_slice_id: str,
     plan: dict[str, Any] | None,
-    url_for: Callable[[dict[str, Any]], str] | None,
     base_url: str,
 ) -> dict[str, list[dict[str, Any]]]:
     """Ask the pairing agent for a write slice per database-branch condition."""
@@ -1216,13 +1202,8 @@ async def _prepare_constraints(
         row = store.get_pair_request(request_id) or {}
         options: list[dict[str, Any]] = []
         for candidate in row.get("candidates") or []:
-            slice_id = str(candidate.get("write_slice_id") or "")
             option = dict(candidate)
             option["page_url"] = base_url
-            if url_for is not None:
-                write_row = store.get_slice(slice_id)
-                if write_row is not None:
-                    option["page_url"] = url_for(dict(write_row["slice"]))
             options.append(option)
         mapping[str(constraint.get("constraint_id") or "")] = options
     return mapping
@@ -1240,9 +1221,7 @@ def _chain_with_raw(store: Any, item: dict[str, Any]) -> list[dict[str, Any]]:
     return steps
 
 
-def _copy_paths_with_raw(
-    store: Any, item: dict[str, Any], url_for: Callable[[dict[str, Any]], str] | None
-) -> list[dict[str, Any]]:
+def _copy_paths_with_raw(store: Any, item: dict[str, Any]) -> list[dict[str, Any]]:
     """Attach each hop's slice payload and page URL to the queue's copy paths."""
     paths: list[dict[str, Any]] = []
     for path in (item.get("copy_paths") or [])[:2]:
@@ -1254,7 +1233,6 @@ def _copy_paths_with_raw(
                 {
                     **hop,
                     "raw": raw,
-                    "url": url_for(raw) if (url_for is not None and raw) else "",
                 }
             )
         paths.append({**path, "hops": hops})
@@ -1269,7 +1247,6 @@ async def walk_injection_queue(
     payload_base: str,
     budget: int,
     inject_client: ToolClient | None,
-    url_for: Callable[[dict[str, Any]], str] | None,
     reader: Callable[[str, int, int], list[tuple[int, str]]] | None = None,
     payload_constraints: dict[str, Any] | None = None,
     read_values: dict[str, str] | None = None,
@@ -1292,7 +1269,6 @@ async def walk_injection_queue(
                 payload_base=payload_base,
                 budget=budget,
                 inject_client=inject_client,
-                url_for=url_for,
                 reader=reader,
                 payload_constraints=payload_constraints,
                 read_values=read_values,
@@ -1316,7 +1292,6 @@ async def _run_injection_item(
     payload_base: str,
     budget: int,
     inject_client: ToolClient | None,
-    url_for: Callable[[dict[str, Any]], str] | None,
     reader: Callable[[str, int, int], list[tuple[int, str]]] | None = None,
     payload_constraints: dict[str, Any] | None = None,
     read_values: dict[str, str] | None = None,
@@ -1329,20 +1304,21 @@ async def _run_injection_item(
         store.archive_injection_item(str(item["item_id"]), "MISSING_SLICE")
         return None
     write_raw = dict(write_row["slice"])
-    write_url = url_for(write_raw) if url_for is not None else base_url
+    write_url = base_url
     read_row = store.get_slice(str(item["read_slice_id"]))
     read_raw = dict(read_row["slice"]) if read_row is not None else {}
-    read_url = url_for(read_raw) if (url_for is not None and read_raw) else base_url
+    # The read page is the one the trigger agent proved it can render, not a URL
+    # derived from the slice's file path.
+    read_url = str((read_notes or {}).get("read_url") or base_url)
     entry = _read_entry(reader, read_raw) if read_raw else None
     pair_map = await _prepare_constraints(
         store,
         pair_run_id,
         str(item["read_slice_id"]),
         constraint_plan,
-        url_for,
         read_url,
     )
-    copy_paths = _copy_paths_with_raw(store, item, url_for)
+    copy_paths = _copy_paths_with_raw(store, item)
     hint = {
         "pair_id": item["pair_id"],
         "table": item["table"],

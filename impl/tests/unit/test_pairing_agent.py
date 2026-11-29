@@ -211,7 +211,6 @@ async def test_queue_item_carries_its_copy_path_into_the_injector(
         payload_base="<script>alert(1)</script>",
         budget=40,
         inject_client=None,
-        url_for=None,
         reader=lambda file, line, width: [],
     )
     assert captured

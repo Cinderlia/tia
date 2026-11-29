@@ -203,7 +203,6 @@ async def build_steps(
     flow: dict[str, Any],
     writers: list[tuple[str, dict[str, Any]]],
     base_url: str,
-    url_for: Callable[[dict[str, Any]], str] | None,
     accounts: list[dict[str, Any]] | None = None,
     *,
     read_raw: dict[str, Any] | None = None,
@@ -316,8 +315,6 @@ async def build_steps(
                 if name not in value_params and name.lower() not in {"formid", "action", "page"}
             ]
             replay_url = base_url
-            if url_for is not None and file_name:
-                replay_url = url_for(raw).rstrip("/") + "/" + Path(file_name).name
             account = _admin_account(accounts or [], file_name)
             method = "GET"
             replay_urls = [replay_url]

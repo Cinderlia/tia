@@ -37,6 +37,7 @@ from tia.cap.entry import (
 )
 from tia.cap.forms import FormField, PageForm, find_form, forms_from_document
 from tia.cap.locks import TableLocks
+from tia.cap.navigation import locate_page, page_feedback
 from tia.cap.request_plan import plan_request
 from tia.cap.requests import (
     endpoints_from_html,
@@ -555,17 +556,76 @@ async def _run_inject(
         schema_text = render_brief(brief)
         notes["schema_brief"] = brief.to_dict()
 
-    # ---- I2 Entry reconstruction: fetch page to find form ----
-    try:
-        page = await call("http_request", {"method": "GET", "url": base_url})
-    except ToolCallError as exc:
-        stage("I2", False, f"GET failed: {exc}")
-        result.verdict = "ENV_ERROR"
-        return await _finish(kernel, result)
+    # ---- I2 Entry reconstruction: locate the page, then read its form ----
+    site_root = base_url
+    write_location = await locate_page(
+        LlmClient.from_env(),
+        role="write",
+        base_url=site_root,
+        sink_file=sink_file,
+        sink_line=sink_line,
+        sink_code=str(raw_slice.get("sinkCode") or sink),
+        source_window=text,
+        page_hint=verify_url or "",
+    )
+    page_url = write_location.url if write_location else base_url
+    notes["write_url"] = page_url
+    if write_location is not None:
+        notes["write_location"] = write_location.to_dict()
+    form_fetch_attempts = 0
+    page: dict[str, Any] = {}
+    while True:
+        try:
+            page = await call(
+                "http_request",
+                {
+                    "method": "GET",
+                    "url": page_url,
+                    "params": dict(write_location.params) if write_location else {},
+                },
+            )
+        except ToolCallError as exc:
+            stage("I2", False, f"GET failed: {exc}")
+            result.verdict = "ENV_ERROR"
+            return await _finish(kernel, result)
+        page_status = int(page.get("status", 0))
+        if page_status < 400:
+            break
+        form_fetch_attempts += 1
+        if form_fetch_attempts > 2:
+            break
+        # The page the model named is not a page: give it the failure and the
+        # sink file, and let it name another one (include chain, form action,
+        # router, site navigation).
+        feedback_text = page_feedback(
+            url=page_url,
+            status=page_status,
+            body=str(page.get("body") or ""),
+            sink_file=sink_file,
+            problem="The write page did not load.",
+        )
+        relocated = await locate_page(
+            LlmClient.from_env(),
+            role="write",
+            base_url=site_root,
+            sink_file=sink_file,
+            sink_line=sink_line,
+            sink_code=str(raw_slice.get("sinkCode") or sink),
+            source_window=text,
+            page_hint=(write_location.why if write_location else ""),
+            feedback=feedback_text,
+        )
+        if relocated is None or relocated.url == page_url:
+            break
+        page_url = relocated.url
+        write_location = relocated
+        notes["write_url"] = page_url
+        notes["write_location"] = relocated.to_dict()
     if int(page.get("status", 0)) >= 400:
         stage("I2", False, f"entry HTTP {page.get('status')}")
         result.verdict = "PATH_UNREACHABLE"
         return await _finish(kernel, result)
+    base_url = page_url
     document = parse(str(page.get("body") or ""))
     discovered = _forms(document, base_url)
     forms = [f for f in discovered if f.method == "post"]

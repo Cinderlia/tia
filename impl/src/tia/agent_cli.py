@@ -90,11 +90,6 @@ def _parser() -> argparse.ArgumentParser:
     )
     main_cmd.add_argument("--cap", type=int, default=10, help="Injection queue cap (time control)")
     main_cmd.add_argument("--trigger-only", action="store_true", help="Run trigger only, no inject")
-    main_cmd.add_argument(
-        "--per-slice-url",
-        action="store_true",
-        help="Derive the page URL from each slice's sink directory",
-    )
     main_cmd.add_argument("--write-slices", default=None, help="Write-side slices for the pairing queue")
     main_cmd.add_argument("--json", action="store_true")
 
@@ -193,11 +188,6 @@ def _parser() -> argparse.ArgumentParser:
     pipeline.add_argument("--db-password", default=None)
     pipeline.add_argument("--store", default=None)
     pipeline.add_argument("--run-id", default=None)
-    pipeline.add_argument(
-        "--per-slice-url",
-        action="store_true",
-        help="Derive the page URL from each slice's sink directory",
-    )
     pipeline.add_argument(
         "--reports",
         default=None,
@@ -426,13 +416,6 @@ def _run_main(args: argparse.Namespace) -> int:
     if getattr(args, "write_slices", None):
         slices = slices + _load_slices(args.write_slices, family="write")
     run_id = args.run_id or f"run-{int(time.time())}"
-    def url_for(raw: dict[str, Any]) -> str:
-        parent = str(Path(str(raw.get("sinkFile") or "")).parent).strip(".")
-        if not parent:
-            return str(args.base_url)
-        return str(args.base_url).rstrip("/") + "/" + parent.strip("/") + "/"
-
-    url_for_fn = url_for if args.per_slice_url else None
     result: MainResult
     try:
         if args.inject_queue:
@@ -445,7 +428,6 @@ def _run_main(args: argparse.Namespace) -> int:
                     limit=args.cap,
                     payload_base=args.payload,
                     budget=args.budget,
-                    url_for=url_for_fn,
                 )
             )
         elif args.queue:
@@ -460,7 +442,6 @@ def _run_main(args: argparse.Namespace) -> int:
                     payload_base=args.payload,
                     budget=args.budget,
                     trigger_only=args.trigger_only,
-                    url_for=url_for_fn,
                 )
             )
         else:
@@ -598,13 +579,6 @@ def _run_pipeline(args: argparse.Namespace) -> int:
     direct_slices = _load_slices(args.direct_slices, family="direct") if args.direct_slices else []
     run_id = args.run_id or f"pipe-{int(time.time())}"
 
-    def url_for(raw: dict[str, Any]) -> str:
-        parent = str(Path(str(raw.get("sinkFile") or "")).parent).strip(".")
-        if not parent:
-            return str(args.base_url)
-        return str(args.base_url).rstrip("/") + "/" + parent.strip("/") + "/"
-
-    url_for_fn = url_for if args.per_slice_url else None
     if args.flow_queue:
         from tia.dom.flow_main import SiteProducer, run_flow_queue
         from tia.dom.pipeline import _reader
@@ -648,7 +622,6 @@ def _run_pipeline(args: argparse.Namespace) -> int:
                     limit=args.limit or 1000,
                     payload_base=args.payload,
                     budget=args.budget,
-                    url_for=url_for_fn,
                     reader=reader,
                     producer=producer,
                     max_minutes=args.max_minutes or None,
@@ -705,7 +678,6 @@ def _run_pipeline(args: argparse.Namespace) -> int:
                 payload_base=args.payload,
                 budget=args.budget,
                 queue_cap=args.cap,
-                url_for=url_for_fn,
                 direct_slices=direct_slices,
                 mode=args.mode,
                 inject_workers=args.inject_workers,

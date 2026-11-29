@@ -69,17 +69,12 @@ WRITERS = [
 ]
 
 
-def url_for(raw: dict[str, Any]) -> str:
-    return "http://app.test/PhoenixCart/admin/includes/actions/testimonials/"
-
-
 async def test_build_steps_pairs_the_read_condition_with_the_writer() -> None:
     plan = await build_steps(
         FakeCall(),
         FLOW,
         WRITERS,
         "http://app.test/PhoenixCart/testimonials.php",
-        url_for,
         [{"label": "admin", "roles": ["administrator"], "description": "can approve"}],
     )
     assert len(plan["constraints"]) == 1
@@ -96,7 +91,7 @@ async def test_build_steps_pairs_the_read_condition_with_the_writer() -> None:
 async def test_replay_sets_the_value_through_the_action() -> None:
     call = FakeCall()
     plan = await build_steps(
-        call, FLOW, WRITERS, "http://app.test/PhoenixCart/testimonials.php", url_for, []
+        call, FLOW, WRITERS, "http://app.test/PhoenixCart/testimonials.php", []
     )
     step = plan["constraints"][0]
     result = await replay(
