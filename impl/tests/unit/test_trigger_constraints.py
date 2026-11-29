@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import pytest
@@ -114,8 +115,7 @@ class TrackedClient:
 
 
 @pytest.fixture(autouse=True)
-def _no_llm(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
-    monkeypatch.setattr(trigger_module.LlmClient, "from_env", classmethod(lambda cls: None))
+def _runtime_settings(tmp_path) -> None:
     configure(settings=_settings(tmp_path))
     yield
     reset_runtime()
@@ -162,22 +162,31 @@ async def test_unsatisfiable_condition_is_rolled_back() -> None:
     assert "ch-update" in client.undo_ids
 
 
-async def _fake_write_planner(model=None, **kwargs: Any) -> dict[str, Any]:
-    """Deterministic stand-in for the model-written SQL in offline tests."""
-    table = str(kwargs.get("table") or "")
-    columns = [str(name) for name in kwargs.get("columns") or []]
-    preferred = [name for name in ("comment", "content", "body") if name in columns]
-    column = preferred[0] if preferred else (columns[0] if columns else "id")
-    template = "UPDATE `" + table + "` SET `" + column + "` = {{PAYLOAD}} WHERE `id` = 9"
-    return {
-        "template": template,
-        "sql": template.replace("{{PAYLOAD}}", "'x'"),
-        "column": column,
-        "row_id": 9,
-        "reason": "offline test",
-    }
+async def _fake_trigger_investigation(model: Any, call: Any, **kwargs: Any) -> dict[str, Any] | None:
+    stage = str(kwargs.get("stage") or "")
+    context = str(kwargs.get("context") or "")
+    match = re.search(r"(?:from|into)\s+`?(\w+)`?", context, re.I)
+    table = match.group(1) if match else "posts"
+    if stage.startswith("P1"):
+        site = ""
+        for line in context.splitlines():
+            if line.startswith("site root: "):
+                site = line.split(": ", 1)[1]
+        return {"url": site, "method": "GET", "params": {}, "confidence": 80, "why": "test"}
+    if stage.startswith("P2b"):
+        return {"table": table, "columns": ["content"], "read_point": "", "why": "test"}
+    if stage.startswith("P4"):
+        return {
+            "sql": f"UPDATE `{table}` SET `content` = 'tia-tag-slot' WHERE `id` = 7",
+            "payload": "tia-tag-slot",
+            "column": "content",
+            "reason": "offline test",
+        }
+    if stage.startswith("P5"):
+        return {"method": "GET", "url": "", "params": {}, "why": "test"}
+    return None
 
 
 @pytest.fixture(autouse=True)
-def _install_write_planner(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(trigger_module, "plan_write_sql", _fake_write_planner)
+def _install_trigger_investigation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(trigger_module, "run_investigation", _fake_trigger_investigation)

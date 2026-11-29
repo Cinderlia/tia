@@ -34,8 +34,7 @@ from tia.cap.read_evidence import collect_read_sql
 from tia.cap.read_path import resolve_session_read_path, session_names
 from tia.cap.schema import fetch_brief, render_brief
 from tia.cap.session import renew_session
-from tia.cap.write_sql import compile as compile_write
-from tia.cap.write_sql import plan_write_sql
+from tia.cap.tags import TAG_SLOT, attach_tag, roll_tag
 from tia.dom.state_probe import StateProbeRequest, constant_review, run_state_probe
 from tia.inf.accounts import load_accounts, public_catalog
 from tia.inf.reports import write_case_report
@@ -242,7 +241,7 @@ async def _resolve_storage(
     flow: dict[str, Any] | None,
     notes: dict[str, Any],
 ) -> dict[str, Any]:
-    """Resolve ``(table, columns)`` from the SQL the read path really executed."""
+    """Capture the SQL the read path really executed; the model names the storage."""
     evidence: dict[str, Any] = {}
     try:
         evidence = await collect_read_sql(
@@ -256,16 +255,6 @@ async def _resolve_storage(
     except Exception as exc:  # noqa: BLE001 - evidence capture is best effort
         notes["read_evidence_error"] = str(exc)
     observed, by_table = _observed_from_evidence(evidence)
-    table, columns, source = _pick_storage(observed, by_table, sink_code, flow)
-    if not table:
-        # Last resort only: a slice whose read path left no trace still gets one
-        # chance from the source window, and this is recorded as such.
-        inferred = _infer_target(inference_text, params)
-        table = str(inferred.get("table") or "")
-        columns = [str(column) for column in inferred.get("insert_columns") or []]
-        source = "source_fallback" if table else ""
-    if source:
-        notes["inference_source"] = source
     reads: list[dict[str, Any]] = []
     for probe in evidence.get("probes") or []:
         for query in probe.get("queries") or []:
@@ -273,15 +262,101 @@ async def _resolve_storage(
             if sql:
                 reads.append({"sql": sql, "rows": list(query.get("rows") or [])[:8]})
     return {
-        "table": table,
-        "columns": columns,
+        "table": "",
+        "columns": [],
         "observed_tables": observed,
+        "by_table": by_table,
+        "evidence": evidence,
+        "reads": reads,
+        "statements": list(evidence.get("statements") or []),
         "read_evidence": {
             "reads": reads,
             "statements": list(evidence.get("statements") or []),
             "trace_id": evidence.get("trace_id"),
         },
     }
+
+
+_STORAGE_POINT = re.compile(r"^[^:\s]+:\d+$")
+_IDENTIFIER = re.compile(r"\[\s*['\"]([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def _storage_accept(reply: dict[str, Any], *, observed: list[str], by_table: dict[str, list[str]], sink_code: str) -> tuple[bool, str]:
+    table = str(reply.get("table") or "").strip()
+    if not table:
+        return False, "table is required"
+    if observed and table not in observed:
+        return False, f"table {table} did not appear in the executed SQL; observed tables: {', '.join(observed)}"
+    columns = [str(column) for column in reply.get("columns") or []]
+    known = set(by_table.get(table) or []) | set(_IDENTIFIER.findall(sink_code))
+    unknown = [column for column in columns if column not in known]
+    if columns and unknown:
+        return False, f"columns not in the executed SQL or the sink code: {', '.join(unknown)}"
+    point = str(reply.get("read_point") or "")
+    if point and not _STORAGE_POINT.match(point):
+        return False, "read_point must look like file:line"
+    return True, ""
+
+
+async def _decide_storage(
+    kernel: Kernel,
+    *,
+    storage: dict[str, Any],
+    sink: dict[str, Any],
+    sink_code: str,
+    inference_text: str,
+    flow: dict[str, Any] | None,
+    notes: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Ask the model which table and columns the executed read path exposed."""
+    observed = [str(name) for name in storage.get("observed_tables") or []]
+    by_table = {
+        str(name): [str(column) for column in columns]
+        for name, columns in (storage.get("by_table") or {}).items()
+    }
+    executed = [str(item) for item in storage.get("statements") or []][:8]
+    rows = [
+        f"{sql} -> {json.dumps(row, ensure_ascii=False)[:400]}"
+        for read in storage.get("reads") or []
+        for sql, row in [(read.get("sql"), row) for row in read.get("rows") or []]
+    ][:8]
+    context_parts = [
+        f"sink: {sink.get('file')}:{sink.get('line')}",
+        f"sink code: {sink_code}",
+        f"observed tables: {', '.join(observed) or '(none)'}",
+        f"observed columns: {json.dumps(by_table, ensure_ascii=False)[:1200]}",
+        f"executed statements: {chr(10).join(executed) or '(none)'}",
+        f"returned rows: {chr(10).join(rows) or '(none)'}",
+        f"source window: {inference_text[:2000]}",
+    ]
+    if flow and flow.get("table"):
+        context_parts.append(f"flow hint: table {flow.get('table')} columns {flow.get('columns')}")
+    model = LlmClient.from_env()
+    if model is None:
+        notes["storage_error"] = "no model configured for P2b"
+        return None
+    return await run_investigation(
+        model,
+        kernel.call,
+        agent="trigger",
+        stage="P2b storage",
+        task=(
+            "Name the database table and payload column behind this sink, using the SQL the "
+            "read path really executed. Only name a table or column that the evidence shows."
+        ),
+        context=chr(10).join(context_parts),
+        tools=["source_read", "source_grep", "includer_trace", "trace_run", "db_schema", "db_read"],
+        submit_schema=(
+            '{"table":"database table the read path selects from",'
+            '"columns":["payload column first, then the columns that identify the row"],'
+            '"read_point":"file:line of the executed read statement, when known",'
+            '"why":"one sentence"}'
+        ),
+        validate=lambda reply: _storage_accept(
+            reply, observed=observed, by_table=by_table, sink_code=sink_code
+        ),
+        notes=notes,
+    )
 
 
 async def _capture_read_sql(
@@ -1027,6 +1102,20 @@ async def _stage_p2b_storage(state: _TriggerState) -> TriggerResult | None:
             flow=state.flow,
             notes=state.notes,
         )
+        decision = await _decide_storage(
+            kernel,
+            storage=state.storage,
+            sink=state.sink,
+            sink_code=str(state.sink.get("code") or ""),
+            inference_text=state.inference_text,
+            flow=state.flow,
+            notes=state.notes,
+        )
+        if decision is not None:
+            state.storage["table"] = str(decision.get("table") or "").strip()
+            state.storage["columns"] = [str(column) for column in decision.get("columns") or []]
+            state.storage["read_point"] = str(decision.get("read_point") or "")
+            state.notes["inference_source"] = "model"
         table = str(state.storage.get("table") or "")
         if table:
             break
@@ -1086,6 +1175,7 @@ async def _stage_p2b_storage(state: _TriggerState) -> TriggerResult | None:
     state.table = table
     if table not in state.observed:
         state.observed.insert(0, table)
+    read_point = str(state.storage.get("read_point") or "")
     state.notes.update(
         {
             "table": table,
@@ -1094,6 +1184,8 @@ async def _stage_p2b_storage(state: _TriggerState) -> TriggerResult | None:
             "observed_tables": state.observed,
         }
     )
+    if read_point:
+        state.notes["read_point"] = read_point
     targets = [{"table": name, "mode": "observed"} for name in state.observed]
     kernel.set_write_targets(targets)
     await kernel.call(
@@ -1128,6 +1220,103 @@ async def _stage_p3_schema(state: _TriggerState) -> TriggerResult | None:
         )
     )
     return None
+
+
+_P4_POINT = re.compile(r"^[^:\\s]+:\d+$")
+
+
+def _p4_accept(reply: dict[str, Any], *, table: str, columns: list[str]) -> tuple[bool, str]:
+    payload = str(reply.get("payload") or "")
+    sql = str(reply.get("sql") or "").strip()
+    if not payload:
+        return False, "payload is required"
+    if TAG_SLOT not in payload:
+        return False, f"payload must contain the marker {TAG_SLOT}"
+    if not sql:
+        return False, "sql is required"
+    if TAG_SLOT not in sql:
+        return False, f"sql must contain the marker {TAG_SLOT}"
+    head = sql.split(None, 1)[0].lower() if sql.split() else ""
+    if head not in {"update", "insert"}:
+        return False, "sql must be a single UPDATE or INSERT statement"
+    if sql.count(";") > 1 or (";" in sql and not sql.rstrip().endswith(";")):
+        return False, "sql must be a single statement"
+    lowered = sql.lower()
+    if table.lower() not in lowered:
+        return False, f"sql must write to table {table}"
+    if head == "update" and " where " not in lowered:
+        return False, "an UPDATE must carry a WHERE clause"
+    column = str(reply.get("column") or "")
+    if column and columns and column not in columns:
+        return False, f"column {column} is not writable here; choose from {', '.join(columns)}"
+    return True, ""
+
+
+async def _stage_p4_craft(
+    state: _TriggerState,
+    *,
+    feedback: str = "",
+    shape_hint: str = "",
+    error: str = "",
+) -> dict[str, Any] | None:
+    """P4: the model writes the payload and the statement that stores it."""
+    notes = state.notes
+    table_meta = state.table_meta
+    pk_columns = list(table_meta.get("primary_key") or [])
+    columns = state.columns or [
+        c["name"] for c in table_meta["columns"] if c["name"] not in pk_columns
+    ]
+    if not columns:
+        notes["p4_error"] = "no writable column is known"
+        return None
+    lengths = {c["name"]: c.get("length") for c in table_meta["columns"]}
+    reads = list(state.read_evidence.get("reads") or [])
+    rows = [dict(row) for read in reads for row in read.get("rows") or []][:8]
+    context_parts = [
+        f"sink: {state.sink.get('file')}:{state.sink.get('line')}",
+        f"sink code: {state.sink.get('code')}",
+        f"table: {state.table}",
+        f"writable columns: {json.dumps(columns)}",
+        f"column lengths: {json.dumps(lengths, default=str)}",
+        f"executed read sql: {chr(10).join(str(read.get('sql')) for read in reads) or '(none)'}",
+        f"returned rows: {json.dumps(rows, ensure_ascii=False, default=str)[:2000]}",
+        f"read proven: {bool(reads)}",
+    ]
+    if shape_hint:
+        context_parts.append(f"the previous read showed this context: {shape_hint}")
+    if feedback:
+        context_parts.append(f"feedback from the last attempt: {feedback}")
+    if error:
+        context_parts.append(f"the last write failed with: {error}")
+    model = LlmClient.from_env()
+    if model is None:
+        notes["p4_error"] = "no model configured for P4"
+        return None
+
+    def validate(reply: dict[str, Any]) -> tuple[bool, str]:
+        return _p4_accept(reply, table=state.table, columns=columns)
+
+    return await run_investigation(
+        model,
+        state.kernel.call,
+        agent="trigger",
+        stage="P4 payload and write sql" if not error else "P4 repair write sql",
+        task=(
+            "Write the payload that reaches this sink and the single SQL statement that stores "
+            f"it in {state.table}. Put the marker {TAG_SLOT} where the payload goes; local code "
+            "replaces it with one fresh tag per attempt. Prefer an UPDATE of a row the read path "
+            "returns, and set the column that the sink actually prints."
+        ),
+        context=chr(10).join(context_parts),
+        tools=["source_read", "source_grep", "context_classify", "filter_analyze", "db_schema", "trace_run"],
+        submit_schema=(
+            '{"sql":"UPDATE table SET column = ... with tia-tag-slot inside the payload",'
+            '"payload":"the value to store, containing tia-tag-slot",'
+            '"column":"the column the sink reads","reason":"one sentence"}'
+        ),
+        validate=validate,
+        notes=notes,
+    )
 
 
 async def _stage_p5_read_request(
@@ -1337,26 +1526,13 @@ async def _run_trigger(
     sink_class = sink_class_for(str(slice_doc.get("kind") or "Xss"))
     context_hint = sink_class.context(sink, str(sink.get("code") or ""))
     channel = sink_class.observation_channel()
-    payloads = _payload_candidates(
-        payload_base,
-        tag,
-        context_hint,
-        PAYLOAD_ATTEMPTS,
-        sink_class=sink_class,
-        site=slice_doc,
-    )
     if shape_hint:
-        forced = sink_class.render(shape_hint, tag)
-        payloads = [(f"rollback:{shape_hint}", forced)] + [
-            item for item in payloads if item[1] != forced
-        ]
         notes["rollback_shape"] = shape_hint
     if feedback:
         notes["feedback"] = feedback
     notes.update({"context_hint": context_hint, "sink_class": sink_class.name})
-    base_tag = tag
     used_tags: list[str] = []
-    kept_tag = tag
+    kept_tag = ""
     pk_columns = list(table_meta.get("primary_key") or [])
     value_columns = columns or [
         c["name"] for c in table_meta["columns"] if c["name"] not in pk_columns
@@ -1424,37 +1600,26 @@ async def _run_trigger(
             "snapshots": snapshots,
         }
 
-    # The model writes the statement; local code only renders {{PAYLOAD}} and
-    # checks structure. The captured read fixes the column and the row.
-    write_plan: dict[str, Any] | None = None
-    template = ""
-    write_mode = "insert"
-    try:
-        write_plan = await plan_write_sql(
-            LlmClient.from_env(),
-            sink=f"{sink.get('file')}:{sink.get('line')}\n{sink.get('code')}",
-            table=table,
-            columns=value_columns,
-            schema="",
-            observed=list(read_evidence.get("reads") or []),
-            rows=list(notes.get("read_rows") or []),
-            payload=payloads[0][1] if payloads else f"{payload_base}{tag}",
-            tag=tag,
-            pk=str((table_meta.get("primary_key") or ["id"])[0]),
-            error=feedback or "",
-            read_proven=read_proven,
-        )
-    except (ToolCallError, ToolError) as exc:
-        notes["write_plan_error"] = f"{exc.code.value}: {exc.message}"
-    if write_plan is not None:
-        notes["write_plan"] = write_plan
-        template = str(write_plan["template"])
-        payload_column = str(write_plan["column"])
+    # P4 is an investigation of its own: the model writes the payload and the
+    # statement that stores it, and local code only checks the structure.
+    state.table_meta = table_meta
+    state.columns = value_columns
+    state.read_evidence = read_evidence
+    craft = await _stage_p4_craft(state, feedback=feedback, shape_hint=shape_hint)
+    payloads: list[tuple[str, str]] = []
+    write_sql = ""
+    if craft is not None:
+        notes["p4_craft"] = craft
+        payloads = [(str(craft.get("shape") or "model"), str(craft.get("payload") or ""))]
+        write_sql = str(craft.get("sql") or "")
+        payload_column = str(craft.get("column") or payload_column)
         notes["payload_column"] = payload_column
-        notes["column_chosen_by"] = "llm_sql"
-        head = str(write_plan["sql"]).split(None, 1)[0].lower()
-        write_mode = "update" if head == "update" else "insert"
-    notes["write_mode"] = write_mode
+        notes["column_chosen_by"] = "llm_p4"
+        head = write_sql.split(None, 1)[0].lower() if write_sql.split() else ""
+        notes["write_mode"] = "update" if head == "update" else "insert"
+    else:
+        notes["write_plan_error"] = notes.get("p4_error", "NO_P4_CRAFT")
+        notes["write_mode"] = "insert"
 
     # One writer and verifier per table. The lease is taken immediately before
     # each write and released right after the undo that closes it, so a slow
@@ -1499,11 +1664,10 @@ async def _run_trigger(
     for shape, payload in payloads:
         # A fresh tag per attempt: a value is used once, so an echo from a
         # failed attempt can never be mistaken for this attempt's payload.
-        tag = _tag()
+        tag = roll_tag()
         used_tags.append(tag)
-        if base_tag and base_tag != tag:
-            payload = payload.replace(base_tag, tag)
-        if not template:
+        payload = attach_tag(payload, tag)
+        if not write_sql:
             payload_attempts.append(
                 {
                     "shape": shape,
@@ -1526,13 +1690,7 @@ async def _run_trigger(
                 )
                 break
             try:
-                sql, _statement = compile_write(
-                    template,
-                    table=table,
-                    columns=value_columns,
-                    payload=payload,
-                    row_id=write_plan.get("row_id") if write_plan else None,
-                )
+                sql = attach_tag(write_sql, tag)
                 written = await kernel.call("db_write", {"sql": sql})
             except (ToolCallError, ToolError) as exc:
                 await release_lock()
@@ -1548,34 +1706,32 @@ async def _run_trigger(
                         }
                     )
                     break
-                try:
-                    write_plan = await plan_write_sql(
-                        LlmClient.from_env(),
-                        sink=f"{sink.get('file')}:{sink.get('line')}\n{sink.get('code')}",
-                        table=table,
-                        columns=value_columns,
-                        schema=await read_schema_text(),
-                        observed=list(read_evidence.get("reads") or []),
-                        rows=list(notes.get("read_rows") or []),
-                        payload=payload,
-                        tag=tag,
-                        error=f"{feedback}\n{db_error}".strip() if feedback else db_error,
-                        read_proven=read_proven,
-                    )
-                except (ToolCallError, ToolError) as replan:
+                repair = await _stage_p4_craft(state, feedback=feedback, error=db_error)
+                if repair is None:
                     payload_attempts.append(
                         {
                             "shape": shape,
                             "payload": payload,
                             "written": False,
-                            "error": f"{db_error}; replan: {replan.code.value}: {replan.message}",
+                            "error": f"{db_error}; repair: {notes.get('p4_error', 'NO_CRAFT')}",
                         }
                     )
                     break
-                notes["write_plan"] = write_plan
-                template = str(write_plan["template"])
-                payload_column = str(write_plan["column"])
+                notes["p4_repair"] = repair
+                write_sql = str(repair.get("sql") or "")
+                payload = attach_tag(str(repair.get("payload") or ""), tag)
+                payload_column = str(repair.get("column") or payload_column)
                 notes["payload_column"] = payload_column
+                if not write_sql:
+                    payload_attempts.append(
+                        {
+                            "shape": shape,
+                            "payload": payload,
+                            "written": False,
+                            "error": f"{db_error}; repair produced no sql",
+                        }
+                    )
+                    break
                 continue
             change = written.get("change") if isinstance(written, dict) else None
             change_id = change.get("change_id") if change else None

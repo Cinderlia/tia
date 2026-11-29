@@ -55,6 +55,34 @@ class ScriptedModel:
                     "why": "scripted test model",
                 },
             }
+        if stage.startswith("P2b"):
+            table = _field(user, 'database target: ') or "comments"
+            return {
+                "action": "submit",
+                "result": {
+                    "table": table.split("(")[0],
+                    "columns": [],
+                    "read_point": "",
+                    "why": "scripted test model",
+                },
+            }
+        if stage.startswith("P4"):
+            table = _field(user, "table: ") or "comments"
+            columns = _field(user, "writable columns: ")
+            try:
+                names = json.loads(columns) if columns else []
+            except ValueError:
+                names = []
+            column = names[0] if names else "comment"
+            return {
+                "action": "submit",
+                "result": {
+                    "sql": f"UPDATE `{table}` SET `{column}` = 'tia-tag-slot' WHERE `id` = 1",
+                    "payload": "tia-tag-slot",
+                    "column": column,
+                    "reason": "scripted test model",
+                },
+            }
         if stage.startswith("P5"):
             return {
                 "action": "submit",

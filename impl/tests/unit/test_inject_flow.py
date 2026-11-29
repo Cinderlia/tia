@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote
@@ -510,20 +512,43 @@ async def test_inject_finds_the_form_that_targets_the_write_handler(runtime: Any
     assert result.notes["entry_url"] == "http://127.0.0.1/xvwa/index.php"
 
 
-async def _fake_write_planner(model=None, **kwargs: Any) -> dict[str, Any]:
-    table = str(kwargs.get("table") or "")
-    columns = [str(name) for name in kwargs.get("columns") or []]
-    column = "comment" if "comment" in columns else (columns[0] if columns else "id")
-    template = "UPDATE `" + table + "` SET `" + column + "` = {{PAYLOAD}} WHERE `id` = 7"
-    return {
-        "template": template,
-        "sql": template.replace("{{PAYLOAD}}", "'x'"),
-        "column": column,
-        "row_id": 7,
-        "reason": "offline test",
-    }
+async def _fake_trigger_investigation(model: Any, call: Any, **kwargs: Any) -> dict[str, Any] | None:
+    stage = str(kwargs.get("stage") or "")
+    context = str(kwargs.get("context") or "")
+    table = ""
+    match = re.search(r"(?:from|into)\s+`?(\w+)`?", context, re.I)
+    if match:
+        table = match.group(1)
+    if stage.startswith("P1"):
+        site = ""
+        for line in context.splitlines():
+            if line.startswith("site root: "):
+                site = line.split(": ", 1)[1]
+        return {"url": site, "method": "GET", "params": {}, "confidence": 80, "why": "test"}
+    if stage.startswith("P2b"):
+        return {"table": table, "columns": [], "read_point": "", "why": "test"}
+    if stage.startswith("P4"):
+        names: list[str] = []
+        cols = re.search(r"^writable columns: (\[.*\])$", context, re.M)
+        if cols:
+            try:
+                names = [str(name) for name in json.loads(cols.group(1))]
+            except ValueError:
+                names = []
+        column = "content" if "content" in names else (names[0] if names else "id")
+        return {
+            "sql": f"UPDATE `{table}` SET `{column}` = 'tia-tag-slot' WHERE `id` = 7",
+            "payload": "tia-tag-slot",
+            "column": column,
+            "reason": "offline test",
+        }
+    if stage.startswith("P5"):
+        return {"method": "GET", "url": "", "params": {}, "why": "test"}
+    return None
 
 
 @pytest.fixture(autouse=True)
-def _install_write_planner(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(trigger_module, "plan_write_sql", _fake_write_planner)
+def _install_trigger_investigation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(trigger_module, "run_investigation", _fake_trigger_investigation)
+
+

@@ -143,7 +143,7 @@ async def test_trigger_stage_order_and_verdict(runtime: Any) -> None:
         "P0", "P1", "P2", "P2b", "P3", "P4", "P5", "P6", "P6",
     ]
     assert result.notes["table"] == "comments"
-    assert result.notes["inference_source"] == "source_fallback"
+    assert result.notes["inference_source"] == "model"
     # The tag identifies one attempt and is never stored with the case.
     assert "tag" not in result.notes
     # DB writes and acceptance must actually occur
@@ -162,22 +162,30 @@ async def test_trigger_not_reflected(runtime: Any) -> None:
     assert result.verdict == "READ_NOT_REFLECTED"
 
 
-async def _fake_write_planner(model=None, **kwargs: Any) -> dict[str, Any]:
-    """Deterministic stand-in for the model-written SQL in offline tests."""
-    table = str(kwargs.get("table") or "")
-    columns = [str(name) for name in kwargs.get("columns") or []]
-    preferred = [name for name in ("comment", "content", "body") if name in columns]
-    column = preferred[0] if preferred else (columns[0] if columns else "id")
-    template = "UPDATE `" + table + "` SET `" + column + "` = {{PAYLOAD}} WHERE `id` = 9"
-    return {
-        "template": template,
-        "sql": template.replace("{{PAYLOAD}}", "'x'"),
-        "column": column,
-        "row_id": 9,
-        "reason": "offline test",
-    }
+async def _fake_investigation(model: Any, call: Any, **kwargs: Any) -> dict[str, Any] | None:
+    """Deterministic stand-in for the model-driven stages in offline tests."""
+    stage = str(kwargs.get("stage") or "")
+    context = str(kwargs.get("context") or "")
+    if stage.startswith("P1"):
+        site = ""
+        for line in context.splitlines():
+            if line.startswith("site root: "):
+                site = line.split(": ", 1)[1]
+        return {"url": site, "method": "GET", "params": {}, "confidence": 80, "why": "test"}
+    if stage.startswith("P2b"):
+        return {"table": "comments", "columns": ["comment"], "read_point": "home.php:55"}
+    if stage.startswith("P4"):
+        return {
+            "sql": "UPDATE `comments` SET `comment` = 'tia-tag-slot' WHERE `id` = 9",
+            "payload": "tia-tag-slot",
+            "column": "comment",
+            "reason": "offline test",
+        }
+    if stage.startswith("P5"):
+        return {"method": "GET", "url": "", "params": {}, "why": "test"}
+    return None
 
 
 @pytest.fixture(autouse=True)
-def _install_write_planner(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(trigger_module, "plan_write_sql", _fake_write_planner)
+def _install_investigation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(trigger_module, "run_investigation", _fake_investigation)
