@@ -34,8 +34,9 @@ from tia.cap.entry import entry_field
 from tia.cap.evidence import all_rows, evidence_text, payload_rows
 from tia.cap.extra_constraints import derive_constraints
 from tia.cap.forms import FormField, PageForm, find_form, forms_from_document
+from tia.cap.investigate import run_investigation
 from tia.cap.locks import TableLocks
-from tia.cap.navigation import locate_page, page_feedback
+from tia.cap.navigation import PageLocation, accept_location
 from tia.cap.payload_plan import chain_context, plan_payload
 from tia.cap.request_plan import plan_request
 from tia.cap.requests import (
@@ -784,77 +785,99 @@ async def _stage_i2_entry(
 
     # ---- I2 Entry reconstruction: locate the page, then read its form ----
     site_root = base_url
-    write_location = await locate_page(
+    accounts = public_catalog(get_runtime().settings.accounts_path)
+    accepted: list[PageLocation] = []
+
+    async def _investigate_call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        data = await call(tool, arguments)
+        return data if isinstance(data, dict) else {}
+
+    def _accept_write_page(reply: dict[str, Any]) -> tuple[bool, str]:
+        location = accept_location(reply, base_url=site_root, accounts=accounts)
+        if location is None:
+            return False, (
+                "url must be an absolute http(s) address on the target origin; "
+                "method GET or POST; at most 8 scalar params; the parameters "
+                "navigate the page, they are never the payload"
+            )
+        accepted.append(location)
+        return True, ""
+
+    nodes = [
+        f"{str(node.get('file') or '')}:{int(node.get('line') or 0)}"
+        for node in raw_slice.get("nodes") or []
+        if isinstance(node, dict) and node.get("file")
+    ]
+    context_parts = [
+        f"sink writes {sink} at {sink_file}:{sink_line}",
+        f"slice params: {', '.join(params) or '(none)'}",
+        f"slice nodes: {', '.join(nodes) or '(none)'}",
+    ]
+    if verify_url:
+        context_parts.append(f"page that links to the write handler: {verify_url}")
+    if accounts:
+        context_parts.append(
+            "accounts: "
+            + ", ".join(
+                f"{item['label']}({','.join(item.get('roles') or [])})"
+                for item in accounts
+            )
+        )
+    if feedback:
+        context_parts.append("previous attempt failed:" + chr(10) + feedback)
+    context_parts.append("source around the sink:" + chr(10) + text)
+    await run_investigation(
         LlmClient.from_env(),
-        role="write",
-        base_url=site_root,
-        sink_file=sink_file,
-        sink_line=sink_line,
-        sink_code=str(raw_slice.get("sinkCode") or sink),
-        source_window=text,
-        page_hint=verify_url or "",
-        accounts=public_catalog(get_runtime().settings.accounts_path),
+        _investigate_call,
+        agent="inject",
+        stage="I2 locate write page",
+        task=(
+            "Find the page a real user fills in and submits so this sink stores "
+            "data, and name it with the HTTP method and the parameters needed to "
+            "open that page. Do not put the payload, a probe value or a tag in "
+            "the parameters; they only navigate. If the page has no form, still "
+            "name the request a browser would make when that form is submitted."
+        ),
+        context=chr(10).join(context_parts),
+        tools=[
+            "source_read",
+            "source_grep",
+            "includer_trace",
+            "endpoint_search",
+            "form_parse",
+            "flow_lookup",
+            "http_request",
+        ],
+        submit_schema=(
+            '{"url": "<absolute page url>", "method": "GET|POST", '
+            '"params": {"<name>": "<value>"}, "account": "<label or empty>", '
+            '"confidence": 0-100, "why": "<what in the source proves it>"}'
+        ),
+        validate=_accept_write_page,
+        notes=notes,
     )
+    write_location = accepted[-1] if accepted else None
     page_url = write_location.url if write_location else base_url
     notes["write_url"] = page_url
     if write_location is not None:
         notes["write_location"] = write_location.to_dict()
-    form_fetch_attempts = 0
-    page: dict[str, Any] = {}
-    while True:
-        try:
-            page = await call(
-                "http_request",
-                {
-                    "method": "GET",
-                    "url": page_url,
-                    "params": dict(write_location.params) if write_location else {},
-                    "account_label": (write_location.account if write_location else ""),
-                },
-            )
-        except ToolCallError as exc:
-            stage("I2", False, f"GET failed: {exc}")
-            return [], [], {}, page_url, "ENV_ERROR"
-        page_status = int(page.get("status", 0))
-        if page_status < 400:
-            break
-        form_fetch_attempts += 1
-        if form_fetch_attempts > 2:
-            break
-        # The page the model named is not a page: give it the failure and the
-        # sink file, and let it name another one (include chain, form action,
-        # router, site navigation).
-        feedback_text = page_feedback(
-            url=page_url,
-            status=page_status,
-            body=str(page.get("body") or ""),
-            sink_file=sink_file,
-            problem="The write page did not load.",
-            accounts=public_catalog(get_runtime().settings.accounts_path),
+    try:
+        page = await call(
+            "http_request",
+            {
+                "method": "GET",
+                "url": page_url,
+                "params": dict(write_location.params) if write_location else {},
+                "account_label": (write_location.account if write_location else ""),
+            },
         )
-        relocated = await locate_page(
-            LlmClient.from_env(),
-            role="write",
-            base_url=site_root,
-            sink_file=sink_file,
-            sink_line=sink_line,
-            sink_code=str(raw_slice.get("sinkCode") or sink),
-            source_window=text,
-            page_hint=(write_location.why if write_location else ""),
-            feedback=feedback_text,
-            accounts=public_catalog(get_runtime().settings.accounts_path),
-        )
-        if relocated is None or relocated.url == page_url:
-            break
-        page_url = relocated.url
-        write_location = relocated
-        notes["write_url"] = page_url
-        notes["write_location"] = relocated.to_dict()
-    if int(page.get("status", 0)) >= 400:
-        stage("I2", False, f"entry HTTP {page.get('status')}")
+    except ToolCallError as exc:
+        stage("I2", False, f"GET failed: {exc}")
+        return [], [], {}, page_url, "ENV_ERROR"
+    page_status = int(page.get("status", 0))
+    if page_status >= 400:
+        stage("I2", False, f"entry HTTP {page_status}")
         if depth < 2:
-            # The page the model named does not exist: hand back the raw request
-            # and the raw response, and let it choose another entry itself.
             retry_feedback = _entry_feedback(page_url, page, [], sink_file)
             return await _stage_i2_entry(
                 kernel=kernel,
