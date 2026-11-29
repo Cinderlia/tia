@@ -940,6 +940,193 @@ async def _stage_i2_entry(
     return forms, candidates, column_params, page_url, ""
 
 
+async def _stage_i5_5_constraints(
+    *,
+    kernel: Kernel,
+    case_id: str,
+    base_url: str,
+    target: dict[str, Any],
+    tag: str,
+    constraint_plan: dict[str, Any] | None,
+    pair_candidates: dict[str, list[dict[str, Any]]] | None,
+    notes: dict[str, Any],
+    stages: list[StageRecord],
+) -> str:
+    """I5.5 Constraints: replay the branch conditions the trigger found.
+
+    Returns the failure verdict, or an empty string when every constraint held.
+    """
+
+    def stage(name: str, ok: bool, note: str) -> None:
+        stages.append(StageRecord(stage=name, ok=ok, note=note))
+
+    async def call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        data = await kernel.call(tool, arguments)
+        return data if isinstance(data, dict) else {}
+
+    # ---- I5.5 database constraints: replay the branch conditions trigger found ----
+    constraint_steps = notes.setdefault("constraint_steps", [])
+    for constraint in (constraint_plan or {}).get("constraints") or []:
+        constraint_id = str(constraint.get("constraint_id") or "")
+        if constraint.get("replay_url"):
+            from tia.dom.constraint_steps import replay as replay_step
+
+            replayed = await replay_step(
+                call,
+                case_id=case_id,
+                step=constraint,
+                payload_column=str(target.get("column") or ""),
+                tag=tag,
+            )
+            step_info: dict[str, Any] = {
+                "constraint_id": constraint_id,
+                "table": constraint.get("table"),
+                "column": constraint.get("column"),
+                "value": constraint.get("value"),
+                "predicate": constraint.get("predicate"),
+                "account": constraint.get("account"),
+                "replay": replayed,
+            }
+            constraint_steps.append(step_info)
+            if not replayed.get("confirmed"):
+                stage(
+                    "I5.5",
+                    False,
+                    f"CONSTRAINT_REPLAY_FAILED {constraint.get('table')}.{constraint.get('column')}",
+                )
+                return "CONSTRAINT_REPLAY_FAILED"
+            stage(
+                "I5.5",
+                True,
+                f"{constraint.get('table')}.{constraint.get('column')} = {constraint.get('value')}",
+            )
+            continue
+        c_table = str(constraint.get("table") or "")
+        c_column = str(constraint.get("column") or "")
+        c_value = str(constraint.get("value") or "")
+        pair_opts = (pair_candidates or {}).get(constraint_id) or []
+        chosen = pair_opts[0] if pair_opts else None
+        step: dict[str, Any] = {
+            "constraint_id": constraint_id,
+            "table": c_table,
+            "column": c_column,
+            "value": c_value,
+            "predicate": constraint.get("predicate"),
+        }
+        if chosen is None:
+            step["error"] = "no injection slice can rewrite this condition"
+            constraint_steps.append(step)
+            stage("I5.5", False, f"CONSTRAINT_UNSATISFIED {c_table}.{c_column}")
+            return "CONSTRAINT_UNSATISFIED"
+        other = get_runtime().store.get_slice(str(chosen.get("write_slice_id") or ""))
+        if other is None:
+            step["error"] = "the paired write slice disappeared"
+            constraint_steps.append(step)
+            stage("I5.5", False, "CONSTRAINT_REPLAY_FAILED missing slice")
+            return "CONSTRAINT_REPLAY_FAILED"
+        other_raw = dict(other["slice"])
+        c_file = str(other_raw.get("sinkFile") or "")
+        c_line = int(other_raw.get("sinkLine") or 0)
+        step["write_slice_id"] = str(chosen.get("write_slice_id"))
+        step["page_url"] = str(chosen.get("page_url") or base_url)
+        try:
+            constraint_window = await call(
+                "source_read", {"file": c_file, "around": {"line": c_line, "n": 40}}
+            )
+            c_text = "\n".join(item["text"] for item in constraint_window.get("lines") or [])
+        except ToolCallError as exc:
+            step["error"] = f"source_read failed: {exc}"
+            constraint_steps.append(step)
+            stage("I5.5", False, f"CONSTRAINT_REPLAY_FAILED {c_table}.{c_column}")
+            return "CONSTRAINT_REPLAY_FAILED"
+        col_params = _column_params(c_text)
+        step["parameter"] = col_params.get(c_column) or c_column
+        try:
+            constraint_page = await call("http_request", {"method": "GET", "url": str(step["page_url"])})
+            c_forms = forms_from_document(
+                parse(str(constraint_page.get("body") or "")), str(step["page_url"])
+            )
+        except ToolCallError as exc:
+            c_forms = []
+            step["page_error"] = str(exc)
+        c_form = find_form(c_forms, str(step["parameter"]), method="post")
+        if c_form is None and c_forms:
+            c_form = c_forms[0]
+        if c_form is None:
+            step["error"] = "no form on the paired write page"
+            constraint_steps.append(step)
+            stage("I5.5", False, f"CONSTRAINT_REPLAY_FAILED {c_table}.{c_column}")
+            return "CONSTRAINT_REPLAY_FAILED"
+        replay_values = {
+            item.name: str(item.value or "tia")
+            for item in c_form.fields
+            if item.type not in {"submit", "button", "checkbox", "radio"}
+        }
+        replay_values[str(step["parameter"])] = c_value
+        step["values"] = dict(replay_values)
+        armed_now = False
+        try:
+            await call(
+                "probe_arm",
+                {
+                    "case_id": case_id,
+                    "targets": [{"file": c_file, "line": c_line}],
+                    "output": f"constraint-{tag}-{constraint_id}.json",
+                },
+            )
+            armed_now = True
+        except ToolCallError:
+            armed_now = False
+        try:
+            replay = await call(
+                "probe_run" if armed_now else "http_request",
+                {
+                    "case_id": case_id,
+                    "url": c_form.action,
+                    "method": "POST",
+                    "body": urlencode(replay_values),
+                    "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+                    "capture_html": True,
+                },
+            )
+        except ToolCallError as exc:
+            replay = {}
+            step["error"] = f"replay failed: {exc}"
+        finally:
+            if armed_now:
+                with contextlib.suppress(ToolCallError):
+                    await call("probe_disarm", {"case_id": case_id})
+        replay_queries = replay.get("queries") or []
+        step["affected"] = sum(int(q.get("affected_rows") or 0) for q in replay_queries)
+        step["probe_hit"] = step["affected"] > 0
+        payload_column = str(target.get("column") or "")
+        value_ok = False
+        if payload_column:
+            with contextlib.suppress(ToolCallError):
+                check = await call(
+                    "db_read",
+                    {
+                        "sql": (
+                            f"SELECT `{c_column}` AS v FROM `{c_table}` "
+                            f"WHERE `{payload_column}` LIKE '%{tag}%' LIMIT 1"
+                        )
+                    },
+                )
+                rows_check = check.get("rows") or []
+                if rows_check:
+                    step["observed"] = rows_check[0].get("v")
+                    value_ok = str(rows_check[0].get("v")) == c_value
+        step["confirmed"] = value_ok
+        constraint_steps.append(step)
+        if not (step.get("probe_hit") or value_ok):
+            stage("I5.5", False, f"CONSTRAINT_REPLAY_FAILED {c_table}.{c_column}")
+            return "CONSTRAINT_REPLAY_FAILED"
+        stage("I5.5", True, f"{c_table}.{c_column} = {c_value}")
+
+
+    return ""
+
+
 async def _run_inject(
     raw_slice: dict[str, Any],
     base_url: str,
@@ -1555,169 +1742,20 @@ async def _run_inject(
         return await _finish(kernel, result)
 
     # ---- I5.5 database constraints: replay the branch conditions trigger found ----
-    constraint_steps = notes.setdefault("constraint_steps", [])
-    for constraint in (constraint_plan or {}).get("constraints") or []:
-        constraint_id = str(constraint.get("constraint_id") or "")
-        if constraint.get("replay_url"):
-            from tia.dom.constraint_steps import replay as replay_step
-
-            replayed = await replay_step(
-                call,
-                case_id=result.case_id,
-                step=constraint,
-                payload_column=str(target.get("column") or ""),
-                tag=tag,
-            )
-            step_info: dict[str, Any] = {
-                "constraint_id": constraint_id,
-                "table": constraint.get("table"),
-                "column": constraint.get("column"),
-                "value": constraint.get("value"),
-                "predicate": constraint.get("predicate"),
-                "account": constraint.get("account"),
-                "replay": replayed,
-            }
-            constraint_steps.append(step_info)
-            if not replayed.get("confirmed"):
-                stage(
-                    "I5.5",
-                    False,
-                    f"CONSTRAINT_REPLAY_FAILED {constraint.get('table')}.{constraint.get('column')}",
-                )
-                result.verdict = "CONSTRAINT_REPLAY_FAILED"
-                return await _finish(kernel, result)
-            stage(
-                "I5.5",
-                True,
-                f"{constraint.get('table')}.{constraint.get('column')} = {constraint.get('value')}",
-            )
-            continue
-        c_table = str(constraint.get("table") or "")
-        c_column = str(constraint.get("column") or "")
-        c_value = str(constraint.get("value") or "")
-        pair_opts = (pair_candidates or {}).get(constraint_id) or []
-        chosen = pair_opts[0] if pair_opts else None
-        step: dict[str, Any] = {
-            "constraint_id": constraint_id,
-            "table": c_table,
-            "column": c_column,
-            "value": c_value,
-            "predicate": constraint.get("predicate"),
-        }
-        if chosen is None:
-            step["error"] = "no injection slice can rewrite this condition"
-            constraint_steps.append(step)
-            stage("I5.5", False, f"CONSTRAINT_UNSATISFIED {c_table}.{c_column}")
-            result.verdict = "CONSTRAINT_UNSATISFIED"
-            return await _finish(kernel, result)
-        other = get_runtime().store.get_slice(str(chosen.get("write_slice_id") or ""))
-        if other is None:
-            step["error"] = "the paired write slice disappeared"
-            constraint_steps.append(step)
-            stage("I5.5", False, "CONSTRAINT_REPLAY_FAILED missing slice")
-            result.verdict = "CONSTRAINT_REPLAY_FAILED"
-            return await _finish(kernel, result)
-        other_raw = dict(other["slice"])
-        c_file = str(other_raw.get("sinkFile") or "")
-        c_line = int(other_raw.get("sinkLine") or 0)
-        step["write_slice_id"] = str(chosen.get("write_slice_id"))
-        step["page_url"] = str(chosen.get("page_url") or base_url)
-        try:
-            constraint_window = await call(
-                "source_read", {"file": c_file, "around": {"line": c_line, "n": 40}}
-            )
-            c_text = "\n".join(item["text"] for item in constraint_window.get("lines") or [])
-        except ToolCallError as exc:
-            step["error"] = f"source_read failed: {exc}"
-            constraint_steps.append(step)
-            stage("I5.5", False, f"CONSTRAINT_REPLAY_FAILED {c_table}.{c_column}")
-            result.verdict = "CONSTRAINT_REPLAY_FAILED"
-            return await _finish(kernel, result)
-        col_params = _column_params(c_text)
-        step["parameter"] = col_params.get(c_column) or c_column
-        try:
-            constraint_page = await call("http_request", {"method": "GET", "url": str(step["page_url"])})
-            c_forms = forms_from_document(
-                parse(str(constraint_page.get("body") or "")), str(step["page_url"])
-            )
-        except ToolCallError as exc:
-            c_forms = []
-            step["page_error"] = str(exc)
-        c_form = find_form(c_forms, str(step["parameter"]), method="post")
-        if c_form is None and c_forms:
-            c_form = c_forms[0]
-        if c_form is None:
-            step["error"] = "no form on the paired write page"
-            constraint_steps.append(step)
-            stage("I5.5", False, f"CONSTRAINT_REPLAY_FAILED {c_table}.{c_column}")
-            result.verdict = "CONSTRAINT_REPLAY_FAILED"
-            return await _finish(kernel, result)
-        replay_values = {
-            item.name: str(item.value or "tia")
-            for item in c_form.fields
-            if item.type not in {"submit", "button", "checkbox", "radio"}
-        }
-        replay_values[str(step["parameter"])] = c_value
-        step["values"] = dict(replay_values)
-        armed_now = False
-        try:
-            await call(
-                "probe_arm",
-                {
-                    "case_id": result.case_id,
-                    "targets": [{"file": c_file, "line": c_line}],
-                    "output": f"constraint-{tag}-{constraint_id}.json",
-                },
-            )
-            armed_now = True
-        except ToolCallError:
-            armed_now = False
-        try:
-            replay = await call(
-                "probe_run" if armed_now else "http_request",
-                {
-                    "case_id": result.case_id,
-                    "url": c_form.action,
-                    "method": "POST",
-                    "body": urlencode(replay_values),
-                    "headers": {"Content-Type": "application/x-www-form-urlencoded"},
-                    "capture_html": True,
-                },
-            )
-        except ToolCallError as exc:
-            replay = {}
-            step["error"] = f"replay failed: {exc}"
-        finally:
-            if armed_now:
-                with contextlib.suppress(ToolCallError):
-                    await call("probe_disarm", {"case_id": result.case_id})
-        replay_queries = replay.get("queries") or []
-        step["affected"] = sum(int(q.get("affected_rows") or 0) for q in replay_queries)
-        step["probe_hit"] = step["affected"] > 0
-        payload_column = str(target.get("column") or "")
-        value_ok = False
-        if payload_column:
-            with contextlib.suppress(ToolCallError):
-                check = await call(
-                    "db_read",
-                    {
-                        "sql": (
-                            f"SELECT `{c_column}` AS v FROM `{c_table}` "
-                            f"WHERE `{payload_column}` LIKE '%{tag}%' LIMIT 1"
-                        )
-                    },
-                )
-                rows_check = check.get("rows") or []
-                if rows_check:
-                    step["observed"] = rows_check[0].get("v")
-                    value_ok = str(rows_check[0].get("v")) == c_value
-        step["confirmed"] = value_ok
-        constraint_steps.append(step)
-        if not (step.get("probe_hit") or value_ok):
-            stage("I5.5", False, f"CONSTRAINT_REPLAY_FAILED {c_table}.{c_column}")
-            result.verdict = "CONSTRAINT_REPLAY_FAILED"
-            return await _finish(kernel, result)
-        stage("I5.5", True, f"{c_table}.{c_column} = {c_value}")
+    constraint_failure = await _stage_i5_5_constraints(
+        kernel=kernel,
+        case_id=result.case_id,
+        base_url=base_url,
+        target=target,
+        tag=tag,
+        constraint_plan=constraint_plan,
+        pair_candidates=pair_candidates,
+        notes=notes,
+        stages=stages,
+    )
+    if constraint_failure:
+        result.verdict = constraint_failure
+        return await _finish(kernel, result)
 
     # ---- I6 tri-state acceptance: in DB / on page / executable ----
     table = target["table"]
