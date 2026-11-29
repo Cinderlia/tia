@@ -38,7 +38,7 @@ from tia.cap.forms import FormField, PageForm, find_form, forms_from_document
 from tia.cap.investigate import run_investigation
 from tia.cap.locks import TableLocks
 from tia.cap.navigation import PageLocation, accept_location
-from tia.cap.payload_plan import chain_context, plan_payload
+from tia.cap.payload_plan import chain_context
 from tia.cap.request_plan import plan_request
 from tia.cap.requests import (
     endpoints_from_html,
@@ -47,7 +47,7 @@ from tia.cap.requests import (
     nonces_from,
 )
 from tia.cap.schema import fetch_brief, render_brief
-from tia.cap.tags import attach_tag
+from tia.cap.tags import TAG_SLOT, attach_tag
 from tia.cap.trace_view import make_trace_probe
 from tia.dom.trigger import StageRecord
 from tia.inf.accounts import public_catalog
@@ -628,21 +628,70 @@ async def _stage_i3_payload(
     rebuilt = ""
     if feedback or shape_hint:
         # The previous payload was written and rendered, but did not execute:
-        # only its shape is wrong, so the model rebuilds it from the markup the
-        # read page actually produced.
+        # the model rebuilds it from the markup the read page produced and may
+        # inspect the sink, the filters and the column before answering.
         budget_value = constraints.get("max_length") if constraints else None
-        rebuilt, rebuilt_why = await plan_payload(
+        accepted_payloads: list[tuple[str, str]] = []
+
+        def _accept_payload(reply: dict[str, Any]) -> tuple[bool, str]:
+            candidate = str(reply.get("payload") or "")
+            if not candidate:
+                return False, "payload must not be empty"
+            if TAG_SLOT not in candidate:
+                return False, (
+                    "payload must contain the literal placeholder "
+                    f"{TAG_SLOT}; the framework replaces it with a random tag "
+                    "after the last model call, so do not invent a tag yourself"
+                )
+            if isinstance(budget_value, int) and len(candidate) > budget_value:
+                return False, (
+                    f"payload is {len(candidate)} chars, the column accepts at "
+                    f"most {budget_value}"
+                )
+            accepted_payloads.append((candidate, str(reply.get("why") or "")))
+            return True, ""
+
+        rebuild_context = [
+            f"target column: {target.get('table')}.{target.get('column')} "
+            f"({column_limits.get(str(target.get('column') or ''), '?')})",
+            f"context the output sits in: {constraints.get('context_kind') or notes.get('context_kind') or 'unknown'}",
+            f"payload that was written before: {payload}",
+            f"failure seen on the read page: {feedback or notes.get('verify_feedback') or '(none)'}",
+        ]
+        markup = chain_context(notes)
+        if markup:
+            rebuild_context.append("markup around the rendered value:" + chr(10) + markup)
+        rebuild_context.append("sink source:" + chr(10) + str(notes.get("read_sink_code") or text or ""))
+        await run_investigation(
             LlmClient.from_env(),
-            sink_code=str(notes.get("read_sink_code") or text or ""),
-            context_kind=str(
-                (constraints or {}).get("context_kind") or notes.get("context_kind") or ""
+            call,
+            agent="inject",
+            stage="I3 rebuild payload",
+            task=(
+                "The value reached the page but did not execute. Rebuild the "
+                "payload so it escapes into executable markup in the exact "
+                "context shown, within the column length budget. Keep the "
+                f"placeholder {TAG_SLOT} where the framework must place the tag."
             ),
-            chain_html=chain_context(notes),
-            length_budget=budget_value if isinstance(budget_value, int) else None,
-            failure=feedback or str(notes.get("verify_feedback") or ""),
-            previous=str(payload),
+            context=chr(10).join(rebuild_context),
+            tools=[
+                "source_read",
+                "source_grep",
+                "context_classify",
+                "filter_analyze",
+                "db_schema",
+                "trace_run",
+            ],
+            submit_schema=(
+                '{"payload": "<payload containing ' + TAG_SLOT + '>", '
+                '"column": "<column it is written to>", "why": "<what in the '
+                'markup proves it executes>"}'
+            ),
+            validate=_accept_payload,
+            notes=notes,
         )
-        if rebuilt:
+        if accepted_payloads:
+            rebuilt, rebuilt_why = accepted_payloads[-1]
             payload = attach_tag(rebuilt, tag)
             notes["payload_from_model"] = True
             notes["payload_model_reason"] = rebuilt_why
