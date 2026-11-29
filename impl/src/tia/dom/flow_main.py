@@ -584,6 +584,8 @@ async def run_flow_queue(
                     flow=_flow,
                     feedback=str(ctx.get("feedback") or ""),
                     shape_hint=str(ctx.get("shape_hint") or ""),
+                    run_id=str(_flow.get("run_id") or ""),
+                    read_slice_id=str(_flow.get("target_slice_id") or ""),
                 )
 
             inject = await run_inject(
@@ -606,6 +608,8 @@ async def run_flow_queue(
                 constraint_plan=plan,
                 pair_candidates=pair_map,
                 flow=flow,
+                run_id=str(flow.get("run_id") or ""),
+                read_slice_id=str(flow.get("target_slice_id") or ""),
             )
             failure = classify_inject(inject)
             if failure is not None and failure.agent != "inject":

@@ -2497,6 +2497,129 @@ def _params_from_constraint(item: dict[str, str]) -> dict[str, str]:
     return pairs
 
 
+async def _stage_i0_5_sql(
+    *,
+    kernel: Kernel,
+    case_id: str,
+    base_url: str,
+    raw_slice: dict[str, Any],
+    constraints: list[dict[str, Any]],
+    text: str,
+    notes: dict[str, Any],
+    stages: list[StageRecord],
+) -> str:
+    """I0.5 SQL constraints: satisfy each condition through the application.
+
+    One constraint at a time: ask pairing for a write slice that reaches the
+    column, then let the model locate the action page that sets it, send it,
+    and prove the value landed.  No payload is involved at this step.
+    """
+    from tia.dom.pairing_agent import respond as respond_pairing
+    from tia.inf.runtime import get_runtime
+
+    def stage(name: str, ok: bool, note: str) -> None:
+        stages.append(StageRecord(stage=name, ok=ok, note=note))
+
+    async def call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        data = await kernel.call(tool, arguments)
+        return data if isinstance(data, dict) else {}
+
+    store = get_runtime().store
+    run_id = str(notes.get("run_id") or "")
+    read_slice_id = str(notes.get("read_slice_id") or "")
+    for item in constraints[:3]:
+        table = str(item.get("table") or "")
+        column = str(item.get("column") or "")
+        wanted = str(item.get("wanted") or item.get("value") or "")
+        if not table or not column:
+            stage("I0.5", False, "sql constraint without a table or column")
+            return "CONSTRAINT_UNSAT"
+        candidate_raw: dict[str, Any] | None = None
+        if run_id:
+            request_id = store.add_pair_request(
+                run_id=run_id,
+                read_slice_id=read_slice_id,
+                kind="constraint",
+                table=table,
+                column=column,
+                op=str(item.get("op") or "set"),
+                value=wanted,
+                direction="constraint",
+            )
+            await respond_pairing(store, run_id)
+            row = store.get_pair_request(request_id) or {}
+            for candidate in row.get("candidates") or []:
+                slice_row = store.get_slice(str(candidate.get("write_slice_id") or ""))
+                if slice_row is not None:
+                    candidate_raw = dict(slice_row["slice"])
+                    break
+        if candidate_raw is None:
+            stage("I0.5", False, f"no write slice reaches {table}.{column}")
+            _stage_trace(notes, "I0.5", f"no write slice reaches {table}.{column}", "CONSTRAINT_UNSAT")
+            return "CONSTRAINT_UNSAT"
+        action: dict[str, Any] = {}
+
+        def _accept_action(
+            reply: dict[str, Any], sink: dict[str, Any] = action
+        ) -> tuple[bool, str]:
+            url = str(reply.get("url") or "")
+            method = str(reply.get("method") or "POST").upper()
+            values = reply.get("values")
+            if not url or not url.startswith(("http://", "https://")):
+                return False, "url must be an absolute http(s) address"
+            if method not in {"GET", "POST"}:
+                return False, "method must be GET or POST"
+            if not isinstance(values, dict):
+                return False, "values must be an object of field names to values"
+            sink.update({"url": url, "method": method, "values": {str(k): str(v) for k, v in values.items()}})
+            return True, ""
+
+        await run_investigation(
+            LlmClient.from_env(),
+            call,
+            agent="inject",
+            stage="I0.5 sql constraint",
+            task=(
+                f"Make the application store {table}.{column} = {wanted!r}. Find "
+                "the page of this site that changes it (open pages with "
+                "http_request to see the forms), then answer with the exact "
+                "request the browser would send. Write slice that reaches the "
+                f"column: {candidate_raw.get('sinkFile')}:{candidate_raw.get('sinkLine')}"
+            ),
+            context="base url: " + base_url + chr(10) + "sink code:" + chr(10) + str(candidate_raw.get("sinkCode") or text),
+            tools=["http_request", "source_read", "source_grep", "form_parse", "flow_lookup", "db_schema", "db_read"],
+            submit_schema='{"url": "<action url>", "method": "POST", "values": {"<field>": "<value>"}, "why": "<how this sets it>"}',
+            validate=_accept_action,
+            notes=notes,
+        )
+        if not action:
+            stage("I0.5", False, f"no action page found for {table}.{column}")
+            return "CONSTRAINT_UNSAT"
+        if action["method"] == "GET":
+            page = await call("http_request", {"method": "GET", "url": action["url"], "params": action["values"]})
+        else:
+            page = await call(
+                "http_request",
+                {"method": "POST", "url": action["url"], "body": urlencode(action["values"]), "headers": {"Content-Type": "application/x-www-form-urlencoded"}},
+            )
+        status = int(page.get("status") or 0)
+        literal = "'" + wanted.replace("'", "''") + "'"
+        check = await call(
+            "db_read",
+            {"sql": f"SELECT * FROM `{table}` WHERE `{column}` = {literal} LIMIT 1"},
+        )
+        rows = list(check.get("rows") or [])
+        notes.setdefault("i0_5_sql_attempts", []).append(
+            {"constraint": item.get("constraint") or f"{table}.{column}={wanted}", "url": action["url"], "status": status, "rows": len(rows)}
+        )
+        _stage_trace(notes, "I0.5", f"{table}.{column}={wanted} via {action['url']} -> status {status}, rows {len(rows)}")
+        if not rows:
+            stage("I0.5", False, f"{table}.{column} still not {wanted} after the action")
+            return "CONSTRAINT_UNSAT"
+        stage("I0.5", True, f"{table}.{column}={wanted} through {action['url']}")
+    return ""
+
+
 async def _stage_i0_5_constraints(
     *,
     kernel: Kernel,
@@ -2631,6 +2754,8 @@ async def _run_inject(
     copy_only: bool = False,
     chain_steps: list[dict[str, Any]] | None = None,
     chain_only: bool = False,
+    run_id: str = "",
+    read_slice_id: str = "",
 ) -> InjectResult:
     kernel = Kernel(
         profile="inject", budget=budget, client=client or LocalToolClient(profile="inject")
@@ -2650,6 +2775,10 @@ async def _run_inject(
     if flow:
         notes["flow_id"] = str(flow.get("flow_id") or "")
         notes["flow_class"] = str(flow.get("sink_class") or "")
+    if run_id:
+        notes["run_id"] = run_id
+    if read_slice_id:
+        notes["read_slice_id"] = read_slice_id
 
     def stage(name: str, ok: bool, note: str) -> None:
         stages.append(StageRecord(stage=name, ok=ok, note=note))
@@ -2892,14 +3021,18 @@ async def _run_inject(
                 sql_items.append(item)
         if sql_items:
             notes.setdefault("i0_5_sql_constraints", []).extend(sql_items)
-            if sql_items:
-                notes["i0_5_sql_pending"] = sql_items
-                _stage_trace(
-                    notes,
-                    "I0.5",
-                    f"{len(sql_items)} sql constraints await I1",
-                    "handed to the write-slice request",
-                )
+            sql_failure = await _stage_i0_5_sql(
+                kernel=kernel,
+                case_id=result.case_id,
+                base_url=base_url,
+                raw_slice=raw_slice,
+                constraints=sql_items,
+                text=text,
+                notes=notes,
+                stages=stages,
+            )
+            if sql_failure:
+                verdict = sql_failure
                 break
         if not request_params and not sql_items:
             break
@@ -2973,6 +3106,8 @@ async def run_inject(
     copy_only: bool = False,
     chain_steps: list[dict[str, Any]] | None = None,
     chain_only: bool = False,
+    run_id: str = "",
+    read_slice_id: str = "",
 ) -> InjectResult:
     """Run the inject agent and always remove the rows it wrote through the app.
 
@@ -3006,6 +3141,8 @@ async def run_inject(
             copy_only=copy_only,
             chain_steps=chain_steps,
             chain_only=chain_only,
+            run_id=run_id,
+            read_slice_id=read_slice_id,
         )
     finally:
         state = _ACTIVE_CLEANUP.get()
