@@ -797,7 +797,6 @@ async def _stage_i2_entry(
     notes: dict[str, Any],
     stages: list[StageRecord],
     feedback: str = "",
-    depth: int = 0,
 ) -> tuple[list[_Form], list[str], dict[str, str], str, str]:
     """I2 Entry reconstruction: locate the write page, then read its form.
 
@@ -913,27 +912,20 @@ async def _stage_i2_entry(
         return [], [], {}, page_url, "ENV_ERROR"
     page_status = int(page.get("status", 0))
     if page_status >= 400:
-        stage("I2", False, f"entry HTTP {page_status}")
-        if depth < 2:
-            retry_feedback = _entry_feedback(page_url, page, [], sink_file)
-            return await _stage_i2_entry(
-                kernel=kernel,
-                base_url=base_url,
-                sink=sink,
-                sink_file=sink_file,
-                sink_line=sink_line,
-                raw_slice=raw_slice,
-                text=text,
-                params=params,
-                verify_url=verify_url,
-                notes=notes,
-                stages=stages,
-                feedback=retry_feedback,
-                depth=depth + 1,
-            )
-        return [], [], {}, page_url, "PATH_UNREACHABLE"
+        # The GET is a token and form fetch, not the entry itself: a handler that
+        # only answers POST rejects it. Keep the fact and carry on with the
+        # request the model planned; the POST result decides whether I2 failed.
+        notes["entry_page_error"] = f"GET {page_url} returned HTTP {page_status}"
+        stage(
+            "I2",
+            True,
+            f"GET {page_status}; continuing with the planned "
+            f"{(write_location.method if write_location else 'POST').upper()}",
+        )
+        document = parse("")
+    else:
+        document = parse(str(page.get("body") or ""))
     base_url = page_url
-    document = parse(str(page.get("body") or ""))
     discovered = _forms(document, base_url)
     forms = [f for f in discovered if f.method == "post"]
     if not forms:
@@ -2460,28 +2452,6 @@ async def _refresh_tokens(
             values[item.name] = item.value
             names.append(item.name)
     return names
-
-
-def _entry_feedback(
-    url: str, page: dict[str, Any], forms: list[_Form], sink_file: str
-) -> str:
-    """Give the model the raw request and response of a failed entry attempt."""
-    status = page.get("status")
-    body = str(page.get("body") or "")
-    parts = [
-        f"the write request was {url} and the response was HTTP {status}",
-        f"the sink is {sink_file}",
-    ]
-    if body:
-        parts.append("page text: " + " ".join(body[:600].split()))
-    shown = [f"{item.method.upper()} {item.action}" for item in forms[:5]]
-    if shown:
-        parts.append("forms on that page: " + "; ".join(shown))
-    parts.append(
-        "choose the page or endpoint that actually carries the write; the same "
-        "page text above may link to it"
-    )
-    return "\n".join(parts)
 
 
 def _params_from_constraint(item: dict[str, str]) -> dict[str, str]:
