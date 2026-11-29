@@ -18,6 +18,7 @@ from tia.ad.llm import LlmClient
 from tia.cap.domscan import echo_snapshot
 from tia.cap.forms import PageForm
 from tia.cap.request_plan import PlannedRequest, plan_request
+from tia.cap.tags import TAG_SLOT, attach_tag, roll_tag
 from tia.cap.trace import diff_entries
 from tia.cap.trace_view import diff_view
 
@@ -46,6 +47,7 @@ class DeliveryAttempt:
     values: dict[str, str] = field(default_factory=dict)
     files: dict[str, dict[str, str]] = field(default_factory=dict)
     payload: str = ""
+    tag: str = ""
     status: Any = None
     content_type: str = ""
     html: str = ""
@@ -81,6 +83,7 @@ class Delivery:
 
     plan: PlannedRequest | None = None
     attempts: list[DeliveryAttempt] = field(default_factory=list)
+    tag: str = ""
 
     @property
     def last(self) -> DeliveryAttempt | None:
@@ -215,18 +218,39 @@ async def deliver(
             )
         delivery.plan = plan
         values = dict(plan.values)
-        if plan.payload_field and plan.payload:
-            values[plan.payload_field] = plan.payload
-        files = dict(plan.files)
+        payload_text = plan.payload
+        carries_slot = TAG_SLOT in str(plan.payload) or any(
+            TAG_SLOT in str(value) for value in values.values()
+        ) or any(TAG_SLOT in str(spec) for spec in plan.files.values())
+        attempt_tag = tag
+        if carries_slot:
+            attempt_tag = roll_tag()
+            delivery.tag = attempt_tag
+            payload_text = attach_tag(plan.payload, attempt_tag)
+            values = {name: attach_tag(value, attempt_tag) for name, value in values.items()}
+        else:
+            payload_text = plan.payload
+        if plan.payload_field and payload_text:
+            values[plan.payload_field] = payload_text
+        files = {
+            name: {
+                key: attach_tag(value, attempt_tag)
+                if isinstance(value, str)
+                else value
+                for key, value in spec.items()
+            }
+            for name, spec in (plan.files or {}).items()
+        }
         attempt = DeliveryAttempt(
             round=round_index,
             method=plan.method,
             url=plan.url,
             values=values,
             files=files,
-            payload=plan.payload or payload,
+            payload=payload_text or payload,
             plan_source=plan.source,
             account=plan.account,
+            tag=attempt_tag,
             warnings=list(plan.warnings),
         )
         try:
@@ -243,7 +267,9 @@ async def deliver(
         attempt.html = str(page.get("body") or page.get("html") or "")
         attempt.probe_hit = bool(page.get("probe_hit"))
         delivery.attempts.append(attempt)
-        snapshot = echo_snapshot(attempt.html, tag) if tag and attempt.html else ""
+        snapshot = (
+            echo_snapshot(attempt.html, attempt_tag) if attempt_tag and attempt.html else ""
+        )
         if snapshot:
             attempt.extra["echo"] = snapshot
             html = snapshot
@@ -255,7 +281,9 @@ async def deliver(
             continue
         if accepted:
             return delivery
-        observation = diagnose(attempt.html, attempt.status, attempt.probe_hit, tag)
+        observation = diagnose(
+            attempt.html, attempt.status, attempt.probe_hit, attempt_tag
+        )
         gate = login_gate(
             attempt.status,
             attempt.html,

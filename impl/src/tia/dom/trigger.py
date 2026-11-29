@@ -1067,7 +1067,7 @@ async def _run_trigger(
         notes["rollback_shape"] = shape_hint
     if feedback:
         notes["feedback"] = feedback
-    notes.update({"tag": tag, "context_hint": context_hint, "sink_class": sink_class.name})
+    notes.update({"context_hint": context_hint, "sink_class": sink_class.name})
     base_tag = tag
     used_tags: list[str] = []
     kept_tag = tag
@@ -1135,8 +1135,6 @@ async def _run_trigger(
             "case_id": case_id,
             "table": table,
             "columns": value_columns,
-            "tag": tag,
-            "tags": used_tags,
             "snapshots": snapshots,
         }
 
@@ -1344,8 +1342,12 @@ async def _run_trigger(
                 )
             ],
             source_text=source_text,
-            payload=tag,
-            hint="the payload was just written; choose parameters that make the page query and render that row",
+            payload="",
+            tag="",
+            hint=(
+                "the payload was just written; choose the navigation parameters "
+                "that make this page query and render rows (never a payload value)"
+            ),
             fallback_fields=variants[0].values if variants else {},
             fallback_method=(read_location.method if read_location else "GET").upper(),
         )
@@ -1485,8 +1487,6 @@ async def _run_trigger(
     if chosen is not None:
         kept_tag = str(chosen.get("tag") or kept_tag)
     tag = kept_tag
-    notes["tag"] = kept_tag
-    notes["tags"] = used_tags
     if chosen is None and verify is not None:
         chosen = {"shape": "unknown", "payload": payloads[0][1], "values": {}, "method": "GET"}
     # P3/P5 attribution: database-only branch conditions ----------------------

@@ -29,12 +29,7 @@ from tia.cap.cleanup import (
 )
 from tia.cap.delivery import DeliveryAttempt, deliver
 from tia.cap.domscan import Document, echo_snapshot, parse
-from tia.cap.entry import (
-    EntryPlan,
-    entry_candidates,
-    entry_field,
-    resolve_values_with_guess,
-)
+from tia.cap.entry import entry_field
 from tia.cap.forms import FormField, PageForm, find_form, forms_from_document
 from tia.cap.locks import TableLocks
 from tia.cap.navigation import locate_page, page_feedback
@@ -742,10 +737,8 @@ async def _run_inject(
     schema = await call("db_schema", {"table": target["table"]})
     widths: dict[str, int | None] = {}
     column_limits: dict[str, str] = {}
-    pk_columns: list[str] = []
     for table_item in schema.get("tables") or []:
         if table_item.get("name") == target["table"]:
-            pk_columns = [str(item) for item in table_item.get("primary_key") or []]
             for column in table_item.get("columns") or []:
                 widths[str(column.get("name"))] = column.get("length")
                 column_limits[str(column.get("name"))] = (
@@ -1622,39 +1615,9 @@ async def _run_inject(
             notes["read_page_error"] = str(
                 exc.envelope.error.message if exc.envelope.error else exc
             )
-        written_row: dict[str, Any] | None = None
-        try:
-            row_hit = await call(
-                "db_read",
-                {
-                    "sql": (
-                        f"SELECT * FROM `{table}` WHERE `{column}` LIKE '%{tag}%' LIMIT 1"
-                    )
-                },
-            )
-            rows_found = row_hit.get("rows") or []
-            written_row = rows_found[0] if rows_found else None
-        except ToolCallError:
-            written_row = None
-        entry_fields, entry_basis = await resolve_values_with_guess(
-            entry_spec,
-            tag=tag,
-            row=written_row,
-            pk_columns=pk_columns,
-            context=text,
-            client=LlmClient.from_env(),
-        )
-        notes["read_entry_basis"] = entry_basis
-        plan = EntryPlan(method=entry_method, fields=entry_spec, has_filter=True, mutating=False)
-        entry_candidates_list = await entry_candidates(
-            plan,
-            tag=tag,
-            row=written_row,
-            pk_columns=pk_columns,
-            context=text,
-            client=LlmClient.from_env(),
-            limit=VERIFY_ATTEMPTS,
-        )
+        # The read page's parameters come from the request the trigger proved,
+        # never from this agent's own guess work: the payload is not part of the
+        # read request and the tag is destroyed once this attempt is judged.
         # The read page is opened as it is. The payload belongs to the write
         # request, never to the read request: seeding the tag into a read
         # parameter makes the page echo our own query string and look as if
@@ -1669,10 +1632,6 @@ async def _run_inject(
             if seeded and seeded not in local_values:
                 local_values.append(seeded)
         attempt_values = local_values
-        notes["verify_attempt_candidates"] = [
-            {"method": candidate.method, "confidence": candidate.confidence, "values": candidate.values}
-            for candidate in entry_candidates_list
-        ]
         verify = None
         attempts: list[dict[str, Any]] = []
         read_armed = False
@@ -1771,13 +1730,13 @@ async def _run_inject(
                         ],
                         html=read_html,
                         source_text=str(notes.get("read_sink_code") or text),
-                        payload=tag,
-                        tag=tag,
-                        constraints=", ".join(
-                            f"{name}: {kind}" for name, kind in column_limits.items()
-                        ),
+                        payload="",
+                        tag="",
                         observation=observation,
-                        hint="the previous attempt did not render the row; change the request",
+                        hint=(
+                            "the row was just written; choose the navigation parameters "
+                            "that make this page select and render rows, never a payload"
+                        ),
                         fallback_fields=queue[0] if queue else {},
                         fallback_method=entry_method,
                     )
@@ -1848,11 +1807,8 @@ async def _run_inject(
                     ],
                     html=read_html,
                     source_text=str(notes.get("read_sink_code") or text),
-                    payload=tag,
-                    tag=tag,
-                    constraints=", ".join(
-                        f"{name}: {kind}" for name, kind in column_limits.items()
-                    ),
+                    payload="",
+                    tag="",
                     observation=observation,
                     hint="the row was written but this request did not show it",
                     fallback_fields=values,

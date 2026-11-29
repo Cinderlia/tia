@@ -246,7 +246,7 @@ async def plan_request(
     page_url: str,
     forms: list[PageForm],
     source_text: str,
-    payload: str,
+    payload: str = "",
     hint: str = "",
     observation: str = "",
     constraints: str = "",
@@ -303,7 +303,7 @@ async def plan_request(
         if method not in {"GET", "POST"}:
             problems.append(f"method {method!r} is not GET or POST")
         raw_fields = _field_map(raw_fields)
-        if not raw_fields and payload_field:
+        if not raw_fields and payload_field and payload:
             # A plan that names its payload field but omits the mapping still
             # describes a usable request: the payload is the only value that matters.
             raw_fields = {payload_field: payload}

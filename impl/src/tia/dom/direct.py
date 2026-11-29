@@ -34,6 +34,7 @@ from tia.cap.forms import (
     forms_from_formparse,
     merge_forms,
 )
+from tia.cap.tags import TAG_SLOT
 from tia.cap.trace_view import make_trace_probe
 from tia.dom.trigger import _POST_VAR_RE, StageRecord, TriggerResult, normalize_slice
 from tia.inf.accounts import public_catalog
@@ -201,16 +202,17 @@ async def run_direct(
         }
 
     async def _accept(attempt: DeliveryAttempt, page: dict[str, Any]) -> bool:
+        used_tag = attempt.tag or tag
         verify = await kernel.call(
             "verify_tag",
             {
                 "html": attempt.html,
                 "content_type": attempt.content_type or "text/html",
-                "tag": tag,
+                "tag": used_tag,
                 "payload": attempt.payload,
             },
         )
-        attempt.extra = {"verify": verify, "shape": _shape_of(attempt.payload, tag)}
+        attempt.extra = {"verify": verify, "shape": _shape_of(attempt.payload, used_tag)}
         return bool(verify.get("found") and (verify.get("best") or {}).get("executable"))
 
     delivery = await deliver(
@@ -224,9 +226,9 @@ async def run_direct(
         forms=[form],
         html=body,
         source_text=text,
-        tag=tag,
+        tag="",
         sink=f"{file}:{line}\n{sink_code}",
-        payload=tag,
+        payload=TAG_SLOT,
         hint=_HINT,
         constraints=constraints,
         fallback_fields={item.name: item.value for item in form.fields},

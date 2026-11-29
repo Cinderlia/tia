@@ -144,7 +144,8 @@ async def test_trigger_stage_order_and_verdict(runtime: Any) -> None:
     ]
     assert result.notes["table"] == "comments"
     assert result.notes["inference_source"] == "source_fallback"
-    assert result.notes["tag"] in result.notes["payload"]
+    # The tag identifies one attempt and is never stored with the case.
+    assert "tag" not in result.notes
     # DB writes and acceptance must actually occur
     assert "db_write" in client.calls and "verify_tag" in client.calls and "db_undo" in client.calls
     # All evidence is attached to the case
