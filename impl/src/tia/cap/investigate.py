@@ -20,6 +20,7 @@ MAX_HINTS = 10
 HINT_CHARS = 200
 RESULT_CHARS = 4000
 KEEP_FULL_STEPS = 2
+GRACE_CALLS = 3
 
 SYSTEM = (
     "You are a security testing agent working inside one stage of a pipeline. "
@@ -131,9 +132,7 @@ def _prompt(
     else:
         parts += [
             "",
-            "You have used all of your tool calls. Do not ask for another tool;",
-            "reply now with the submit action and your best answer.",
-            SUBMIT_BIAS,
+            "Deliver the stage result now: reply with the submit action only.",
         ]
     return "\n".join(parts)
 
@@ -164,6 +163,7 @@ async def run_investigation(
     history: list[dict[str, Any]] = []
     hints: list[str] = []
     tool_steps = 0
+    grace_left = GRACE_CALLS
     fixes_left = corrections
     turn = 0
     while turn <= max_steps + corrections:
@@ -199,6 +199,28 @@ async def run_investigation(
                 break
             continue
         if action == "tool" and not usable_tools:
+            name = str(reply.get("tool") or "")
+            raw_args = reply.get("args")
+            grace_args: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
+            if name in tools and grace_left > 0:
+                grace_left -= 1
+                try:
+                    result = await call(name, grace_args)
+                    ok, error, summary = True, "", json.dumps(result, ensure_ascii=False)
+                except ToolCallError as exc:
+                    ok, error, summary = False, str(exc), ""
+                history.append(
+                    {
+                        "step": tool_steps + 1,
+                        "tool": name,
+                        "args": grace_args,
+                        "ok": ok,
+                        "error": error,
+                        "summary": summary[:400],
+                        "result": summary,
+                    }
+                )
+                continue
             history.append(
                 {
                     "kind": "invalid",

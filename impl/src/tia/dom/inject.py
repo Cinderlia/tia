@@ -1148,10 +1148,33 @@ async def _stage_i5_5_constraints(
             "predicate": constraint.get("predicate"),
         }
         if chosen is None:
-            step["error"] = "no injection slice can rewrite this condition"
+            acted = await _satisfy_constraint_by_action(
+                kernel=kernel,
+                case_id=case_id,
+                base_url=base_url,
+                table=c_table,
+                column=c_column,
+                value=c_value,
+                predicate=str(constraint.get("predicate") or ""),
+                read_point=constraint.get("read_point")
+                if isinstance(constraint.get("read_point"), dict)
+                else None,
+                payload_column=str(target.get("column") or ""),
+                tag=tag,
+                notes=notes,
+                index=len(constraint_steps),
+            )
+            step["action"] = acted
             constraint_steps.append(step)
-            stage("I5.5", False, f"CONSTRAINT_UNSATISFIED {c_table}.{c_column}")
-            return "CONSTRAINT_UNSATISFIED"
+            if not acted.get("confirmed"):
+                stage(
+                    "I5.5",
+                    False,
+                    f"CONSTRAINT_UNSATISFIED {c_table}.{c_column}",
+                )
+                return "CONSTRAINT_UNSATISFIED"
+            stage("I5.5", True, f"{c_table}.{c_column} = {c_value} (app action)")
+            continue
         other = get_runtime().store.get_slice(str(chosen.get("write_slice_id") or ""))
         if other is None:
             step["error"] = "the paired write slice disappeared"
@@ -2548,6 +2571,156 @@ async def _prepare_extra_constraints(
             options.append(option)
         candidates[constraint_id] = options
     return constraints, candidates
+
+
+async def _satisfy_constraint_by_action(
+    *,
+    kernel: Kernel,
+    case_id: str,
+    base_url: str,
+    table: str,
+    column: str,
+    value: str,
+    predicate: str,
+    read_point: dict[str, Any] | None,
+    payload_column: str,
+    tag: str,
+    notes: dict[str, Any],
+    index: int,
+) -> dict[str, Any]:
+    """Find the app action that sets ``table.column`` and perform it.
+
+    Used when pairing has no write slice for an I0.5 condition: the condition is
+    still satisfied through the application, never by a direct db_write.
+    """
+    model = LlmClient.from_env()
+    if model is None:
+        return {"error": "no model configured for the constraint action"}
+
+    async def call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        data = await kernel.call(tool, arguments)
+        return data if isinstance(data, dict) else {}
+
+    source_hint = ""
+    if isinstance(read_point, dict) and read_point.get("file"):
+        with contextlib.suppress(ToolCallError):
+            window = await call(
+                "source_read",
+                {
+                    "file": str(read_point.get("file")),
+                    "around": {"line": int(read_point.get("line") or 1), "n": 60},
+                },
+            )
+            source_hint = "\n".join(
+                f"{item.get('n')}: {item.get('text')}" for item in window.get("lines") or []
+            )
+
+    accepted: list[dict[str, Any]] = []
+
+    def _accept_action(reply: dict[str, Any]) -> tuple[bool, str]:
+        location = accept_location(reply, base_url=base_url)
+        if location is None:
+            return False, (
+                "url must be an absolute http(s) address on the target origin; "
+                "method GET or POST; at most 8 scalar params"
+            )
+        params = dict(location.params)
+        params[column] = value
+        accepted.append(
+            {
+                "method": location.method,
+                "url": location.url,
+                "params": params,
+                "account": location.account,
+                "why": location.why,
+            }
+        )
+        return True, ""
+
+    context = "\n".join(
+        [
+            f"site root: {base_url}",
+            f"condition to satisfy: {table}.{column} = {value}",
+            f"predicate: {predicate or '(none)'}",
+            f"the row just written carries the marker {tag} in {payload_column}",
+            source_hint and f"source around the read point:\n{source_hint}" or "",
+            "previous probe evidence:" + json.dumps(notes.get("i6_probe") or {}, ensure_ascii=False)[:2500],
+        ]
+    )
+    result = await run_investigation(
+        model,
+        call,
+        agent="inject",
+        stage=f"I5.5 satisfy {table}.{column}",
+        task=(
+            f"Find the request the application uses to set {table}.{column} to {value!r} "
+            "and submit it. Use the application's own action (form or GET link); "
+            "do not invent a direct SQL endpoint."
+        ),
+        context=context,
+        tools=[
+            "source_read",
+            "source_grep",
+            "db_schema",
+            "db_read",
+            "http_request",
+        ],
+        submit_schema=(
+            '{"method":"GET|POST","url":"http(s) same-origin","params":{"name":"value"},'
+            '"account":"optional label","why":"evidence"}'
+        ),
+        validate=_accept_action,
+        notes=notes,
+    )
+    if result is None:
+        return {"error": "no action was located"}
+
+    method = str(result["method"])
+    url = str(result["url"])
+    params = dict(result["params"])
+    try:
+        if method == "GET":
+            response = await call(
+                "http_request",
+                {"method": "GET", "url": url, "params": params, "capture_html": True},
+            )
+        else:
+            response = await call(
+                "http_request",
+                {
+                    "method": "POST",
+                    "url": url,
+                    "body": urlencode(params),
+                    "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+                    "capture_html": True,
+                },
+            )
+    except ToolCallError as exc:
+        return {"error": f"action request failed: {exc}", "request": result}
+
+    observed = ""
+    with contextlib.suppress(ToolCallError):
+        check = await call(
+            "db_read",
+            {
+                "sql": (
+                    f"SELECT `{column}` AS v FROM `{table}` "
+                    f"WHERE `{payload_column}` LIKE '%{tag}%' LIMIT 1"
+                )
+                if payload_column and tag
+                else f"SELECT `{column}` AS v FROM `{table}` "
+                f"WHERE `{column}` = '{value}' LIMIT 1"
+            },
+        )
+        rows = check.get("rows") or []
+        if rows:
+            observed = str(rows[0].get("v"))
+    return {
+        "confirmed": observed == value,
+        "request": result,
+        "status": response.get("status"),
+        "observed": observed,
+    }
 
 
 async def _stage_i0_5_constraints(

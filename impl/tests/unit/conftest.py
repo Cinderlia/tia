@@ -60,6 +60,18 @@ class ScriptedModel:
                 "action": "submit",
                 "result": {"method": "GET", "params": {}, "why": "scripted test model"},
             }
+        if stage.startswith("I5.5 satisfy"):
+            root = _field(user, "site root:")
+            return {
+                "action": "submit",
+                "result": {
+                    "method": "GET",
+                    "url": root,
+                    "params": {},
+                    "account": "",
+                    "why": "scripted test model performs the app action",
+                },
+            }
         if stage.startswith("I5"):
             handler = re.search(r"^write handler: (\S+) \((\w+)\)", user, re.M)
             assert handler is not None, user
