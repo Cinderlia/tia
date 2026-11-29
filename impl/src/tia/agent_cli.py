@@ -678,26 +678,47 @@ def _run_pipeline(args: argparse.Namespace) -> int:
         if not args.json:
             print(flow_result.report)
         return 0
-    result = asyncio.run(
-        run_pipeline(
-            store,
-            trigger_run_id=run_id,
-            trigger_slices=trigger_slices,
-            write_slices=write_slices,
-            base_url=args.base_url,
-            timeout_sec=args.timeout,
-            max_slices=args.limit,
-            payload_base=args.payload,
-            budget=args.budget,
-            queue_cap=args.cap,
-            url_for=url_for_fn,
-            direct_slices=direct_slices,
-            mode=args.mode,
-            inject_workers=args.inject_workers,
-            trigger_workers=args.trigger_workers,
-            queue_log=args.queue_log,
+    snapshot_path = Path(args.db_snapshot) if args.db_snapshot else None
+    if snapshot_path is not None:
+        from tia.inf.snapshot import restore_pending, snapshot_database
+
+        leftover = restore_pending(get_runtime().settings.db, snapshot_path)
+        if leftover is not None:
+            print(
+                f"[db] WARNING: a previous run did not restore its snapshot "
+                f"({leftover['created_at'] or 'unknown time'}); restored it first: "
+                f"{snapshot_path}",
+                file=sys.stderr,
+            )
+        snapshot_database(get_runtime().settings.db, snapshot_path)
+        print(f"[db] snapshot {snapshot_path}", file=sys.stderr)
+    try:
+        result = asyncio.run(
+            run_pipeline(
+                store,
+                trigger_run_id=run_id,
+                trigger_slices=trigger_slices,
+                write_slices=write_slices,
+                base_url=args.base_url,
+                timeout_sec=args.timeout,
+                max_slices=args.limit,
+                payload_base=args.payload,
+                budget=args.budget,
+                queue_cap=args.cap,
+                url_for=url_for_fn,
+                direct_slices=direct_slices,
+                mode=args.mode,
+                inject_workers=args.inject_workers,
+                trigger_workers=args.trigger_workers,
+                queue_log=args.queue_log,
+            )
         )
-    )
+    finally:
+        if snapshot_path is not None:
+            from tia.inf.snapshot import restore_database
+
+            restore_database(get_runtime().settings.db, snapshot_path)
+            print(f"[db] restored {snapshot_path}", file=sys.stderr)
     for item in result.outcomes:
         print(f"[{item.notes.get('stage', '')}] [{item.slice_id}] {item.verdict}", file=sys.stderr)
     summary = {
