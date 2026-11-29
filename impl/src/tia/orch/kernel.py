@@ -94,6 +94,11 @@ class Kernel:
     tool_errors: list[str] = field(default_factory=list)
     _recorder: ExperienceRecorder | None = None
 
+    def reset_budget(self) -> None:
+        """Give the next phase inside this case its own tool-call allowance."""
+
+        self.used = 0
+
     async def call(
         self,
         tool: str,

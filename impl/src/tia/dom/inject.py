@@ -17,7 +17,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from tia.ad.llm import LlmClient
 from tia.cap.cleanup import (
@@ -34,7 +34,7 @@ from tia.cap.domscan import Document, echo_snapshot, parse
 from tia.cap.entry import entry_field
 from tia.cap.evidence import all_rows, evidence_text, payload_rows
 from tia.cap.extra_constraints import accept_constraints
-from tia.cap.forms import FormField, PageForm, find_form, forms_from_document
+from tia.cap.forms import FormField, PageForm, forms_from_document
 from tia.cap.investigate import prior_facts, run_investigation
 from tia.cap.locks import TableLocks
 from tia.cap.navigation import PageLocation, accept_location
@@ -1069,7 +1069,6 @@ async def _stage_i5_5_constraints(
     target: dict[str, Any],
     tag: str,
     constraint_plan: dict[str, Any] | None,
-    pair_candidates: dict[str, list[dict[str, Any]]] | None,
     notes: dict[str, Any],
     stages: list[StageRecord],
 ) -> str:
@@ -1088,162 +1087,40 @@ async def _stage_i5_5_constraints(
     # ---- I5.5 database constraints: replay the branch conditions trigger found ----
     constraint_steps = notes.setdefault("constraint_steps", [])
     for constraint in (constraint_plan or {}).get("constraints") or []:
+        if not constraint.get("replay_url"):
+            continue
         constraint_id = str(constraint.get("constraint_id") or "")
-        if constraint.get("replay_url"):
-            from tia.dom.constraint_steps import replay as replay_step
+        from tia.dom.constraint_steps import replay as replay_step
 
-            replayed = await replay_step(
-                call,
-                case_id=case_id,
-                step=constraint,
-                payload_column=str(target.get("column") or ""),
-                tag=tag,
-            )
-            step_info: dict[str, Any] = {
-                "constraint_id": constraint_id,
-                "table": constraint.get("table"),
-                "column": constraint.get("column"),
-                "value": constraint.get("value"),
-                "predicate": constraint.get("predicate"),
-                "account": constraint.get("account"),
-                "replay": replayed,
-            }
-            constraint_steps.append(step_info)
-            if not replayed.get("confirmed"):
-                stage(
-                    "I5.5",
-                    False,
-                    f"CONSTRAINT_REPLAY_FAILED {constraint.get('table')}.{constraint.get('column')}",
-                )
-                return "CONSTRAINT_REPLAY_FAILED"
+        replayed = await replay_step(
+            call,
+            case_id=case_id,
+            step=constraint,
+            payload_column=str(target.get("column") or ""),
+            tag=tag,
+        )
+        step_info: dict[str, Any] = {
+            "constraint_id": constraint_id,
+            "table": constraint.get("table"),
+            "column": constraint.get("column"),
+            "value": constraint.get("value"),
+            "predicate": constraint.get("predicate"),
+            "account": constraint.get("account"),
+            "replay": replayed,
+        }
+        constraint_steps.append(step_info)
+        if not replayed.get("confirmed"):
             stage(
                 "I5.5",
-                True,
-                f"{constraint.get('table')}.{constraint.get('column')} = {constraint.get('value')}",
+                False,
+                f"CONSTRAINT_REPLAY_FAILED {constraint.get('table')}.{constraint.get('column')}",
             )
-            continue
-        c_table = str(constraint.get("table") or "")
-        c_column = str(constraint.get("column") or "")
-        c_value = str(constraint.get("value") or "")
-        pair_opts = (pair_candidates or {}).get(constraint_id) or []
-        chosen = pair_opts[0] if pair_opts else None
-        step: dict[str, Any] = {
-            "constraint_id": constraint_id,
-            "table": c_table,
-            "column": c_column,
-            "value": c_value,
-            "predicate": constraint.get("predicate"),
-        }
-        if chosen is None:
-            step["error"] = "no injection slice can rewrite this condition"
-            constraint_steps.append(step)
-            stage("I5.5", False, f"CONSTRAINT_UNSATISFIED {c_table}.{c_column}")
-            return "CONSTRAINT_UNSATISFIED"
-        other = get_runtime().store.get_slice(str(chosen.get("write_slice_id") or ""))
-        if other is None:
-            step["error"] = "the paired write slice disappeared"
-            constraint_steps.append(step)
-            stage("I5.5", False, "CONSTRAINT_REPLAY_FAILED missing slice")
             return "CONSTRAINT_REPLAY_FAILED"
-        other_raw = dict(other["slice"])
-        c_file = str(other_raw.get("sinkFile") or "")
-        c_line = int(other_raw.get("sinkLine") or 0)
-        step["write_slice_id"] = str(chosen.get("write_slice_id"))
-        step["page_url"] = str(chosen.get("page_url") or base_url)
-        try:
-            constraint_window = await call(
-                "source_read", {"file": c_file, "around": {"line": c_line, "n": 40}}
-            )
-            c_text = "\n".join(item["text"] for item in constraint_window.get("lines") or [])
-        except ToolCallError as exc:
-            step["error"] = f"source_read failed: {exc}"
-            constraint_steps.append(step)
-            stage("I5.5", False, f"CONSTRAINT_REPLAY_FAILED {c_table}.{c_column}")
-            return "CONSTRAINT_REPLAY_FAILED"
-        col_params = _column_params(c_text)
-        step["parameter"] = col_params.get(c_column) or c_column
-        try:
-            constraint_page = await call("http_request", {"method": "GET", "url": str(step["page_url"])})
-            c_forms = forms_from_document(
-                parse(str(constraint_page.get("body") or "")), str(step["page_url"])
-            )
-        except ToolCallError as exc:
-            c_forms = []
-            step["page_error"] = str(exc)
-        c_form = find_form(c_forms, str(step["parameter"]), method="post")
-        if c_form is None and c_forms:
-            c_form = c_forms[0]
-        if c_form is None:
-            step["error"] = "no form on the paired write page"
-            constraint_steps.append(step)
-            stage("I5.5", False, f"CONSTRAINT_REPLAY_FAILED {c_table}.{c_column}")
-            return "CONSTRAINT_REPLAY_FAILED"
-        replay_values = {
-            item.name: str(item.value or "tia")
-            for item in c_form.fields
-            if item.type not in {"submit", "button", "checkbox", "radio"}
-        }
-        replay_values[str(step["parameter"])] = c_value
-        step["values"] = dict(replay_values)
-        armed_now = False
-        try:
-            await call(
-                "probe_arm",
-                {
-                    "case_id": case_id,
-                    "targets": [{"file": c_file, "line": c_line}],
-                    "output": f"constraint-{tag}-{constraint_id}.json",
-                },
-            )
-            armed_now = True
-        except ToolCallError:
-            armed_now = False
-        try:
-            replay = await call(
-                "probe_run" if armed_now else "http_request",
-                {
-                    "case_id": case_id,
-                    "url": c_form.action,
-                    "method": "POST",
-                    "body": urlencode(replay_values),
-                    "headers": {"Content-Type": "application/x-www-form-urlencoded"},
-                    "capture_html": True,
-                },
-            )
-        except ToolCallError as exc:
-            replay = {}
-            step["error"] = f"replay failed: {exc}"
-        finally:
-            if armed_now:
-                with contextlib.suppress(ToolCallError):
-                    await call("probe_disarm", {"case_id": case_id})
-        replay_queries = replay.get("queries") or []
-        step["affected"] = sum(int(q.get("affected_rows") or 0) for q in replay_queries)
-        step["probe_hit"] = step["affected"] > 0
-        payload_column = str(target.get("column") or "")
-        value_ok = False
-        if payload_column:
-            with contextlib.suppress(ToolCallError):
-                check = await call(
-                    "db_read",
-                    {
-                        "sql": (
-                            f"SELECT `{c_column}` AS v FROM `{c_table}` "
-                            f"WHERE `{payload_column}` LIKE '%{tag}%' LIMIT 1"
-                        )
-                    },
-                )
-                rows_check = check.get("rows") or []
-                if rows_check:
-                    step["observed"] = rows_check[0].get("v")
-                    value_ok = str(rows_check[0].get("v")) == c_value
-        step["confirmed"] = value_ok
-        constraint_steps.append(step)
-        if not (step.get("probe_hit") or value_ok):
-            stage("I5.5", False, f"CONSTRAINT_REPLAY_FAILED {c_table}.{c_column}")
-            return "CONSTRAINT_REPLAY_FAILED"
-        stage("I5.5", True, f"{c_table}.{c_column} = {c_value}")
-
+        stage(
+            "I5.5",
+            True,
+            f"{constraint.get('table')}.{constraint.get('column')} = {constraint.get('value')}",
+        )
 
     return ""
 
@@ -2463,59 +2340,6 @@ def _params_from_constraint(item: dict[str, str]) -> dict[str, str]:
     return pairs
 
 
-async def _prepare_extra_constraints(
-    store: Any,
-    *,
-    run_id: str,
-    read_slice_id: str,
-    base_url: str,
-    items: list[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
-    """Ask pairing for a write slice per I0.5 condition, as I1 does for trigger's."""
-    from tia.dom.pairing_agent import respond as respond_pairing
-
-    constraints: list[dict[str, Any]] = []
-    candidates: dict[str, list[dict[str, Any]]] = {}
-    for index, item in enumerate(items[:3], start=1):
-        table = str(item.get("table") or "")
-        column = str(item.get("column") or "")
-        wanted = str(item.get("wanted") or item.get("value") or "")
-        if not table or not column:
-            continue
-        constraint_id = f"i0.5-{index}"
-        constraints.append(
-            {
-                "constraint_id": constraint_id,
-                "table": table,
-                "column": column,
-                "value": wanted,
-                "predicate": item.get("constraint") or "",
-                "source": "i0.5",
-            }
-        )
-        if not run_id:
-            continue
-        request_id = store.add_pair_request(
-            run_id=run_id,
-            read_slice_id=read_slice_id,
-            kind="constraint",
-            table=table,
-            column=column,
-            op="set",
-            value=wanted,
-            direction="constraint",
-        )
-        await respond_pairing(store, run_id)
-        row = store.get_pair_request(request_id) or {}
-        options: list[dict[str, Any]] = []
-        for candidate in row.get("candidates") or []:
-            option = dict(candidate)
-            option["page_url"] = base_url
-            options.append(option)
-        candidates[constraint_id] = options
-    return constraints, candidates
-
-
 async def _stage_i0_6_write_point(
     *,
     kernel: Kernel,
@@ -2607,6 +2431,114 @@ async def _stage_i0_6_write_point(
     return accepted[-1] if found is not None and accepted else None
 
 
+async def _stage_i3_constraint(
+    *,
+    kernel: Kernel,
+    base_url: str,
+    table: str,
+    column: str,
+    value: str,
+    parameter: str,
+    forms: list[_Form],
+    sink_file: str,
+    sink_line: int,
+    text: str,
+    accounts: list[dict[str, Any]],
+    feedback: str,
+    notes: dict[str, Any],
+    stages: list[StageRecord],
+) -> dict[str, Any] | None:
+    """I3 for a constraint: the model delivers the request that sets the column."""
+
+    model = LlmClient.from_env()
+    if model is None:
+        stages.append(StageRecord("I3", False, "no model configured for I3 constraint"))
+        return None
+    accepted: list[dict[str, Any]] = []
+
+    def validate(reply: dict[str, Any]) -> tuple[bool, str]:
+        method = str(reply.get("method") or "POST").upper()
+        if method not in ("GET", "POST"):
+            return False, "method must be GET or POST"
+        url = str(reply.get("url") or "")
+        split_url = urlsplit(url)
+        base = urlsplit(base_url)
+        if split_url.scheme not in ("http", "https") or not split_url.netloc:
+            return False, "url must be an absolute http(s) address"
+        if (split_url.scheme, split_url.netloc) != (base.scheme, base.netloc):
+            return False, "the url must stay on the target origin"
+        raw = reply.get("values")
+        raw_values: dict[Any, Any] = raw if isinstance(raw, dict) else {}
+        accepted.append(
+            {
+                "method": method,
+                "url": url,
+                "values": {
+                    str(key): str(item)
+                    for key, item in raw_values.items()
+                    if item is not None
+                },
+                "account": str(reply.get("account") or ""),
+                "why": str(reply.get("why") or ""),
+            }
+        )
+        return True, ""
+
+    form_lines: list[str] = []
+    for form in forms[:5]:
+        fields = getattr(form, "fields", {})
+        if isinstance(fields, dict):
+            mapping = {str(key): str(item) for key, item in fields.items()}
+        else:
+            mapping = {
+                str(getattr(field, "name", "")): str(getattr(field, "value", ""))
+                for field in fields or []
+            }
+        form_lines.append(
+            f"{form.action} ({form.method}) fields: "
+            + json.dumps(mapping, ensure_ascii=False)
+        )
+    await run_investigation(
+        model,
+        kernel.call,
+        agent="inject",
+        stage="I3 constraint value",
+        task=(
+            f"Deliver the request that makes the application set {table}.{column} to "
+            f"{value!r}. The column is written by the code at {sink_file}:{sink_line}. "
+            "Use the page that legally reaches that write point, its form action, the "
+            "session/account it needs, and the parameter names the source uses. The "
+            "framework puts the wanted value into the column's parameter before sending, "
+            "so just deliver the request."
+        ),
+        context=chr(10).join(
+            part
+            for part in (
+                f"site root: {base_url}",
+                f"sink: {sink_file}:{sink_line}",
+                f"column to set: {table}.{column} = {value!r}",
+                f"parameter the source uses for it: {parameter}",
+                f"pages and forms already found: {json.dumps(form_lines, ensure_ascii=False)}",
+                f"accounts: {json.dumps(accounts, ensure_ascii=False)}",
+                f"feedback from the last attempt: {feedback}" if feedback else "",
+                "source around the write point:",
+                text[:3000],
+            )
+            if part
+        ),
+        tools=["source_read", "source_grep", "form_parse", "http_request", "includer_trace"],
+        submit_schema=(
+            '{"method": "POST|GET", "url": "http://host/path.php", '
+            '"values": {"<field>": "<value>"}, "account": "<label or empty>", '
+            '"why": "<what in the source shows this request sets the column>"}'
+        ),
+        validate=validate,
+        notes=notes,
+        prior=prior_facts(notes, db=True),
+    )
+    return accepted[-1] if accepted else None
+
+
 async def _apply_constraint_via_entry(
     *,
     kernel: Kernel,
@@ -2619,8 +2551,9 @@ async def _apply_constraint_via_entry(
     notes: dict[str, Any],
     stages: list[StageRecord],
     accounts: list[dict[str, Any]],
+    write_slice: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """I0.6 → I1 → I2: satisfy one condition through the app's own entry."""
+    """I1 -> I2 -> I3: satisfy one condition through the app's own entry."""
 
     def stage(name: str, ok: bool, note: str) -> None:
         stages.append(StageRecord(stage=name, ok=ok, note=note))
@@ -2634,35 +2567,51 @@ async def _apply_constraint_via_entry(
         "column": column,
         "value": value,
     }
-    point = await _stage_i0_6_write_point(
-        kernel=kernel,
-        constraint=constraint,
-        read_point=read_point,
-        accounts=accounts,
-        notes=notes,
-    )
-    if point is None:
-        stage("I0.6", False, f"CONSTRAINT_UNSATISFIED no write point for {table}.{column}")
-        info["error"] = "no write point was located"
-        return {"ok": False, "info": info}
+    point: dict[str, Any]
+    if write_slice is not None:
+        point = {
+            "file": str(write_slice.get("sinkFile") or ""),
+            "line": int(write_slice.get("sinkLine") or 0),
+        }
+        info["write_slice_id"] = str(write_slice.get("slice_id") or "")
+        stage("I1", True, f"pairing gave {point['file']}:{point['line']} for {table}.{column}")
+        synthetic = dict(write_slice)
+        synthetic.setdefault("origin", "constraint")
+    else:
+        found_point = await _stage_i0_6_write_point(
+            kernel=kernel,
+            constraint=constraint,
+            read_point=read_point,
+            accounts=accounts,
+            notes=notes,
+        )
+        if found_point is None:
+            stage("I0.6", False, f"CONSTRAINT_UNSATISFIED no write point for {table}.{column}")
+            info["error"] = "no write point was located"
+            return {"ok": False, "info": info}
+        point = found_point
+        stage("I0.6", True, f"{point['file']}:{point['line']} writes {table}.{column}")
+        synthetic = {
+            "sinkFile": point["file"],
+            "sinkLine": point["line"],
+            "kind": "SqlWrite",
+            "nodes": [{"file": point["file"], "line": point["line"]}],
+            "params": [],
+            "origin": "constraint",
+        }
     info["write_point"] = point
-    stage("I0.6", True, f"{point['file']}:{point['line']} writes {table}.{column}")
+    if not point["file"] or not point["line"]:
+        info["error"] = "the write point is incomplete"
+        return {"ok": False, "info": info}
 
-    synthetic = {
-        "sinkFile": point["file"],
-        "sinkLine": point["line"],
-        "kind": "SqlWrite",
-        "nodes": [{"file": point["file"], "line": point["line"]}],
-        "params": [],
-        "origin": "constraint",
-    }
+    params = [str(item) for item in synthetic.get("params") or []]
     _, _, i1_verdict, text, _ = await _stage_i1_write_path(
         kernel=kernel,
         raw_slice=synthetic,
         sink="update",
         sink_file=point["file"],
         sink_line=point["line"],
-        params=[],
+        params=params,
         pair_hints=[],
         stages=stages,
         notes=notes,
@@ -2679,7 +2628,7 @@ async def _apply_constraint_via_entry(
         sink_line=point["line"],
         raw_slice=synthetic,
         text=text,
-        params=[],
+        params=params,
         verify_url=None,
         notes=notes,
         stages=stages,
@@ -2689,48 +2638,52 @@ async def _apply_constraint_via_entry(
         info["error"] = f"I2 {i2_verdict or 'no form'}"
         return {"ok": False, "info": info}
 
-    parameter = column_params.get(column) or column
-    form = forms[0]
-    values: dict[str, str] = {}
-    field_map = getattr(form, "fields", None)
-    skip = {"submit", "button", "checkbox", "radio"}
-    if isinstance(field_map, dict):
-        kinds = getattr(form, "types", {}) or {}
-        for name, default in field_map.items():
-            if kinds.get(name, "") not in skip:
-                values[str(name)] = str(default or "")
-    else:
-        for item in field_map or []:
-            name = str(getattr(item, "name", ""))
-            if name and getattr(item, "type", "") not in skip:
-                values[name] = str(getattr(item, "value", "") or "")
-    values[parameter] = value
-    info["values"] = values
-    info["action"] = form.action
-    info["parameter"] = parameter
-    info["fields"] = sorted(values)
-
+    parameter = column_params.get(column) or (params[0] if len(params) == 1 else column)
     payload_column = str(target.get("column") or "")
-    for account in accounts or [{"label": ""}]:
-        label = str(account.get("label") or "")
+    feedback = ""
+    for _attempt in range(3):
+        plan = await _stage_i3_constraint(
+            kernel=kernel,
+            base_url=base_url,
+            table=table,
+            column=column,
+            value=value,
+            parameter=parameter,
+            forms=forms,
+            sink_file=point["file"],
+            sink_line=point["line"],
+            text=text,
+            accounts=accounts,
+            feedback=feedback,
+            notes=notes,
+            stages=stages,
+        )
+        if plan is None:
+            break
+        values = dict(plan["values"])
+        values[parameter] = value
+        info["values"] = dict(values)
+        info["action"] = plan["url"]
+        info["parameter"] = parameter
+        info["fields"] = sorted(values)
+        request: dict[str, Any] = {"method": plan["method"], "url": plan["url"]}
+        if plan["method"] == "POST":
+            request["body"] = urlencode(values)
+            request["headers"] = {"Content-Type": "application/x-www-form-urlencoded"}
+        else:
+            request["params"] = values
+        request["capture_html"] = True
+        if plan["account"]:
+            request["account_label"] = str(plan["account"])
         try:
-            response = await kernel.call(
-                "http_request",
-                {
-                    "method": "POST",
-                    "url": form.action,
-                    "body": urlencode(values),
-                    "headers": {"Content-Type": "application/x-www-form-urlencoded"},
-                    "capture_html": True,
-                    "account_label": label,
-                },
-            )
+            response = await kernel.call("http_request", request)
         except ToolCallError as exc:
             info["error"] = f"action request failed: {exc}"
+            feedback = f"the request failed: {exc}"
             continue
         response = response if isinstance(response, dict) else {}
         info["status"] = response.get("status")
-        info["account"] = label
+        info["account"] = plan["account"]
         observed = ""
         with contextlib.suppress(ToolCallError):
             check = await kernel.call(
@@ -2752,10 +2705,10 @@ async def _apply_constraint_via_entry(
         info["observed"] = observed
         if observed == value:
             info["entry"] = {
-                "method": "POST",
-                "url": form.action,
+                "method": plan["method"],
+                "url": plan["url"],
                 "fields": sorted(values),
-                "account": label,
+                "account": plan["account"],
             }
             info["path"] = {
                 "entry": info["entry"],
@@ -2771,10 +2724,14 @@ async def _apply_constraint_via_entry(
                 "table": table,
                 "column": column,
             }
-            stage("I0.6", True, f"{table}.{column} = {value} through {form.action}")
+            stage("I3", True, f"{table}.{column} = {value} through {plan['url']}")
             return {"ok": True, "info": info}
-    stage("I0.6", False, f"CONSTRAINT_UNSATISFIED {table}.{column}")
-    info["error"] = "the action did not set the column"
+        feedback = (
+            f"the request returned status {info.get('status')}, but a db read on the row "
+            f"carrying the tag still shows {column}={observed!r}"
+        )
+    stage("I1", False, f"CONSTRAINT_UNSATISFIED {table}.{column}")
+    info["error"] = info.get("error") or "the action did not set the column"
     return {"ok": False, "info": info}
 
 
@@ -3185,7 +3142,6 @@ async def _run_inject(
         target=target,
         tag=tag,
         constraint_plan=constraint_plan,
-        pair_candidates=pair_candidates,
         notes=notes,
         stages=stages,
     )
@@ -3221,6 +3177,8 @@ async def _run_inject(
     _stage_trace(notes, "I6", f"tag_in_db={notes.get('tag_in_db')} tag_in_page={notes.get('tag_in_page')} executable={notes.get('executable')}", verdict)
 
     # ---- I0.5 extra constraints: the row is stored but the page filters it ----
+    kernel.reset_budget()
+    notes["i0_5_budget_reset"] = True
     rounds = 0
     while verdict == "WRITTEN_NOT_VISIBLE" and rounds < 3:
         rounds += 1
@@ -3247,24 +3205,46 @@ async def _run_inject(
             else:
                 sql_items.append(item)
         if sql_items:
+            from tia.dom.pairing_agent import respond as respond_pairing
             from tia.inf.runtime import get_runtime
 
             notes.setdefault("i0_5_sql_constraints", []).extend(sql_items)
-            extra_plan, extra_candidates = await _prepare_extra_constraints(
-                get_runtime().store,
-                run_id=str(notes.get("run_id") or ""),
-                read_slice_id=str(notes.get("read_slice_id") or ""),
-                base_url=base_url,
-                items=sql_items,
-            )
             store = get_runtime().store
             run_id = str(notes.get("run_id") or "")
+            read_slice_id = str(notes.get("read_slice_id") or "")
             accounts = public_catalog(get_runtime().settings.accounts_path)
             unresolved = ""
-            for constraint in list(extra_plan):
-                constraint_id = str(constraint.get("constraint_id") or "")
-                if extra_candidates.get(constraint_id):
-                    continue
+            for index, item in enumerate(sql_items[:3], start=1):
+                constraint: dict[str, Any] = {
+                    "constraint_id": f"i0.5-{index}",
+                    "table": str(item.get("table") or ""),
+                    "column": str(item.get("column") or ""),
+                    "value": str(item.get("wanted") or item.get("value") or ""),
+                    "predicate": str(item.get("constraint") or ""),
+                    "read_point": item.get("read_point")
+                    if isinstance(item.get("read_point"), dict)
+                    else None,
+                }
+                write_slice = None
+                if run_id and read_slice_id:
+                    request_id = store.add_pair_request(
+                        run_id=run_id,
+                        read_slice_id=read_slice_id,
+                        kind="constraint",
+                        table=constraint["table"],
+                        column=constraint["column"],
+                        op="set",
+                        value=constraint["value"],
+                        direction="constraint",
+                    )
+                    await respond_pairing(store, run_id)
+                    row = store.get_pair_request(request_id) or {}
+                    for candidate in row.get("candidates") or []:
+                        other = store.get_slice(str(candidate.get("write_slice_id") or ""))
+                        if other is not None:
+                            write_slice = dict(other["slice"])
+                            write_slice["slice_id"] = str(other.get("id") or "")
+                            break
                 applied = await _apply_constraint_via_entry(
                     kernel=kernel,
                     case_id=result.case_id,
@@ -3278,18 +3258,18 @@ async def _run_inject(
                     notes=notes,
                     stages=stages,
                     accounts=accounts,
+                    write_slice=write_slice,
                 )
                 info = dict(applied.get("info") or {})
                 notes.setdefault("constraint_steps", []).append(info)
                 if not applied.get("ok"):
                     unresolved = f"{constraint.get('table')}.{constraint.get('column')}"
                     break
-                extra_plan.remove(constraint)
                 point = dict(info.get("write_point") or {})
                 if run_id and point.get("file"):
                     path = dict(info.get("path") or {})
                     synthetic = {
-                        "slice_id": f"cs-{tag}-{constraint_id}".replace(".", "_"),
+                        "slice_id": f"cs-{tag}-{constraint['constraint_id']}".replace(".", "_"),
                         "sinkFile": str(point.get("file") or ""),
                         "sinkLine": int(point.get("line") or 0),
                         "kind": "SqlWrite",
@@ -3322,29 +3302,8 @@ async def _run_inject(
             _stage_trace(
                 notes,
                 "I0.5",
-                f"{len(extra_plan)} sql constraints merged into I5.5",
+                f"{len(sql_items)} sql constraints satisfied through the app entry",
             )
-            merged_plan = {
-                "constraints": list((constraint_plan or {}).get("constraints") or [])
-                + extra_plan,
-            }
-            merged_candidates = dict(pair_candidates or {})
-            merged_candidates.update(extra_candidates)
-            sql_failure = await _stage_i5_5_constraints(
-                kernel=kernel,
-                case_id=result.case_id,
-                base_url=base_url,
-                target=target,
-                tag=tag,
-                constraint_plan=merged_plan,
-                pair_candidates=merged_candidates,
-                notes=notes,
-                stages=stages,
-            )
-            _stage_trace(notes, "I5.5", "extra constraints applied", sql_failure)
-            if sql_failure:
-                verdict = sql_failure
-                break
         if not request_params and not sql_items:
             break
         merged_values = dict(verify_values or {})

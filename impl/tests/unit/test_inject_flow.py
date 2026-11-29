@@ -258,52 +258,19 @@ def _constraint_plan() -> dict[str, Any]:
     }
 
 
-async def test_inject_replays_database_constraint(runtime: Any) -> None:
-    from tia.inf.runtime import get_runtime
+async def test_inject_leaves_a_constraint_without_its_own_replay_to_i0_5(runtime: Any) -> None:
+    """I5.5 only replays what carries a replay_url; other conditions belong to I0.5."""
 
-    store = get_runtime().store
-    ids = store.seed_slices(
-        "pair-run",
-        [
-            {
-                "kind": "Xss",
-                "sinkFile": "posts.php",
-                "sinkLine": 40,
-                "sinkCode": "update posts set status=:status where id=:id",
-                "params": ["status"],
-            }
-        ],
-        order_mode="second",
-    )
-    client = ConstraintClient()
+    client = FakeInjectClient()
     result = await run_inject(
         _slice(),
         base_url="http://127.0.0.1/xvwa/",
         client=client,
         constraint_plan=_constraint_plan(),
-        pair_candidates={
-            "dc-1": [{"write_slice_id": ids[0], "page_url": "http://127.0.0.1/xvwa/posts.php", "score": 80}]
-        },
     )
 
     assert result.verdict == "EXECUTABLE"
-    steps = result.notes["constraint_steps"]
-    assert len(steps) == 1
-    assert steps[0]["constraint_id"] == "dc-1"
-    assert steps[0]["confirmed"] is True
-
-
-async def test_inject_reports_unsatisfied_constraint(runtime: Any) -> None:
-    result = await run_inject(
-        _slice(),
-        base_url="http://127.0.0.1/xvwa/",
-        client=ConstraintClient(),
-        constraint_plan=_constraint_plan(),
-        pair_candidates={"dc-1": []},
-    )
-
-    assert result.verdict == "CONSTRAINT_UNSATISFIED"
-    assert result.notes["constraint_steps"][0]["constraint_id"] == "dc-1"
+    assert not result.notes.get("constraint_steps")
 
 
 class SqlReadClient(FakeInjectClient):
