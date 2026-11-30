@@ -1911,8 +1911,6 @@ async def _stage_i5_deliver(
     delivery: Delivery | None = None
     if not skip_delivery:
         attempts: list[DeliveryAttempt] = []
-        hits: set[tuple[Any, ...]] = set()
-        seen: set[tuple[Any, ...]] = set()
         last_page: dict[str, Any] = {}
         catalog_accounts = public_catalog(get_runtime().settings.accounts_path)
 
@@ -1938,6 +1936,8 @@ async def _stage_i5_deliver(
             url = str(reply.get("url") or form.action)
             query_raw = reply.get("query")
             params_raw = reply.get("params")
+            if params_raw is None:
+                params_raw = reply.get("values")
             if query_raw is not None and not isinstance(query_raw, dict):
                 return None
             if params_raw is not None and not isinstance(params_raw, dict):
@@ -1969,22 +1969,14 @@ async def _stage_i5_deliver(
             for name, default in form.fields.items():
                 if default and name != field_name:
                     params.setdefault(str(name), str(default))
-            # The payload is the framework's material: whatever the model sent
-            # for the carrier field, the tag-bearing payload replaces it.  The
-            # carrier lives on the side the model declared for it.
-            if field_name in query:
-                query[field_name] = payload
-            else:
-                params[field_name] = payload
-            fingerprint = _fingerprint(method, url, query, params, account)
-            if fingerprint in seen:
+            # The payload is the framework's material; the request must carry it
+            # somewhere, but where is the model's decision.
+            if not any(payload in str(item) for item in [*query.values(), *params.values()]):
                 return {
                     "accepted": False,
-                    "status": last_page.get("status"),
-                    "probe_hit": bool(last_page.get("probe_hit")),
                     "error": (
-                        "you already sent exactly this request; the page gave the "
-                        "same answer, change what you send or which account sends it"
+                        "the payload is missing from the request values; put the "
+                        "payload into the field the application reads"
                     ),
                 }
             if len(attempts) >= WRITE_ATTEMPTS:
@@ -1992,7 +1984,6 @@ async def _stage_i5_deliver(
                     "accepted": False,
                     "error": f"the write attempt budget ({WRITE_ATTEMPTS} sends) is spent",
                 }
-            seen.add(fingerprint)
             # Roll the tag for this one request and put it where the marker is.
             attempt_tag = roll_tag()
             tagged = {
@@ -2027,8 +2018,7 @@ async def _stage_i5_deliver(
                 {"status": attempt.status, "probe_hit": attempt.probe_hit}
             )
             ok = int(attempt.status or 0) < 400 and (not armed or attempt.probe_hit)
-            if ok:
-                hits.add(fingerprint)
+            notes.setdefault("write_sends", []).append({"tag": attempt_tag, "ok": ok, "probe_hit": attempt.probe_hit})
             raw = page.get("raw") or {}
             queries = [item for item in raw.get("queries") or [] if isinstance(item, dict)]
             write_sql = [
@@ -2069,21 +2059,13 @@ async def _stage_i5_deliver(
             if parsed is None:
                 return False, "query and params must be objects of name: value"
             method, url, query, params, account = parsed
-            if field_name in query:
-                query[field_name] = payload
-            else:
-                params[field_name] = payload
-            if _fingerprint(method, url, query, params, account) not in hits:
-                return False, (
-                    "that request has not reached the write point yet; call "
-                    "send_write_request and read the result before submitting"
-                )
             submitted_plan.append((method, url, query, params, account))
             return True, ""
 
         i5_context = [
             f"write handler: {form.action} ({entry_method})",
             f"payload goes through field: {field_name}",
+            f"payload to send (keep its marker): {payload}",
             f"page the form came from: {str(notes.get('entry_url') or base_url)}",
             "candidate fields: " + ", ".join(sorted(form.fields)),
             "page fields and their empty values: "
@@ -2139,6 +2121,35 @@ async def _stage_i5_deliver(
         )
         if submitted_plan:
             method, url, query, params, account = submitted_plan[-1]
+            submitted_tag = roll_tag()
+            submitted_values = {
+                str(key): attach_tag(str(value), submitted_tag)
+                for key, value in params.items()
+            }
+            submitted_query = {
+                str(key): attach_tag(str(value), submitted_tag)
+                for key, value in query.items()
+            }
+            notes.setdefault("attempt_tags", []).append(submitted_tag)
+            page = await _send(method, submitted_values, {}, account, url, query=submitted_query)
+            attempt = DeliveryAttempt(
+                round=len(attempts),
+                method=method,
+                url=url,
+                values=submitted_values,
+                payload=attach_tag(payload, submitted_tag),
+                plan_source="submit",
+                account=account,
+                tag=submitted_tag,
+                status=page.get("status"),
+                content_type=str(page.get("content_type") or "text/html"),
+                html=str(page.get("body") or ""),
+                probe_hit=bool(page.get("probe_hit")),
+            )
+            attempt.extra["raw"] = page.get("raw") or {}
+            attempt.extra["query"] = submitted_query
+            attempts.append(attempt)
+            params = submitted_values
             full_url = url
             if query:
                 joiner = "&" if "?" in url else "?"
@@ -2900,8 +2911,8 @@ async def _apply_constraint_via_entry(
             prior="",
         )
         info["entry_page"] = page_url
-        if i2_verdict or not forms:
-            info["error"] = f"I2 {i2_verdict or 'no form'}"
+        if i2_verdict:
+            info["error"] = f"I2 {i2_verdict}"
             return {"ok": False, "info": info}
 
         parameter = column_params.get(column) or (

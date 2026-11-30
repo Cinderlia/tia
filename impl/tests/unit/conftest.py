@@ -152,6 +152,12 @@ class ScriptedModel:
             url, method = handler.group(1), handler.group(2)
             fields = re.search(r"^page fields and their empty values: (\{.*\})$", user, re.M)
             values = json.loads(fields.group(1)) if fields else {}
+            carrier = re.search(r"^payload goes through field: (\w+)", user, re.M)
+            payload_line = re.search(r"^payload to send \(keep its marker\): (.*)$", user, re.M)
+            if carrier:
+                values[carrier.group(1)] = (
+                    payload_line.group(1) if payload_line else "tia-tag-slot"
+                )
             key = (url, method)
             if key not in self.sent:
                 self.sent.add(key)
