@@ -3376,10 +3376,17 @@ async def _stage_i0_5_constraints(
         probe_queries=(notes.get("i6_probe") or {}).get("queries") or [],
         tag=str(notes.get("attempt_tag") or ""),
     )
-    slice_text = json.dumps(notes.get("read_slice") or {}, ensure_ascii=False)
+    read_slice = notes.get("read_slice") or {}
+    slice_text = json.dumps(
+        {
+            key: read_slice.get(key)
+            for key in ("kind", "chain", "sinkFile", "sinkLine", "sinkCode", "params")
+            if read_slice.get(key) not in (None, "", [], {})
+        },
+        ensure_ascii=False,
+    )
     context_parts = [
         f"sink: {sink_file}:{sink_line}",
-        "trigger read SQL: " + (str(notes.get("read_sql") or "") or "(none)"),
         "trigger read slice: " + slice_text,
         "raw probe output of both runs:" + chr(10) + evidence,
     ]
@@ -4018,6 +4025,8 @@ async def run_inject(
             verify_entry=verify_entry,
             verify_values=verify_values,
             payload_constraints=payload_constraints,
+            read_sql=read_sql,
+            read_trace=read_trace,
             read_slice=read_slice,
             slice_id=slice_id,
             learning=learning,
