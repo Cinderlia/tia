@@ -3405,7 +3405,7 @@ async def _run_inject(
                     else None,
                     "sql": str(item.get("sql") or ""),
                 }
-                write_slice = None
+                write_candidates: list[dict[str, Any]] = []
                 if run_id and read_slice_id:
                     request_id = store.add_pair_request(
                         run_id=run_id,
@@ -3419,28 +3419,40 @@ async def _run_inject(
                     )
                     await respond_pairing(store, run_id)
                     row = store.get_pair_request(request_id) or {}
-                    for candidate in row.get("candidates") or []:
+                    for candidate in (row.get("candidates") or [])[:3]:
                         other = store.get_slice(str(candidate.get("write_slice_id") or ""))
                         if other is not None:
-                            write_slice = dict(other["slice"])
-                            write_slice["slice_id"] = str(other.get("id") or "")
-                            break
-                applied = await _apply_constraint_via_entry(
-                    kernel=kernel,
-                    case_id=result.case_id,
-                    base_url=base_url,
-                    constraint=constraint,
-                    read_point=constraint.get("read_point")
-                    if isinstance(constraint.get("read_point"), dict)
-                    else None,
-                    target=target,
-                    tag=tag,
-                    notes=notes,
-                    stages=stages,
-                    accounts=accounts,
-                    write_slice=write_slice,
-                )
+                            chosen = dict(other["slice"])
+                            chosen["slice_id"] = str(other.get("id") or "")
+                            write_candidates.append(chosen)
+                applied: dict[str, Any] = {"ok": False, "info": {}}
+                tried: list[str] = []
+                attempt_slices: list[dict[str, Any] | None] = list(write_candidates) or [None]
+                for write_slice in attempt_slices:
+                    applied = await _apply_constraint_via_entry(
+                        kernel=kernel,
+                        case_id=result.case_id,
+                        base_url=base_url,
+                        constraint=constraint,
+                        read_point=constraint.get("read_point")
+                        if isinstance(constraint.get("read_point"), dict)
+                        else None,
+                        target=target,
+                        tag=tag,
+                        notes=notes,
+                        stages=stages,
+                        accounts=accounts,
+                        write_slice=write_slice,
+                    )
+                    tried.append(
+                        "static"
+                        if write_slice is None
+                        else str(write_slice.get("slice_id") or "")
+                    )
+                    if applied.get("ok"):
+                        break
                 info = dict(applied.get("info") or {})
+                info["tried_write_slices"] = tried
                 notes.setdefault("constraint_steps", []).append(info)
                 if not applied.get("ok"):
                     unresolved = f"{constraint.get('table')}.{constraint.get('column')}"

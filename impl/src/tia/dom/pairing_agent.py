@@ -21,7 +21,9 @@ Stages: R0 load → R1 static extract → R2 model (source window / optional LLM
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -176,6 +178,54 @@ def _ops_from_payload(items: Any) -> list[DbOp]:
     return ops
 
 
+def _assigned_values(op: DbOp, column: str) -> list[str]:
+    """The right-hand sides a write operation assigns to *column*."""
+
+    sql = op.sql or ""
+    lowered = sql.lower()
+    name = column.strip().lower()
+    if not sql or not name:
+        return []
+    values: list[str] = []
+    pattern = re.compile(rf"\b{re.escape(name)}\b\s*=\s*([^,)]+)", re.IGNORECASE)
+    for match in pattern.finditer(lowered):
+        values.append(match.group(1).strip())
+    insert = re.search(
+        r"insert\s+into\s+[`\"]?\w+[`\"]?\s*\(([^)]*)\)\s*values\s*\(([^)]*)\)",
+        lowered,
+    )
+    if insert:
+        names = [item.strip().strip("`\"") for item in insert.group(1).split(",")]
+        parts = [item.strip() for item in insert.group(2).split(",")]
+        if name in names and len(parts) >= len(names):
+            values.append(parts[names.index(name)])
+    return values
+
+
+def _constraint_fit(op: DbOp, column: str, wanted: str) -> tuple[int, str]:
+    """How well a write operation can leave *column* at *wanted*."""
+
+    wanted_text = wanted.strip().strip("'\"")
+    best = 0
+    reason = ""
+    for value in _assigned_values(op, column):
+        literal = value.startswith(("'", '"')) or value[:1].isdigit()
+        if literal:
+            text = value.strip().strip("'\"")
+            if wanted_text and text == wanted_text:
+                if best < 30:
+                    best, reason = 30, f"hardcodes {column}={text}"
+            elif wanted_text:
+                best, reason = -60, f"hardcodes {column}={text}, not {wanted_text}"
+        elif (
+            value
+            and any(token in value for token in ("$", "?", ":", "("))
+            and best < 25
+        ):
+            best, reason = 25, f"computes {column} from input"
+    return best, reason
+
+
 def _pair_candidates(
     store: Any,
     request: dict[str, Any],
@@ -213,6 +263,19 @@ def _pair_candidates(
         reasons = [f"write slice reaches {entry.file}:{entry.line}"]
         if column:
             reasons.append(f"column {column}")
+        if str(request.get("kind") or "") == "constraint" and column:
+            wanted = request.get("value")
+            if isinstance(wanted, str):
+                with contextlib.suppress(ValueError):
+                    wanted = json.loads(wanted)
+            delta, why = 0, ""
+            for op in columns:
+                fit, fit_reason = _constraint_fit(op, column, str(wanted or ""))
+                if abs(fit) > abs(delta) or (fit > 0 and fit == delta and not why):
+                    delta, why = fit, fit_reason
+            score += delta
+            if why:
+                reasons.append(why)
         candidates.append(
             {
                 "write_slice_id": entry.slice_id,

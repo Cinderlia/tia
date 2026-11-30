@@ -9,6 +9,8 @@ and trace tools unchanged.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from http.cookies import SimpleCookie
+from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 import httpx
@@ -109,7 +111,29 @@ def login(
             follow_redirects=False,
             headers={"User-Agent": "tia-agent/0.1"},
         ) as client:
+            jar: dict[str, str] = {}
+
+            def _merge(source: Any) -> None:
+                if source is None:
+                    return
+                for cookie_name, cookie_value in dict(source).items():
+                    jar[cookie_name] = cookie_value
+
+            def _collect(response: Any) -> None:
+                # Every cookie the login stage handed out, whatever its path or
+                # domain: the probe and the agents replay plain cookie pairs.
+                _merge(getattr(response, "cookies", None))
+                _merge(getattr(client, "cookies", None))
+                headers = getattr(response, "headers", None) or {}
+                raw = headers.get_all("set-cookie") if hasattr(headers, "get_all") else []
+                for header in raw or []:
+                    parsed = SimpleCookie()
+                    parsed.load(header)
+                    for cookie_name, morsel in parsed.items():
+                        jar[cookie_name] = morsel.value
+
             page = client.get(account.login_url)
+            _collect(page)
             hops = 0
             while page.is_redirect and hops < max_redirects:
                 location = page.headers.get("location", "")
@@ -118,6 +142,7 @@ def login(
                 target = urljoin(str(page.url), location)
                 hops += 1
                 page = client.get(target)
+                _collect(page)
                 if target == account.login_url:
                     break
             if page.status_code >= 400:
@@ -136,7 +161,8 @@ def login(
                 data=None if method == "GET" else values,
                 params=values if method == "GET" else None,
             )
-            cookies = {name: value for name, value in client.cookies.items()}
+            _collect(response)
+            cookies = dict(jar)
             hops = 0
             left_login_page = False
             while response.is_redirect and hops < max_redirects:
@@ -145,6 +171,7 @@ def login(
                 left_login_page = left_login_page or not _same_page(target, account.login_url)
                 try:
                     response = client.get(target, timeout=min(timeout, _LANDING_TIMEOUT))
+                    _collect(response)
                 except httpx.TimeoutException:
                     if left_login_page and cookies:
                         return LoginResult(
@@ -157,6 +184,7 @@ def login(
                             list(values),
                         )
                     raise
+                _collect(response)
                 hops += 1
             url = str(response.url)
             if response.status_code >= 400:
