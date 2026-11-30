@@ -1914,6 +1914,17 @@ async def _stage_i5_deliver(
         )
         notes.setdefault("attempt_tags", []).append(attempt_tag)
         response = evidence.get("response") or {}
+        writes = [q for q in (evidence.get("queries") or []) if q.get("write")]
+        if writes:
+            notes["payload_write_sql"] = [
+                {
+                    "sql": q.get("sql"),
+                    "last_insert_id": q.get("last_insert_id"),
+                    "affected_rows": q.get("affected_rows"),
+                    "write": q.get("write"),
+                }
+                for q in writes
+            ]
         plan = PlannedRequest(
             url=url,
             method=method,
