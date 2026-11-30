@@ -1,4 +1,4 @@
-from tia.cap.evidence import evidence_text, payload_rows
+from tia.cap.evidence import evidence_text, payload_rows, rows_as_dicts
 
 
 def test_payload_rows_keeps_only_rows_holding_the_tag() -> None:
@@ -9,6 +9,24 @@ def test_payload_rows_keeps_only_rows_holding_the_tag() -> None:
     kept = payload_rows(rows, "z1a2")
     assert len(kept) == 1
     assert kept[0]["author"] == "tia"
+
+
+def test_payload_rows_reads_a_list_row_through_its_columns() -> None:
+    columns = ["testimonials_id", "languages_id", "testimonials_text"]
+    rows = [[86, 1, "<img src=x onerror=alert(1)>zqj2e"]]
+    kept = payload_rows(rows, "zqj2e", columns)
+    assert kept == [
+        {
+            "testimonials_id": 86,
+            "languages_id": 1,
+            "testimonials_text": "<img src=x onerror=alert(1)>zqj2e",
+        }
+    ]
+
+
+def test_rows_as_dicts_keeps_dict_rows_untouched() -> None:
+    row = {"a": 1}
+    assert rows_as_dicts(["a"], [row]) == [row]
 
 
 def test_evidence_text_keeps_the_verbatim_probe_blocks() -> None:

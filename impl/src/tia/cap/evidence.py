@@ -31,11 +31,25 @@ def _row_text(row: Any, width: int = 1_200) -> str:
     return json.dumps(row, ensure_ascii=False, default=str)[:width]
 
 
-def payload_rows(rows: list[Any], tag: str) -> list[dict[str, Any]]:
+def rows_as_dicts(columns: list[Any] | None, rows: list[Any] | None) -> list[dict[str, Any]]:
+    """Turn list-shaped rows into dicts so columns and values line up."""
+    names = [str(item) for item in (columns or [])]
+    out: list[dict[str, Any]] = []
+    for row in rows or []:
+        if isinstance(row, dict):
+            out.append(row)
+        elif isinstance(row, list) and names:
+            out.append(dict(zip(names, row, strict=False)))
+    return out
+
+
+def payload_rows(
+    rows: list[Any], tag: str, columns: list[Any] | None = None
+) -> list[dict[str, Any]]:
     """Rows whose values contain the tag — the payload's own stored row."""
     if not tag:
         return []
-    return [row for row in rows if isinstance(row, dict) and _contains_tag(row, tag)]
+    return [row for row in rows_as_dicts(columns, rows) if _contains_tag(row, tag)]
 
 
 def all_rows(queries: list[Any]) -> list[dict[str, Any]]:

@@ -86,8 +86,6 @@ async def test_i0_5_sees_both_the_write_row_and_the_read_rows(monkeypatch) -> No
 
     assert found == [] and verdict == ""
     assert "rows that contain the tag (raw)" in seen["context"]
-    assert (
-        "the row the payload was written into at the I5 write point (raw)"
-        in seen["context"]
-    )
+    assert "the I5 write point (raw):" in seen["context"]
+    assert "rows that carry the tag:" in seen["context"]
     assert "zabc1" in seen["context"]

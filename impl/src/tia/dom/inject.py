@@ -33,7 +33,7 @@ from tia.cap.db_diff import write_statements
 from tia.cap.delivery import Delivery, DeliveryAttempt
 from tia.cap.domscan import Document, echo_snapshot, parse
 from tia.cap.entry import entry_field
-from tia.cap.evidence import all_rows, evidence_text, payload_rows
+from tia.cap.evidence import all_rows, evidence_text, payload_rows, rows_as_dicts
 from tia.cap.extra_constraints import accept_constraints
 from tia.cap.forms import FormField, PageForm, forms_from_document
 from tia.cap.investigate import prior_facts, run_investigation
@@ -1943,16 +1943,16 @@ async def _stage_i5_deliver(
         carried_rows: list[dict[str, Any]] = []
         for query in evidence.get("queries") or []:
             write = query.get("write") or {}
-            for row in write.get("rows") or []:
-                if isinstance(row, dict) and any(
-                    attempt_tag in str(value) for value in row.values()
-                ):
+            columns = write.get("columns") or []
+            for row in rows_as_dicts(columns, write.get("rows") or []):
+                if any(attempt_tag in str(value) for value in row.values()):
                     carried_rows.append(
                         {
                             "sql": query.get("sql"),
-                            "columns": write.get("columns"),
+                            "columns": columns,
                             "row": row,
                             "last_insert_id": query.get("last_insert_id"),
+                            "affected_rows": query.get("affected_rows"),
                         }
                     )
         notes["i5_write_probe"] = {
@@ -3446,12 +3446,29 @@ async def _stage_i0_5_constraints(
         )
     write_probe = notes.get("i5_write_probe") or {}
     write_probe_rows = write_probe.get("tag_rows") or []
-    if write_probe_rows:
-        context_parts.append(
-            "the row the payload was written into at the I5 write point (raw):"
-            + chr(10)
-            + json.dumps(write_probe_rows[:3], ensure_ascii=False, default=str)
+    write_ids: list[str] = []
+    for query in write_probe.get("queries") or []:
+        write = query.get("write") or {}
+        if not write:
+            continue
+        write_ids.append(
+            "write point executed "
+            + str(query.get("sql") or "")[:400]
+            + " [last_insert_id="
+            + str(query.get("last_insert_id"))
+            + " affected="
+            + str(query.get("affected_rows"))
+            + "]"
         )
+    if write_ids or write_probe_rows:
+        block = ["the I5 write point (raw):"] + write_ids
+        if write_probe_rows:
+            block.append(
+                "rows that carry the tag:"
+                + chr(10)
+                + json.dumps(write_probe_rows[:3], ensure_ascii=False, default=str)
+            )
+        context_parts.append(chr(10).join(block))
     previous = [str(item) for item in notes.get("i0_5_previous") or []]
     if previous:
         context_parts.append("constraints tried before (still hidden):" + chr(10) + chr(10).join(previous))
