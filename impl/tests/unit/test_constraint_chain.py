@@ -83,3 +83,19 @@ async def test_constraint_chain_sends_the_template_values_verbatim(
     assert seen["request"]["params"] == {"action": "approve", "id": "57"}
     assert not [stage for stage in stages if stage.stage == "I3"]
     assert any(stage.stage == "I5" and stage.ok for stage in stages)
+
+
+def test_constraint_brief_keeps_the_row_and_action_i0_5_wrote() -> None:
+    brief = inject_mod._constraint_brief(
+        {
+            "requirement": "testimonials_status must equal 1 for the row",
+            "table": "testimonials",
+            "column": "testimonials_status",
+            "wanted": "1",
+            "why": "row 89 currently has testimonials_status='0'",
+            "action": "GET admin/testimonials.php?action=set_flag&tID=89&flag=1",
+        }
+    )
+    assert "requirement" not in brief
+    assert "row 89 currently has" in brief
+    assert "tID=89" in brief

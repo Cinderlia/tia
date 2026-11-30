@@ -3007,6 +3007,18 @@ CONSTRAINT_RETRY_NOTICE = (
 )
 
 
+def _constraint_brief(constraint: dict[str, Any]) -> str:
+    """The whole constraint I0.5 stated, in its own words, for I2 to read."""
+    parts = [
+        str(constraint.get("requirement") or constraint.get("constraint") or "")
+    ]
+    for key in ("table", "column", "wanted", "why", "action", "evidence"):
+        value = constraint.get(key)
+        if value:
+            parts.append(f"{key}: {value}")
+    return chr(10).join(part for part in parts if part)
+
+
 async def _apply_constraint_via_entry(
     *,
     kernel: Kernel,
@@ -3105,7 +3117,7 @@ async def _apply_constraint_via_entry(
             stages=stages,
             feedback=entry_feedback,
             prior="",
-            constraint_task=str(constraint.get("requirement") or "")
+            constraint_task=_constraint_brief(constraint)
             or f"{table}.{column} = {value}",
         )
         info["entry_page"] = page_url
@@ -3885,20 +3897,26 @@ async def _run_inject(
             accounts = public_catalog(get_runtime().settings.accounts_path)
             unresolved = ""
             for index, item in enumerate(sql_items[:3], start=1):
-                constraint: dict[str, Any] = {
-                    "constraint_id": f"i0.5-{index}",
-                    "requirement": str(
-                        item.get("requirement") or item.get("constraint") or ""
-                    ),
-                    "table": str(item.get("table") or ""),
-                    "column": str(item.get("column") or ""),
-                    "value": str(item.get("wanted") or item.get("value") or ""),
-                    "predicate": str(item.get("constraint") or ""),
-                    "read_point": item.get("read_point")
-                    if isinstance(item.get("read_point"), dict)
-                    else None,
-                    "sql": str(item.get("sql") or ""),
-                }
+                # Keep everything I0.5 said about this constraint.  Projecting
+                # it down to a few keys drops the row/action it wrote into
+                # "why", and I2 then invents the row again.
+                constraint: dict[str, Any] = dict(item)
+                constraint.update(
+                    {
+                        "constraint_id": f"i0.5-{index}",
+                        "requirement": str(
+                            item.get("requirement") or item.get("constraint") or ""
+                        ),
+                        "table": str(item.get("table") or ""),
+                        "column": str(item.get("column") or ""),
+                        "value": str(item.get("wanted") or item.get("value") or ""),
+                        "predicate": str(item.get("constraint") or ""),
+                        "read_point": item.get("read_point")
+                        if isinstance(item.get("read_point"), dict)
+                        else None,
+                        "sql": str(item.get("sql") or ""),
+                    }
+                )
                 write_candidates: list[dict[str, Any]] = []
                 if run_id and read_slice_id:
                     request_id = store.add_pair_request(
@@ -3990,7 +4008,7 @@ async def _run_inject(
             _stage_trace(
                 notes,
                 "I0.5",
-                f"{len(sql_items)} sql constraints satisfied through the app entry",
+                f"{len(sql_items)} sql constraints sent through the app entry; I6 decides",
             )
         if not request_params and not sql_items:
             break
