@@ -47,6 +47,7 @@ from tia.cap.requests import (
     nonces_from,
 )
 from tia.cap.schema import fetch_brief, render_brief
+from tia.cap.session import looks_like_login, renew_session
 from tia.cap.tags import TAG_SLOT, attach_tag, roll_tag
 from tia.dom.trigger import StageRecord
 from tia.inf.accounts import public_catalog
@@ -2567,6 +2568,20 @@ async def _stage_i3_constraint(
     return accepted[-1] if accepted else None
 
 
+def _login_wall(response: dict[str, Any]) -> bool:
+    """Whether the page we got back is the application's login form."""
+
+    status = int(response.get("status") or 0)
+    final_url = str(response.get("final_url") or "")
+    if "login" in final_url.lower():
+        return True
+    chain = response.get("redirect_chain") or []
+    location = ""
+    if isinstance(chain, list) and chain and isinstance(chain[-1], dict):
+        location = str(chain[-1].get("location") or "")
+    return looks_like_login(status, location, str(response.get("body") or ""))
+
+
 def _constraint_evidence(notes: dict[str, Any]) -> str:
     """Raw first-hand facts: the SQL that carried the payload in, and the read-point probe."""
     parts: list[str] = []
@@ -2611,7 +2626,9 @@ async def _probe_read_point(
     except ValueError:
         return {"error": f"read point {read_point!r} is not file:line"}
     try:
-        await kernel.call("probe_arm", {"file": file, "line": line})
+        await kernel.call(
+            "probe_arm", {"case_id": case_id, "file": file, "line": line}
+        )
         page = await kernel.call(
             "probe_run",
             {"case_id": case_id, "url": url, **({"account_label": account} if account else {})},
@@ -2784,6 +2801,44 @@ async def _apply_constraint_via_entry(
             feedback = f"the request failed: {exc}"
             continue
         response = response if isinstance(response, dict) else {}
+        account = str(plan.get("account") or "")
+        if _login_wall(response):
+            note = (
+                f"account {account!r} landed on the login page "
+                f"({response.get('final_url') or 'the login form'})"
+            )
+            renewed = False
+            session = (
+                get_runtime().store.find_session(account, base_url) if account else None
+            )
+            if session is not None:
+                try:
+                    await renew_session(str(session.get("id") or ""))
+                    renewed = True
+                except ToolCallError as exc:
+                    note += f"; logging in again failed: {exc}"
+            if renewed:
+                try:
+                    response = await kernel.call("http_request", request)
+                except ToolCallError as exc:
+                    note += f"; the retry failed: {exc}"
+                    response = {}
+                response = response if isinstance(response, dict) else {}
+                if not _login_wall(response):
+                    renewed = True
+                else:
+                    note += (
+                        "; after logging in again the page still shows the login form"
+                    )
+            if _login_wall(response):
+                feedback = (
+                    f"permission wall: {note}. Available accounts: "
+                    f"{json.dumps(accounts, ensure_ascii=False)}. Pick the account this "
+                    "action needs, or change the request."
+                )
+                info["permission"] = feedback
+                stage("I3", False, f"permission wall for {table}.{column}: {note}")
+                continue
         info["status"] = response.get("status")
         info["account"] = plan["account"]
         observed = ""
