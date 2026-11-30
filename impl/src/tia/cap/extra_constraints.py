@@ -38,7 +38,7 @@ evidence decides; do not assume a shape.
 Return at most five constraints as JSON:
 {"constraints": [
   {"kind": "sql" | "request",
-   "requirement": "plain language: what must become true, and for which row; name the row id from the write SQL when the evidence gives one",
+   "requirement": "plain language: what must become true, and for which row; identify the row by where it came from (the row this run's write request created, the row carrying the marker, its description row) and, when the evidence shows a concrete key such as last_insert_id or a primary key, you may state that value literally too; keep it concrete and self-contained, without forcing a template",
    "evidence": "file:line or the SQL predicate that proves it",
    "table": "table name, when the evidence names it (optional)",
    "column": "column name, when the evidence names it (optional)",

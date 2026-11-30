@@ -3232,6 +3232,22 @@ async def _stage_i0_5_constraints(
         "trigger read slice: " + slice_text,
         "raw probe output of both runs:" + chr(10) + evidence,
     ]
+    carried = notes.get("payload_write_sql") or []
+    if carried:
+        lines = ["the write request that stored the payload (raw):"]
+        for item in carried:
+            lines.append(
+                f"- {item.get('sql')} [last_insert_id={item.get('last_insert_id')} "
+                f"affected={item.get('affected_rows')}]"
+            )
+        context_parts.append(chr(10).join(lines))
+    tag_rows = (notes.get("i6_probe") or {}).get("tag_rows") or []
+    if tag_rows:
+        context_parts.append(
+            "rows that contain the tag (raw):"
+            + chr(10)
+            + json.dumps(tag_rows[:3], ensure_ascii=False, default=str)
+        )
     previous = [str(item) for item in notes.get("i0_5_previous") or []]
     if previous:
         context_parts.append("constraints tried before (still hidden):" + chr(10) + chr(10).join(previous))
