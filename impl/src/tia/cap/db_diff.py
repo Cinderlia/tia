@@ -51,6 +51,9 @@ def read_fields(sql: str) -> list[str]:
 def write_statements(notes: dict[str, Any]) -> list[str]:
     """The write SQL the application executed while the injector submitted."""
     statements: list[str] = []
+    for item in notes.get("payload_write_sql") or []:
+        if isinstance(item, dict) and item.get("sql"):
+            statements.append(str(item["sql"]))
     probe = notes.get("probe") or {}
     if isinstance(probe, dict):
         statements.extend(str(item) for item in probe.get("statements") or [] if item)

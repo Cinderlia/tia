@@ -3222,30 +3222,6 @@ async def _apply_constraint_via_entry(
                     "statement at that line.\n" + CONSTRAINT_RETRY_NOTICE
                 )
                 break
-            writes = [q for q in evidence["queries"] if q.get("write")]
-            affected = [q.get("affected_rows") for q in writes]
-            counts = [a for a in affected if isinstance(a, int)]
-            if writes and counts and not any(a > 0 for a in counts):
-                stage(
-                    "I5",
-                    False,
-                    f"WRITE_POINT_EXECUTED_NOTHING {point['file']}:{point['line']}",
-                )
-                executed = "; ".join(
-                    f"{q.get('sql')} [affected={q.get('affected_rows')}]"
-                    for q in writes[:2]
-                )
-                entry_feedback = (
-                    f"the write point executed, but changed no row. request: "
-                    f"{plan['method']} {plan['url']} "
-                    f"values={json.dumps(info['values'], ensure_ascii=False)} "
-                    f"account={plan['account']!r}. executed: {executed}. "
-                    "use the row id from the payload write SQL above; the row this "
-                    "request touched is not the row that carries the payload.\n"
-                    + CONSTRAINT_RETRY_NOTICE
-                )
-                feedback = entry_feedback
-                break
             info["entry"] = {
                 "method": plan["method"],
                 "url": plan["url"],
@@ -3279,7 +3255,7 @@ async def _apply_constraint_via_entry(
             continue
         break
     stage("I1", False, f"CONSTRAINT_UNSATISFIED {table}.{column}")
-    info["error"] = info.get("error") or "the action never reached the write point"
+    info["error"] = info.get("error") or "no request reached the write point"
     return {"ok": False, "info": info}
 
 
