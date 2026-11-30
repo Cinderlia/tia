@@ -44,6 +44,8 @@ Return at most five constraints as JSON:
    "column": "column name (sql only)",
    "wanted": "the value the column must have (sql only)",
    "read_point": "file:line of the read-path line that applies the constraint",
+   "write_point": "file:line of the application statement that sets it (sql only)",
+   "sql": "the raw application statement that sets it, copied whole from the source (sql only)",
    "action": "the application action/page that sets it, if the trace shows one",
    "why": "why this explains the difference"}
 ]}
@@ -168,6 +170,12 @@ def accept_constraints(reply: Any) -> list[dict[str, str]]:
             point = _clean(item.get("read_point"), 200)
             if re.fullmatch(r"(.+):(\d+)", point):
                 row["read_point"] = point
+            write_point = _clean(item.get("write_point"), 200)
+            if re.fullmatch(r"(.+):(\d+)", write_point):
+                row["write_point"] = write_point
+            statement = _clean(item.get("sql"), 1200)
+            if statement:
+                row["sql"] = statement
         accepted.append(row)
         if len(accepted) >= MAX_CONSTRAINTS:
             break

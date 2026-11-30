@@ -2464,8 +2464,7 @@ async def _stage_i3_constraint(
     feedback: str,
     notes: dict[str, Any],
     stages: list[StageRecord],
-    tag: str = "",
-    payload_column: str = "",
+    statement: str = "",
 ) -> dict[str, Any] | None:
     """I3 for a constraint: the model delivers the request that sets the column."""
 
@@ -2538,12 +2537,7 @@ async def _stage_i3_constraint(
                 f"column to set: {table}.{column} = {value!r}",
                 f"parameter the source uses for it: {parameter}",
                 f"pages and forms already found: {json.dumps(form_lines, ensure_ascii=False)}",
-                (
-                    f"the row that must be changed is the one whose {payload_column} "
-                    f"contains the marker {tag!r}; db_read can find its key"
-                )
-                if tag and payload_column
-                else "",
+                f"the statement that writes the column (raw source): {statement}",
                 f"accounts: {json.dumps(accounts, ensure_ascii=False)}",
                 f"feedback from the last attempt: {feedback}" if feedback else "",
                 "source around the write point:",
@@ -2551,14 +2545,7 @@ async def _stage_i3_constraint(
             )
             if part
         ),
-        tools=[
-            "source_read",
-            "source_grep",
-            "form_parse",
-            "http_request",
-            "includer_trace",
-            "db_read",
-        ],
+        tools=["source_read", "source_grep", "form_parse", "http_request", "includer_trace", "db_read"],
         submit_schema=(
             '{"method": "POST|GET", "url": "http://host/path.php", '
             '"values": {"<field>": "<value>"}, "account": "<label or empty>", '
@@ -2690,8 +2677,7 @@ async def _apply_constraint_via_entry(
             feedback=feedback,
             notes=notes,
             stages=stages,
-            tag=tag,
-            payload_column=payload_column,
+            statement=str(constraint.get("sql") or "") or text[:2000],
         )
         if plan is None:
             break
@@ -3258,6 +3244,7 @@ async def _run_inject(
                     "read_point": item.get("read_point")
                     if isinstance(item.get("read_point"), dict)
                     else None,
+                    "sql": str(item.get("sql") or ""),
                 }
                 write_slice = None
                 if run_id and read_slice_id:
