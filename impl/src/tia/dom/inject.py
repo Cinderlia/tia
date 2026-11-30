@@ -2605,6 +2605,23 @@ def _constraint_evidence(notes: dict[str, Any]) -> str:
         parts.append("\n".join(lines))
     elif probe.get("error"):
         parts.append(f"the read-point probe did not return output: {probe['error']}")
+    tried = notes.get("constraint_evidence") or []
+    if tried:
+        last = tried[-1]
+        request = last.get("request") or {}
+        lines = ["the constraint action sent last time (raw):"]
+        lines.append(
+            f"- request: {request.get('method')} {request.get('url')} "
+            f"{json.dumps(request.get('params') or {}, ensure_ascii=False)} "
+            f"account={request.get('account_label') or ''}"
+        )
+        lines.append(f"- response: status={last.get('status')}")
+        if last.get("executed"):
+            for query in (last.get("queries") or [])[:2]:
+                lines.append(f"- the write point executed: {query.get('sql')}")
+        else:
+            lines.append("- the write point did not execute any statement")
+        parts.append("\n".join(lines))
     return "\n".join(parts)
 
 
@@ -2812,7 +2829,6 @@ async def _apply_constraint_via_entry(
         return {"ok": False, "info": info}
 
     parameter = column_params.get(column) or (params[0] if len(params) == 1 else column)
-    payload_column = str(target.get("column") or "")
     feedback = ""
     for _attempt in range(3):
         plan = await _stage_i3_constraint(
@@ -2867,10 +2883,10 @@ async def _apply_constraint_via_entry(
                 f"account {account!r} landed on the login page "
                 f"({response.get('final_url') or 'the login form'})"
             )
-            renewed = False
             session = (
                 get_runtime().store.find_session(account, base_url) if account else None
             )
+            renewed = False
             if session is not None:
                 try:
                     await renew_session(str(session.get("id") or ""))
@@ -2878,18 +2894,20 @@ async def _apply_constraint_via_entry(
                 except ToolCallError as exc:
                     note += f"; logging in again failed: {exc}"
             if renewed:
-                try:
-                    response = await kernel.call("http_request", request)
-                except ToolCallError as exc:
-                    note += f"; the retry failed: {exc}"
-                    response = {}
-                response = response if isinstance(response, dict) else {}
-                if not _login_wall(response):
-                    renewed = True
-                else:
+                evidence = await _run_constraint_action(
+                    kernel, case_id=case_id, point=point, request=request, notes=notes
+                )
+                info["probe"] = {
+                    "executed": evidence["executed"],
+                    "queries": evidence["queries"][:3],
+                }
+                response = evidence["response"]
+                if _login_wall(response):
                     note += (
                         "; after logging in again the page still shows the login form"
                     )
+                else:
+                    note += "; the session was renewed for this request"
             if _login_wall(response):
                 feedback = (
                     f"permission wall: {note}. Available accounts: "
@@ -2901,133 +2919,65 @@ async def _apply_constraint_via_entry(
                 continue
         info["status"] = response.get("status")
         info["account"] = plan["account"]
-        observed = ""
-        payload_row: dict[str, Any] = {}
-        payload_table = str(target.get("table") or "")
-        if payload_table and payload_column and tag:
-            with contextlib.suppress(ToolCallError):
-                check = await kernel.call(
-                    "db_read",
-                    {
-                        "sql": (
-                            f"SELECT * FROM `{payload_table}` "
-                            f"WHERE `{payload_column}` LIKE '%{tag}%' LIMIT 1"
-                        )
-                    },
-                )
-                check = check if isinstance(check, dict) else {}
-                rows = check.get("rows") or []
-                if rows:
-                    payload_row = dict(rows[0])
-        if payload_row and table and payload_table and table.lower() == payload_table.lower():
-            observed = str(payload_row.get(column) or "")
-        if payload_row and not observed:
-            key = next(
-                (
-                    str(name)
-                    for name in payload_row
-                    if str(name).lower() == f"{table.lower()}_id"
-                ),
-                "",
-            )
-            if key:
-                with contextlib.suppress(ToolCallError):
-                    check = await kernel.call(
-                        "db_read",
-                        {
-                            "sql": (
-                                f"SELECT `{column}` AS v FROM `{table}` "
-                                f"WHERE `{key}` = '{payload_row[key]}' LIMIT 1"
-                            )
-                        },
-                    )
-                    check = check if isinstance(check, dict) else {}
-                    rows = check.get("rows") or []
-                    if rows:
-                        observed = str(rows[0].get("v"))
-        if not observed and not payload_row:
-            with contextlib.suppress(ToolCallError):
-                check = await kernel.call(
-                    "db_read",
-                    {
-                        "sql": (
-                            f"SELECT `{column}` AS v FROM `{table}` "
-                            f"WHERE `{column}` = '{value}' LIMIT 1"
-                        )
-                    },
-                )
-                check = check if isinstance(check, dict) else {}
-                rows = check.get("rows") or []
-                if rows:
-                    observed = str(rows[0].get("v"))
-        info["observed"] = observed
-        if observed == value:
-            info["entry"] = {
-                "method": plan["method"],
-                "url": plan["url"],
-                "fields": sorted(values),
-                "account": plan["account"],
-            }
-            info["path"] = {
-                "entry": info["entry"],
-                "nodes": [
-                    {"file": str(point.get("file")), "line": int(point.get("line") or 0)}
-                ],
-                "sink": {
-                    "file": str(point.get("file")),
-                    "line": int(point.get("line") or 0),
-                    "kind": "SqlWrite",
-                },
-                "params": sorted(values),
-                "table": table,
-                "column": column,
-            }
-            stage("I3", True, f"{table}.{column} = {value} through {plan['url']}")
-            return {"ok": True, "info": info}
-        sent = json.dumps(values, ensure_ascii=False)
-        body = str(response.get("body") or "")[:400]
-        final = str(response.get("final_url") or "")
-        if not evidence["executed"]:
-            stage(
-                "I3",
-                False,
-                f"WRITE_POINT_NOT_EXECUTED {point['file']}:{point['line']} "
-                f"for {table}.{column}",
-            )
-            feedback = (
-                f"the write point {point['file']}:{point['line']} did not execute "
-                f"for this request. request: {plan['method']} {plan['url']} "
-                f"values={sent} account={plan['account']!r}. response: "
-                f"status={info.get('status')} final_url={final!r} "
-                f"body={body!r}. the probe saw no statement at the write point. "
-                "complete the request so the application runs that statement: "
-                "check the action parameter, the row id and the page the action "
-                "lives on."
-            )
-        else:
-            ran = " | ".join(str(item.get("sql") or "")[:300] for item in evidence["queries"][:3])
-            stage("I3", False, f"WRITE_POINT_RAN for {table}.{column}")
-            feedback = (
-                f"the write point ran, but {table}.{column} is still "
-                f"{observed!r}: the executed statement was {ran}. request: "
-                f"{plan['method']} {plan['url']} values={sent} "
-                f"account={plan['account']!r}. response: status={info.get('status')} "
-                f"final_url={final!r} body={body!r}. change the row id or the value "
-                "the statement writes."
-            )
+        info["request"] = request
+        info["response"] = {
+            "status": info["status"],
+            "final_url": response.get("final_url"),
+            "body": str(response.get("body") or "")[:600],
+        }
         notes.setdefault("constraint_evidence", []).append(
             {
                 "table": table,
                 "column": column,
                 "request": request,
-                "status": info.get("status"),
+                "status": info["status"],
                 "executed": evidence["executed"],
                 "queries": evidence["queries"][:3],
-                "observed": observed,
             }
         )
+        if not evidence["executed"]:
+            stage(
+                "I3",
+                False,
+                f"WRITE_POINT_NOT_EXECUTED {point['file']}:{point['line']}",
+            )
+            feedback = (
+                f"the write point {point['file']}:{point['line']} did not execute "
+                f"for this request. request: {plan['method']} {plan['url']} "
+                f"values={json.dumps(values, ensure_ascii=False)} "
+                f"account={plan['account']!r}. response: status={info['status']} "
+                f"final_url={response.get('final_url')!r} "
+                f"body={str(response.get('body') or '')[:400]!r}. the probe saw no "
+                "statement at the write point; complete the request so the "
+                "application runs that statement."
+            )
+            continue
+        info["entry"] = {
+            "method": plan["method"],
+            "url": plan["url"],
+            "fields": sorted(values),
+            "account": plan["account"],
+        }
+        info["path"] = {
+            "entry": info["entry"],
+            "nodes": [{"file": str(point.get("file")), "line": int(point.get("line") or 0)}],
+            "sink": {
+                "file": str(point.get("file")),
+                "line": int(point.get("line") or 0),
+                "kind": "SqlWrite",
+            },
+            "params": sorted(values),
+            "table": table,
+            "column": column,
+        }
+        stage(
+            "I3",
+            True,
+            f"the action for {table}.{column} reached the write point; acceptance decides",
+        )
+        return {"ok": True, "info": info}
     stage("I1", False, f"CONSTRAINT_UNSATISFIED {table}.{column}")
-    info["error"] = info.get("error") or "the action did not set the column"
+    info["error"] = info.get("error") or "the action never reached the write point"
     return {"ok": False, "info": info}
 
 
