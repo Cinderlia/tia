@@ -600,7 +600,7 @@ async def run_flow_queue(
                     verify_url=_read_url,
                     verify_entry=_entry,
                     verify_values=(_probe.notes or {}).get("read_entry_values"),
-                    read_sql=str((_probe.notes or {}).get("read_sql") or ""),
+                    read_sql=(_probe.notes or {}).get("read_sql") or "",
                     read_payload=str(
                         ((_probe.notes or {}).get("payload_templates") or {}).get(
                             str((_probe.notes or {}).get("payload_shape") or ""), ""
@@ -709,10 +709,13 @@ async def run_flow_queue(
             notes["inject"] = inject.verdict
             notes["inject_case"] = inject.case_id
             store.archive_slice(writer_id, inject.verdict, case_id=inject.case_id)
-            if inject.verdict in {"EXECUTABLE", "EXECUTED"}:
-                finding_second_order(store, inject.case_id)
-            else:
-                finding_db_only(store, trigger.case_id)
+            try:
+                if inject.verdict in {"EXECUTABLE", "EXECUTED"}:
+                    finding_second_order(store, inject.case_id)
+                else:
+                    finding_db_only(store, trigger.case_id)
+            except Exception as exc:  # noqa: BLE001 - a report must not stop the queue
+                notes.setdefault("finding_errors", []).append(str(exc))
             reports.add(
                 inject.case_id,
                 "inject",

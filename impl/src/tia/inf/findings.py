@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from tia.cap.placeholders import fill
 from tia.inf.reports import _safe, reports_root
 
 KIND_TITLES = {
@@ -89,6 +90,28 @@ def _request(notes: dict[str, Any]) -> tuple[str, str]:
         if fields:
             detail += f" (form fields: {', '.join(f'`{name}`' for name in fields)})"
         return f"{method} {url} field {field}", detail
+    template = notes.get("payload_request")
+    if isinstance(template, dict) and template.get("url"):
+        method = str(template.get("method") or "POST").upper()
+        url = str(template["url"])
+        payload = str(notes.get("payload") or "")
+        bearing = [
+            str(name)
+            for part in ("query", "params")
+            for name, value in (template.get(part) or {}).items()
+            if "{{PAYLOAD" in str(value)
+        ]
+        fields = [
+            str(name)
+            for part in ("query", "params")
+            for name in (template.get(part) or {})
+        ]
+        detail = f"{method} {url}"
+        if bearing:
+            detail += f" — field `{bearing[0]}` = `{payload}`"
+        if fields:
+            detail += f" (request fields: {', '.join(f'`{name}`' for name in fields)})"
+        return f"{method} {url} field {bearing[0] if bearing else ''}", detail
     probe = notes.get("probe")
     if isinstance(probe, dict) and probe.get("targets"):
         return f"direct DB write ({base})", f"no HTTP request used; see the SQL below (page {base})"
@@ -96,7 +119,30 @@ def _request(notes: dict[str, Any]) -> tuple[str, str]:
 
 
 def _storage(notes: dict[str, Any]) -> str:
-    target = notes.get("target")
+    written = notes.get("payload_write_sql")
+    if isinstance(written, list):
+        for entry in written:
+            write = entry.get("write") if isinstance(entry, dict) else None
+            if isinstance(write, dict) and write.get("table"):
+                columns = [str(name) for name in (write.get("columns") or [])]
+                rows = write.get("rows") or []
+                payload = str(notes.get("payload") or "")
+                carrier = ""
+                for index, name in enumerate(columns):
+                    for row in rows:
+                        if isinstance(row, (list, tuple)) and index < len(row):
+                            value = str(row[index])
+                            if payload and payload in value:
+                                carrier = name
+                                break
+                    if carrier:
+                        break
+                if carrier:
+                    return f"`{write['table']}`.`{carrier}`"
+                if columns:
+                    return f"`{write['table']}`.`{columns[0]}`"
+                return f"`{write['table']}`"
+    target = notes.get("payload_target") or notes.get("target")
     if isinstance(target, dict) and target.get("table"):
         columns = target.get("columns") or []
         return f"`{target['table']}`.`{target.get('column') or columns}`"
@@ -157,6 +203,124 @@ def _read_request(notes: dict[str, Any]) -> str:
     if isinstance(target, dict) and target.get("file"):
         return f"GET {url} (reads `{target['file']}:{target.get('line') or '?'}`)"
     return f"GET {url}" if url else "(not recorded)"
+
+
+
+def _reproduction_section(notes: dict[str, Any], kind: str) -> list[str]:
+    """The recorded steps a person follows to reproduce the finding."""
+    if kind not in {"second_order", "second_order_db_only"}:
+        return []
+    account = _account(notes)
+    payload = str(notes.get("payload") or "")
+    steps: list[str] = []
+
+    read_probe = notes.get("i0_5_read_probe")
+    read_probe_url = (
+        str(read_probe.get("url") or "") if isinstance(read_probe, dict) else ""
+    )
+    read_url = str(
+        notes.get("read_url") or read_probe_url or notes.get("verify_url") or ""
+    )
+    raw_read_sql = notes.get("read_sql")
+    if isinstance(raw_read_sql, list):
+        read_sql = "; ".join(str(item) for item in raw_read_sql if str(item).strip())
+    else:
+        read_sql = str(raw_read_sql or "").strip()
+    target = notes.get("read_target")
+    if read_url:
+        step = f"Open the read page as `{account}`: `GET {read_url}`."
+        if isinstance(target, dict) and target.get("file"):
+            step += f" The read point is `{target['file']}:{target.get('line') or '?'}`."
+        steps.append(step)
+    elif isinstance(target, dict) and target.get("file"):
+        steps.append(
+            "Open the read page (no URL was recorded for this run); "
+            f"the read point is `{target['file']}:{target.get('line') or '?'}`."
+        )
+    if read_sql and steps:
+        steps.append("   The page executes:\n\n   ```sql\n   " + read_sql + "\n   ```")
+
+    template = notes.get("payload_request") or notes.get("request_template")
+    if isinstance(template, dict) and template.get("url"):
+        method = str(template.get("method") or "POST").upper()
+        url = str(template.get("url") or "")
+        query = {
+            str(key): fill(str(value), payload)[0]
+            for key, value in (template.get("query") or {}).items()
+        }
+        body = {
+            str(key): fill(str(value), payload)[0]
+            for key, value in (template.get("params") or {}).items()
+        }
+        bits = [f"Send the payload as `{account}`: `{method} {url}`"]
+        if query:
+            bits.append("query " + ", ".join(f"`{key}={value}`" for key, value in query.items()))
+        if body:
+            bits.append("body " + ", ".join(f"`{key}={value}`" for key, value in body.items()))
+        steps.append(". ".join(bits) + ".")
+    elif payload:
+        steps.append(f"The payload stored in this run is `{payload}`.")
+
+    written = notes.get("payload_write_sql")
+    for entry in written if isinstance(written, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        sql = str(entry.get("sql") or "").strip()
+        if not sql:
+            continue
+        block = "   The application executed:\n\n   ```sql\n   " + sql + "\n   ```"
+        if entry.get("last_insert_id"):
+            block += f"\n   (last insert id {entry['last_insert_id']})"
+        steps.append(block)
+
+    for item in _constraints(notes):
+        requirement = str(item.get("requirement") or item.get("constraint") or "").strip()
+        if not requirement:
+            requirement = (
+                f"`{item.get('table') or '?'}`.`{item.get('column') or '?'}` "
+                f"must equal `{item.get('value')}`"
+            )
+        url = str(item.get("url") or "")
+        method = str(item.get("method") or "GET").upper()
+        values = item.get("values") if isinstance(item.get("values"), dict) else {}
+        used = str(item.get("account") or "")
+        bits = [f"Satisfy the extra condition through the application: {requirement}"]
+        if url:
+            request = f"`{method} {url}`"
+            if values:
+                request += " with " + ", ".join(f"`{key}={value}`" for key, value in values.items())
+            bits.append(request)
+        if used:
+            bits.append(f"account `{used}`")
+        steps.append(". ".join(bits) + ".")
+        probe = item.get("probe")
+        queries = probe.get("queries") if isinstance(probe, dict) else None
+        for query in queries if isinstance(queries, list) else []:
+            if not isinstance(query, dict) or not query.get("sql"):
+                continue
+            block = "   The application executed:\n\n   ```sql\n   " + str(query["sql"]) + "\n   ```"
+            if query.get("affected_rows") is not None:
+                block += f"\n   (affected rows {query['affected_rows']})"
+            steps.append(block)
+
+    cleanup = notes.get("cleanup")
+    if isinstance(cleanup, dict):
+        steps.append(
+            "Cleanup removed the rows this run created "
+            f"(residue {cleanup.get('residue')}, tag `{cleanup.get('tag')}`)."
+        )
+
+    if not steps:
+        return []
+    lines = ["", "## Reproduction", ""]
+    number = 0
+    for step in steps:
+        if step.startswith("   "):
+            lines.append(step)
+        else:
+            number += 1
+            lines.append(f"{number}. {step}")
+    return lines
 
 
 def _constraints(notes: dict[str, Any]) -> list[dict[str, Any]]:
@@ -252,7 +416,8 @@ def _constraint_section(notes: dict[str, Any], kind: str) -> list[str]:
         table = item.get("table") or "?"
         column = item.get("column") or "?"
         value = item.get("value")
-        predicate = str(item.get("predicate") or "").strip().splitlines()[0][:160]
+        raw_predicate = str(item.get("predicate") or "").strip()
+        predicate = raw_predicate.splitlines()[0][:160] if raw_predicate else ""
         line = f"{index}. `{table}`.`{column}` must equal `{value}`"
         if predicate:
             line += f" — `{predicate}`"
@@ -261,7 +426,14 @@ def _constraint_section(notes: dict[str, Any], kind: str) -> list[str]:
     satisfied = [
         item
         for item in constraints
-        if isinstance(item.get("replay"), dict) and item["replay"].get("confirmed")
+        if (
+            isinstance(item.get("replay"), dict)
+            and item["replay"].get("confirmed")
+        )
+        or (
+            isinstance(item.get("probe"), dict)
+            and item["probe"].get("executed")
+        )
     ]
     if satisfied:
         lines += [
@@ -272,17 +444,33 @@ def _constraint_section(notes: dict[str, Any], kind: str) -> list[str]:
         for item in satisfied:
             table = item.get("table") or "?"
             column = item.get("column") or "?"
-            url = _replay_url(item)
-            params = _params_hint(_replay_params(item))
-            account = str(item.get("account") or item.get("replay_account") or "")
-            replay = item["replay"] if isinstance(item.get("replay"), dict) else {}
-            queries = 0
+            request = item.get("request")
+            request = request if isinstance(request, dict) else {}
+            url = str(request.get("url") or item.get("action") or _replay_url(item) or "")
+            values = request.get("params")
+            if not isinstance(values, dict):
+                values = item.get("values") if isinstance(item.get("values"), dict) else {}
+            account = str(
+                request.get("account_label")
+                or item.get("account")
+                or item.get("replay_account")
+                or ""
+            )
+            raw_probe: Any = item.get("probe")
+            probe: dict[str, Any] = raw_probe if isinstance(raw_probe, dict) else {}
+            queries = len(
+                [q for q in (probe.get("queries") or []) if isinstance(q, dict)]
+            )
+            raw_replay: Any = item.get("replay")
+            replay: dict[str, Any] = raw_replay if isinstance(raw_replay, dict) else {}
             for attempt in replay.get("attempts") or []:
                 if isinstance(attempt, dict):
                     queries += int(attempt.get("queries") or 0)
             bits = [f"`{table}`.`{column}` = `{item.get('value')}`"]
             if url:
-                bits.append(f"request `GET {url}`" + (f" with {params}" if params else ""))
+                method = str(request.get("method") or "GET").upper()
+                hint = _params_hint(values) if values else ""
+                bits.append(f"request `{method} {url}`" + (f" with {hint}" if hint else ""))
             if account:
                 bits.append(f"account `{account}`")
             if queries:
@@ -290,11 +478,11 @@ def _constraint_section(notes: dict[str, Any], kind: str) -> list[str]:
             if replay.get("observed") is not None:
                 bits.append(f"database confirmed the column equals `{item.get('value')}`")
             lines.append("- " + "; ".join(bits) + ".")
-    else:
+    elif constraints:
         lines += [
             "",
-            "During this run the condition was not replayed through the application; "
-            "see the case report for the exact SQL.",
+            "The reproduction steps above list the request and the SQL recorded "
+            "for each condition.",
         ]
     return lines
 
@@ -386,7 +574,18 @@ def _verify_section(notes: dict[str, Any], kind: str) -> list[str]:
     payload = _payload(notes)
     raw_entry = notes.get("entry")
     entry: dict[str, Any] = raw_entry if isinstance(raw_entry, dict) else {}
-    url = str(entry.get("url") or notes.get("read_url") or notes.get("base_url") or "")
+    verify_probe = notes.get("i0_5_read_probe")
+    verify_probe_url = (
+        str(verify_probe.get("url") or "") if isinstance(verify_probe, dict) else ""
+    )
+    url = str(
+        entry.get("url")
+        or notes.get("read_url")
+        or verify_probe_url
+        or notes.get("verify_url")
+        or notes.get("base_url")
+        or ""
+    )
     method = str(entry.get("method") or "get").lower()
     field = str(entry.get("field") or entry.get("param") or "")
     lines = ["", "## Verify in a browser", ""]
@@ -401,6 +600,50 @@ def _verify_section(notes: dict[str, Any], kind: str) -> list[str]:
         return lines + ["- No URL recorded for this finding."]
     step = 1
     pairs = _entry_pairs(entry, field, payload) if payload else []
+    if kind == "second_order" and payload:
+        steps: list[str] = []
+        for item in _constraints(notes):
+            request = item.get("request")
+            request = request if isinstance(request, dict) else {}
+            action_url = str(
+                request.get("url") or item.get("action") or _replay_url(item) or ""
+            )
+            if not action_url:
+                continue
+            raw_params: Any = request.get("params")
+            if not isinstance(raw_params, dict):
+                raw_values: Any = item.get("values")
+                raw_params = raw_values if isinstance(raw_values, dict) else {}
+            browser_values: dict[str, Any] = raw_params
+            if not browser_values:
+                browser_values = _replay_params(item)
+            hint = _browser_params(browser_values)
+            target = (
+                f"{action_url}{'&' if '?' in action_url else '?'}{hint}"
+                if hint
+                else action_url
+            )
+            account = str(
+                request.get("account_label") or item.get("account") or ""
+            )
+            who = f"As `{account}`, " if account else ""
+            steps.append(
+                f"{who}open the action request that satisfies "
+                f"`{item.get('table')}`.`{item.get('column')}` = "
+                f"`{item.get('value')}`: {target}"
+            )
+        target = url
+        if method == "get" and pairs:
+            query = "&".join(
+                f"{quote(name)}={quote(value, safe='')}" for name, value in pairs
+            )
+            target = f"{url}{'&' if '?' in url else '?'}{query}"
+        steps.append(f"Open: {target}")
+        steps.append(
+            "The read point named above renders the stored value; the browser run "
+            "in Evidence records whether it executed."
+        )
+        return lines + [f"{index}. {step}" for index, step in enumerate(steps, 1)]
     raw_fields = entry.get("fields")
     recorded: dict[str, Any] = dict(raw_fields) if isinstance(raw_fields, dict) else {}
     plan = notes.get("request_plan")
@@ -534,6 +777,7 @@ def write_finding(
             "",
             "This value was written to the database directly (no HTTP request was confirmed to store it).",
         ]
+    lines += _reproduction_section(notes, kind)
     lines += _constraint_section(notes, kind)
     lines += _state_section(notes)
     lines += _verify_section(notes, kind)

@@ -528,12 +528,21 @@ async def _stage_i7_cleanup(
     if cleanup and state.get("pending"):
         result.residue = await _cleanup_tagged_rows(kernel, state)
         state["pending"] = result.residue != 0
-        notes["cleanup"] = {"residue": result.residue, "tag": tag}
+        notes["cleanup"] = {
+            "residue": result.residue,
+            "tag": tag,
+            "table": str(state.get("table") or ""),
+            "tags": [str(item) for item in state.get("tags") or []],
+            "attempt_tags": [str(item) for item in notes.get("attempt_tags") or []],
+        }
         stages.append(
             StageRecord(
                 stage="I7",
                 ok=result.residue == 0,
-                note=f"cleanup tag={tag} residue={result.residue}",
+                note=(
+                    f"cleanup table={state.get('table') or '?'} "
+                    f"tags={len(state.get('tags') or [])} residue={result.residue}"
+                ),
             )
         )
     else:
@@ -3101,6 +3110,7 @@ async def _apply_constraint_via_entry(
         info["error"] = f"I1 {i1_verdict}"
         return {"ok": False, "info": info}
 
+    payload_template = notes.get("payload_request") or notes.get("request_template")
     entry_feedback = ""
     for entry_round in range(3):
         forms, _, column_params, page_url, i2_verdict = await _stage_i2_entry(
@@ -3131,6 +3141,8 @@ async def _apply_constraint_via_entry(
         feedback = entry_feedback
         for _attempt in range(1):
             raw_template = notes.get("request_template")
+            if payload_template is not None:
+                notes["request_template"] = payload_template
             template: dict[str, Any] = (
                 raw_template if isinstance(raw_template, dict) else {}
             )
@@ -3419,8 +3431,13 @@ async def _stage_i0_5_constraints(
         accepted.append(found)
         return True, ""
 
+    raw_read_sql: Any = notes.get("read_sql")
+    if isinstance(raw_read_sql, list):
+        trigger_read_sql = "; ".join(str(item) for item in raw_read_sql)
+    else:
+        trigger_read_sql = str(raw_read_sql or "")
     evidence = evidence_text(
-        trigger_read_sql=str(notes.get("read_sql") or ""),
+        trigger_read_sql=trigger_read_sql,
         trigger_rows=notes.get("read_rows") or [],
         write_statements=write_statements(notes),
         probe_queries=(notes.get("i6_probe") or {}).get("queries") or [],
@@ -3547,7 +3564,7 @@ async def _run_inject(
     read_payload: str = "",
     verify_entry: dict[str, Any] | None = None,
     verify_values: dict[str, str] | None = None,
-    read_sql: str = "",
+    read_sql: str | list[str] = "",
     read_trace: dict[str, Any] | None = None,
     read_slice: dict[str, Any] | None = None,
     payload_constraints: dict[str, Any] | None = None,
@@ -3678,6 +3695,10 @@ async def _run_inject(
     if entry_failure:
         result.verdict = entry_failure
         return await _finish(kernel, result)
+    if isinstance(notes.get("request_template"), dict):
+        notes["payload_request"] = notes["request_template"]
+    if isinstance(target, dict):
+        notes["payload_target"] = dict(target)
 
     # ---- I3 Length budget: pick the widest writable column that fits the payload ----
     if read_payload and not feedback and not shape_hint:
@@ -4067,7 +4088,7 @@ async def run_inject(
     verify_url: str | None = None,
     verify_entry: dict[str, Any] | None = None,
     verify_values: dict[str, str] | None = None,
-    read_sql: str = "",
+    read_sql: str | list[str] = "",
     read_trace: dict[str, Any] | None = None,
     read_slice: dict[str, Any] | None = None,
     payload_constraints: dict[str, Any] | None = None,

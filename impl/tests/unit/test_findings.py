@@ -151,7 +151,7 @@ def test_second_order_finding_lists_constraint_prerequisites(tmp_path: Path, mon
     text = path.read_text(encoding="utf-8")
     assert "## Additional SQL requirements" in text
     assert "`posts`.`status` must equal `publish`" in text
-    assert "not replayed through the application" in text
+    assert "The reproduction steps above list the request and the SQL" in text
 
 
 def test_second_order_finding_lists_extra_sql_requirements(tmp_path: Path, monkeypatch) -> None:
