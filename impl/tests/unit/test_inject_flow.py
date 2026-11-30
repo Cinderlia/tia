@@ -422,3 +422,32 @@ def _install_trigger_investigation(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(trigger_module, "run_investigation", _fake_trigger_investigation)
 
 
+
+
+class TokenPageClient(FakeInjectClient):
+    """The entry page publishes a CSRF token I2 could not know."""
+
+    TOKEN_PAGE = PAGE_WITH_FORM.replace(
+        '<input type="text" name="name">',
+        '<input type="hidden" name="formid" value="tok-123">'
+        '<input type="text" name="name">',
+    )
+
+    def __init__(self) -> None:
+        super().__init__(page=self.TOKEN_PAGE)
+        self.bodies: list[str] = []
+
+    def _data(self, tool: str, args: dict[str, Any]) -> dict[str, Any]:
+        if tool == "probe_run" and args.get("body"):
+            self.bodies.append(str(args["body"]))
+        return super()._data(tool, args)
+
+
+async def test_i5_copies_the_token_the_entry_page_publishes(runtime: Any) -> None:
+    client = TokenPageClient()
+    result = await run_inject(_slice(), base_url="http://127.0.0.1/xvwa/", client=client)
+    assert result.verdict == "EXECUTABLE"
+    assert result.notes["tokens_refreshed"] == ["formid"]
+    assert client.bodies
+    assert "formid=tok-123" in client.bodies[-1]
+    assert "alert" in unquote(client.bodies[-1])

@@ -1851,13 +1851,37 @@ async def _stage_i5_deliver(
         and not chain_only
     ):
         attempt_tag = roll_tag()
+        raw_query = {
+            str(k): str(v) for k, v in (template_raw.get("query") or {}).items()
+        }
+        raw_body = {
+            str(k): str(v) for k, v in (template_raw.get("params") or {}).items()
+        }
+        method = str(template_raw.get("method") or "POST").upper()
+        url = str(template_raw.get("url") or "")
+        account = str(template_raw.get("account") or "")
+        entry_query = {
+            key: value for key, value in raw_query.items() if not has_placeholder(value)
+        }
+        tokens = await _action_tokens(
+            kernel, url=url, account=account, params=entry_query
+        )
+        refreshed: list[str] = []
+        for name, token in tokens.items():
+            if name in raw_query or name in raw_body:
+                continue
+            if method == "GET":
+                raw_query[name] = token
+            else:
+                raw_body[name] = token
+            refreshed.append(name)
+        if refreshed:
+            notes["tokens_refreshed"] = refreshed
         tagged_query = {
-            str(k): attach_tag(str(v), attempt_tag)
-            for k, v in (template_raw.get("query") or {}).items()
+            str(k): attach_tag(str(v), attempt_tag) for k, v in raw_query.items()
         }
         tagged_body = {
-            str(k): attach_tag(str(v), attempt_tag)
-            for k, v in (template_raw.get("params") or {}).items()
+            str(k): attach_tag(str(v), attempt_tag) for k, v in raw_body.items()
         }
         marked = attach_tag(payload, attempt_tag)
         field = ""
@@ -1871,11 +1895,8 @@ async def _stage_i5_deliver(
         if not field:
             stage("I5", False, "the request template has no payload placeholder")
             return None, {}, marked, "ENV_ERROR"
-        method = str(template_raw.get("method") or "POST").upper()
-        url = str(template_raw.get("url") or "")
         if tagged_query:
             url = url + ("&" if "?" in url else "?") + urlencode(tagged_query)
-        account = str(template_raw.get("account") or "")
         request: dict[str, Any] = {"method": method, "url": url}
         if method == "POST" and tagged_body:
             request["body"] = urlencode(tagged_body)
