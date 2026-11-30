@@ -1632,6 +1632,9 @@ async def _run_trigger(
     if craft is not None:
         notes["p4_craft"] = craft
         payloads = [(str(craft.get("shape") or "model"), str(craft.get("payload") or ""))]
+        notes["payload_templates"] = {
+            str(shape): payload for shape, payload in payloads
+        }
         write_sql = str(craft.get("sql") or "")
         payload_column = str(craft.get("column") or payload_column)
         notes["payload_column"] = payload_column

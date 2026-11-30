@@ -38,7 +38,7 @@ class ScriptedModel:
                 "result": {
                     "url": root,
                     "method": "POST",
-                    "params": {},
+                    "params": {"text": "{{PAYLOAD}}"},
                     "account": "",
                     "confidence": 80,
                     "why": "scripted test model",

@@ -601,6 +601,11 @@ async def run_flow_queue(
                     verify_entry=_entry,
                     verify_values=(_probe.notes or {}).get("read_entry_values"),
                     read_sql=str((_probe.notes or {}).get("read_sql") or ""),
+                    read_payload=str(
+                        ((_probe.notes or {}).get("payload_templates") or {}).get(
+                            str((_probe.notes or {}).get("payload_shape") or ""), ""
+                        )
+                    ),
                     read_trace=(_probe.notes or {}).get("read_trace_slice") or {},
                     read_slice=dict(_target_raw),
                     payload_constraints=_probe.notes.get("payload_constraints"),
@@ -627,6 +632,11 @@ async def run_flow_queue(
                 verify_entry=entry,
                 verify_values=(probe.notes or {}).get("read_entry_values"),
                 read_sql=str((probe.notes or {}).get("read_sql") or ""),
+                read_payload=str(
+                    ((probe.notes or {}).get("payload_templates") or {}).get(
+                        str((probe.notes or {}).get("payload_shape") or ""), ""
+                    )
+                ),
                 read_trace=(probe.notes or {}).get("read_trace_slice") or {},
                 read_slice=dict(target_raw),
                 payload_constraints=probe.notes.get("payload_constraints"),

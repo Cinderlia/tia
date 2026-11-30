@@ -830,6 +830,7 @@ async def _stage_i2_entry(
     stages: list[StageRecord],
     feedback: str = "",
     prior: str | None = None,
+    constraint_task: str = "",
 ) -> tuple[list[_Form], list[str], dict[str, str], str, str]:
     """I2 Entry reconstruction: locate the write page, then read its form.
 
@@ -888,7 +889,6 @@ async def _stage_i2_entry(
                 if isinstance(value, (dict, list)):
                     return False, f"{name} values must be scalars"
                 bucket[str(key)] = str(value)
-        params_names = [str(item) for item in params]
         placeholders = sum(
             1
             for value in [*query.values(), *post.values()]
@@ -896,20 +896,16 @@ async def _stage_i2_entry(
         )
         if placeholders > 1:
             return False, "put the payload placeholder in at most one value"
-        if placeholders == 0:
-            carrier = next(
-                (name for name in params_names if name in query or name in post),
-                params_names[0] if params_names else "",
+        if constraint_task:
+            if placeholders:
+                return False, "put the concrete value in the request, not {{PAYLOAD}}"
+            if not (query or post):
+                return False, "name the values that make the condition true"
+        elif placeholders == 0:
+            return False, (
+                "put the literal placeholder {{PAYLOAD}} in the value that "
+                "must carry the payload"
             )
-            if not carrier:
-                return False, (
-                    "put the literal placeholder {{PAYLOAD}} in the value that "
-                    "must carry the payload"
-                )
-            if carrier in post:
-                post[carrier] = "{{PAYLOAD}}"
-            else:
-                query[carrier] = "{{PAYLOAD}}"
         account = str(reply.get("account") or "")
         labels = {str(item.get("label") or "") for item in accounts}
         if account and account not in labels:
@@ -956,21 +952,32 @@ async def _stage_i2_entry(
         agent="inject",
         stage="I2 locate write page",
         task=(
-            "Find the page a real user fills in and submits so this sink stores "
-            "data, and name it with the HTTP method and the parameters needed to "
-            "open that page. The write point this slice reaches is "
-            f"{sink_file}:{sink_line}: locate the page whose submission runs "
-            "exactly that statement, not another handler that writes a similar "
-            "table. Put values the URL carries (routing, action names) in "
-            "query, and values the form posts in params. Put the literal "
-            "placeholder {{PAYLOAD}} in exactly one value: the field this slice "
-            "writes. Do not put the payload, a probe value or a tag anywhere "
-            "else; the other values only navigate. If the page has no form, "
-            "still name the request a browser would make when it is submitted. "
-            "Example shape: {method: POST, url: <absolute page url>, "
-            "query: {<name>: <value>}, params: {<form field name>: <value>, "
-            "<field that carries the value>: {{PAYLOAD}}}, "
-            "account: <label or empty>, why: <source evidence>}."
+            (
+                "Name the request that performs this action through the page: "
+                + constraint_task
+                + ". The write point it must reach is "
+                + f"{sink_file}:{sink_line}: name the page whose submission runs "
+                "exactly that statement. Put the concrete value in query or "
+                "params, never {{PAYLOAD}}."
+            )
+            if constraint_task
+            else (
+                "Find the page a real user fills in and submits so this sink "
+                "stores data, and name it with the HTTP method and the parameters "
+                "needed to open that page. The write point this slice reaches is "
+                f"{sink_file}:{sink_line}: locate the page whose submission runs "
+                "exactly that statement, not another handler that writes a similar "
+                "table. Put values the URL carries (routing, action names) in "
+                "query, and values the form posts in params. Put the literal "
+                "placeholder {{PAYLOAD}} in exactly one value: the field this "
+                "slice writes. Do not put the payload, a probe value or a tag "
+                "anywhere else; the other values only navigate. If the page has no "
+                "form, still name the request a browser would make when it is "
+                "submitted. Example shape: {method: POST, url: <absolute page url>, "
+                "query: {<name>: <value>}, params: {<form field name>: <value>, "
+                "<field that carries the value>: {{PAYLOAD}}}, account: <label or "
+                "empty>, why: <source evidence>}."
+            )
         ),
         context=chr(10).join(context_parts),
         tools=[
@@ -2612,179 +2619,6 @@ async def _stage_i0_6_write_point(
     return accepted[-1] if found is not None and accepted else None
 
 
-async def _stage_i3_constraint(
-    *,
-    kernel: Kernel,
-    base_url: str,
-    table: str,
-    column: str,
-    value: str,
-    parameter: str,
-    forms: list[_Form],
-    sink_file: str,
-    sink_line: int,
-    text: str,
-    accounts: list[dict[str, Any]],
-    feedback: str,
-    notes: dict[str, Any],
-    stages: list[StageRecord],
-    statement: str = "",
-    evidence: str = "",
-    requirement: str = "",
-) -> dict[str, Any] | None:
-    """I3 for a constraint: the model delivers the request that sets the column."""
-
-    model = LlmClient.from_env()
-    if model is None:
-        stages.append(StageRecord("I3", False, "no model configured for I3 constraint"))
-        return None
-    accepted: list[dict[str, Any]] = []
-
-    def validate(reply: dict[str, Any]) -> tuple[bool, str]:
-        method = str(reply.get("method") or "POST").upper()
-        if method not in ("GET", "POST"):
-            return False, "method must be GET or POST"
-        url = str(reply.get("url") or "")
-        split_url = urlsplit(url)
-        base = urlsplit(base_url)
-        if split_url.scheme not in ("http", "https") or not split_url.netloc:
-            return False, "url must be an absolute http(s) address"
-        if (split_url.scheme, split_url.netloc) != (base.scheme, base.netloc):
-            return False, "the url must stay on the target origin"
-        raw_query = reply.get("query")
-        raw_params = reply.get("params")
-        if raw_query is not None and not isinstance(raw_query, dict):
-            return False, "query must be an object of name: value"
-        if raw_params is not None and not isinstance(raw_params, dict):
-            return False, "params must be an object of name: value"
-        accepted.append(
-            {
-                "method": method,
-                "url": url,
-                "query": {
-                    str(key): str(item)
-                    for key, item in (raw_query or {}).items()
-                    if item is not None
-                },
-                "params": {
-                    str(key): str(item)
-                    for key, item in (raw_params or {}).items()
-                    if item is not None
-                },
-                "account": str(reply.get("account") or ""),
-                "why": str(reply.get("why") or ""),
-            }
-        )
-        return True, ""
-
-    form_lines: list[str] = []
-    for form in forms[:5]:
-        fields = getattr(form, "fields", {})
-        if isinstance(fields, dict):
-            mapping = {str(key): str(item) for key, item in fields.items()}
-        else:
-            mapping = {
-                str(getattr(field, "name", "")): str(getattr(field, "value", ""))
-                for field in fields or []
-            }
-        form_lines.append(
-            f"{form.action} ({form.method}) fields: "
-            + json.dumps(mapping, ensure_ascii=False)
-        )
-    await run_investigation(
-        model,
-        kernel.call,
-        agent="inject",
-        stage="I3 constraint value",
-        task=(
-            f"Deliver the request that makes the application set {table}.{column} to "
-            f"{value!r}. The column is written by the code at {sink_file}:{sink_line}. "
-            "Use the page that legally reaches that write point, its form action, the "
-            "session/account it needs, and the parameter names the source uses. The "
-            "framework puts the wanted value into the column's parameter before sending, "
-            "so just deliver the request."
-        ),
-        context=chr(10).join(
-            part
-            for part in (
-                f"site root: {base_url}",
-                f"sink: {sink_file}:{sink_line}",
-                f"column to set: {table}.{column} = {value!r}",
-                f"what must become true (from I0.5): {requirement}" if requirement else "",
-                f"parameter the source uses for it: {parameter}",
-                f"pages and forms already found: {json.dumps(form_lines, ensure_ascii=False)}",
-                f"the statement that writes the column (raw source): {statement}",
-                evidence,
-                f"accounts: {json.dumps(accounts, ensure_ascii=False)}",
-                f"feedback from the last attempt: {feedback}" if feedback else "",
-                "source around the write point:",
-                text[:3000],
-            )
-            if part
-        ),
-        tools=["source_read", "source_grep", "form_parse", "http_request", "includer_trace", "db_read"],
-        submit_schema=(
-            '{"method": "POST|GET", "url": "http://host/path.php", '
-            '"query": {"<name>": "<value>"}, "params": {"<field>": "<value>"}, '
-            '"account": "<label or empty>", '
-            '"why": "<what in the source shows this request sets the column>"}'
-        ),
-        validate=validate,
-        notes=notes,
-        prior=prior_facts(notes, db=True),
-    )
-    return accepted[-1] if accepted else None
-
-
-def _login_wall(response: dict[str, Any]) -> bool:
-    """Whether the page we got back is the application's login form."""
-
-    status = int(response.get("status") or 0)
-    final_url = str(response.get("final_url") or "")
-    if "login" in final_url.lower():
-        return True
-    chain = response.get("redirect_chain") or []
-    location = ""
-    if isinstance(chain, list) and chain and isinstance(chain[-1], dict):
-        location = str(chain[-1].get("location") or "")
-    return looks_like_login(status, location, str(response.get("body") or ""))
-
-
-def _constraint_evidence(notes: dict[str, Any]) -> str:
-    """Raw first-hand facts: the SQL that carried the payload in, and the read-point probe."""
-    parts: list[str] = []
-    carried = notes.get("payload_write_sql") or []
-    if carried:
-        lines = ["the SQL that carried the payload into the database (raw):"]
-        for item in carried:
-            lines.append(
-                f"- {item.get('sql')} [last_insert_id={item.get('last_insert_id')} "
-                f"affected={item.get('affected_rows')}]"
-            )
-        parts.append("\n".join(lines))
-    tried = notes.get("constraint_evidence") or []
-    if tried:
-        last = tried[-1]
-        request = last.get("request") or {}
-        lines = ["the constraint action sent last time (raw):"]
-        lines.append(
-            f"- request: {request.get('method')} {request.get('url')} "
-            f"{json.dumps(request.get('params') or {}, ensure_ascii=False)} "
-            f"account={request.get('account_label') or ''}"
-        )
-        lines.append(f"- response: status={last.get('status')}")
-        if last.get("executed"):
-            for query in (last.get("queries") or [])[:2]:
-                lines.append(
-                    f"- the write point executed: {query.get('sql')} "
-                    f"[affected={query.get('affected_rows')}]"
-                )
-        else:
-            lines.append("- the write point did not execute any statement")
-        parts.append("\n".join(lines))
-    return "\n".join(parts)
-
-
 async def _probe_read_point(
     kernel: Kernel,
     *,
@@ -2831,6 +2665,19 @@ async def _probe_read_point(
         ],
         "rows": rows,
     }
+
+
+def _login_wall(response: dict[str, Any]) -> bool:
+    final = str(response.get("final_url") or "")
+    if "login" in final.lower():
+        return True
+    chain = response.get("redirect_chain") or []
+    location = ""
+    if chain and isinstance(chain[-1], dict):
+        location = str(chain[-1].get("location") or "")
+    return looks_like_login(
+        int(response.get("status") or 0), location, str(response.get("body") or "")
+    )
 
 
 async def _run_constraint_action(
@@ -3040,6 +2887,8 @@ async def _apply_constraint_via_entry(
             stages=stages,
             feedback=entry_feedback,
             prior="",
+            constraint_task=str(constraint.get("requirement") or "")
+            or f"{table}.{column} = {value}",
         )
         info["entry_page"] = page_url
         if i2_verdict:
@@ -3050,30 +2899,24 @@ async def _apply_constraint_via_entry(
             params[0] if len(params) == 1 else column
         )
         feedback = entry_feedback
-        for _attempt in range(3):
-            plan = await _stage_i3_constraint(
-                kernel=kernel,
-                base_url=base_url,
-                table=table,
-                column=column,
-                value=value,
-                parameter=parameter,
-                forms=forms,
-                sink_file=point["file"],
-                sink_line=point["line"],
-                text=text,
-                accounts=accounts,
-                feedback=feedback,
-                notes=notes,
-                stages=stages,
-                statement=str(constraint.get("sql") or "") or text[:2000],
-                evidence=_constraint_evidence(notes),
-                requirement=str(constraint.get("requirement") or ""),
+        for _attempt in range(1):
+            raw_template = notes.get("request_template")
+            template: dict[str, Any] = (
+                raw_template if isinstance(raw_template, dict) else {}
             )
-            if plan is None:
+            if not template:
                 break
-            query_values = dict(plan["query"])
-            body_values = dict(plan["params"])
+            plan = {
+                "method": template.get("method") or "GET",
+                "url": str(template.get("url") or ""),
+                "query": dict(template.get("query") or {}),
+                "params": dict(template.get("params") or {}),
+                "account": str(template.get("account") or ""),
+            }
+            query_raw = plan["query"] if isinstance(plan["query"], dict) else {}
+            body_raw = plan["params"] if isinstance(plan["params"], dict) else {}
+            query_values = {str(k): str(v) for k, v in query_raw.items()}
+            body_values = {str(k): str(v) for k, v in body_raw.items()}
             if parameter:
                 if parameter in query_values:
                     query_values[parameter] = value
@@ -3465,6 +3308,7 @@ async def _run_inject(
     cleanup: bool = True,
     pair_hints: list[dict[str, Any]] | None = None,
     verify_url: str | None = None,
+    read_payload: str = "",
     verify_entry: dict[str, Any] | None = None,
     verify_values: dict[str, str] | None = None,
     read_sql: str = "",
@@ -3600,19 +3444,28 @@ async def _run_inject(
         return await _finish(kernel, result)
 
     # ---- I3 Length budget: pick the widest writable column that fits the payload ----
-    payload, widths, column_limits, sink_class, constraints = await _stage_i3_payload(
-        kernel=kernel,
-        target=target,
-        payload_base=payload_base,
-        tag=tag,
-        payload_constraints=payload_constraints,
-        raw_slice=raw_slice,
-        learning=learning,
-        feedback=feedback,
-        shape_hint=shape_hint,
-        text=text,
-        notes=notes,
-        stages=stages,
+    if read_payload and not feedback and not shape_hint:
+        payload = read_payload if TAG_SLOT in read_payload else read_payload + TAG_SLOT
+        widths: dict[str, int | None] = {}
+        column_limits: dict[str, str] = {}
+        sink_class = sink_class_for(str(raw_slice.get("kind") or "Xss"))
+        constraints: dict[str, Any] = dict(payload_constraints or {})
+        stage("I3", True, "reused the payload that already ran in the trigger")
+        notes["payload_reused"] = True
+    else:
+        payload, widths, column_limits, sink_class, constraints = await _stage_i3_payload(
+            kernel=kernel,
+            target=target,
+            payload_base=payload_base,
+            tag=tag,
+            payload_constraints=payload_constraints,
+            raw_slice=raw_slice,
+            learning=learning,
+            feedback=feedback,
+            shape_hint=shape_hint,
+            text=text,
+            notes=notes,
+            stages=stages,
     )
 
     if not payload:
@@ -3944,6 +3797,7 @@ async def run_inject(
     client: ToolClient | None = None,
     cleanup: bool = True,
     pair_hints: list[dict[str, Any]] | None = None,
+    read_payload: str = "",
     verify_url: str | None = None,
     verify_entry: dict[str, Any] | None = None,
     verify_values: dict[str, str] | None = None,
@@ -3981,6 +3835,7 @@ async def run_inject(
             client=client,
             cleanup=cleanup,
             pair_hints=pair_hints,
+            read_payload=read_payload,
             verify_url=verify_url,
             verify_entry=verify_entry,
             verify_values=verify_values,
