@@ -10,6 +10,7 @@ from tia.inf.findings import (
     finding_db_only,
     finding_first_order,
     finding_second_order,
+    write_finding,
 )
 from tia.inf.store import Store
 
@@ -311,3 +312,37 @@ def test_the_payload_request_wins_over_a_later_constraint_template() -> None:
     assert label.startswith("POST http://app.test/write.php")
     assert "field `text`" in detail
     assert "admin.php" not in detail
+
+
+def test_the_same_endpoint_keeps_one_finding_across_payloads(tmp_path: Path) -> None:
+    store = Store(tmp_path / "tia.db")
+    notes_a = {
+        "sink": {"file": "includes/actions/write.php", "line": 27, "code": "INSERT"},
+        "payload": "<img src=x onerror=alert(1)>tag-a",
+        "payload_write_sql": [
+            {
+                "sql": "INSERT INTO d (t_id, text) VALUES (93, '<img>tag-a')",
+                "write": {"table": "d", "columns": ["t_id", "text"], "rows": [[93, "<img>tag-a"]]},
+            }
+        ],
+        "payload_request": {
+            "method": "POST",
+            "url": "http://app.test/write.php?action=write",
+            "query": {"action": "write"},
+            "params": {"text": "{{PAYLOAD}}"},
+        },
+        "read_url": "http://app.test/read.php",
+    }
+    notes_b = dict(notes_a)
+    notes_b["payload"] = "<img src=y onerror=alert(2)>tag-b"
+    notes_b["payload_write_sql"] = [
+        {
+            "sql": "INSERT INTO d (t_id, text) VALUES (94, '<img>tag-b')",
+            "write": {"table": "d", "columns": ["t_id", "text"], "rows": [[94, "<img>tag-b"]]},
+        }
+    ]
+    path_a = write_finding(store, kind="second_order", case_id="case-a", notes=notes_a)
+    path_b = write_finding(store, kind="second_order", case_id="case-b", notes=notes_b)
+    assert path_a is not None and path_b is not None
+    assert path_a == path_b
+    assert "tag-b" in path_a.read_text(encoding="utf-8")

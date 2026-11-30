@@ -118,6 +118,24 @@ def _request(notes: dict[str, Any]) -> tuple[str, str]:
     return f"(none) {base}".strip(), "no request recorded"
 
 
+def _request_key(notes: dict[str, Any]) -> str:
+    """Stable identity of the request endpoint, without the payload or the tag."""
+
+    for name in ("payload_request", "request_template"):
+        raw = notes.get(name)
+        if isinstance(raw, dict) and raw.get("url"):
+            method = str(raw.get("method") or "POST").upper()
+            return f"{method} {str(raw['url']).split('?', 1)[0]}"
+    entry = notes.get("entry")
+    if isinstance(entry, dict) and entry.get("url"):
+        return f"{str(entry.get('method') or 'POST').upper()} {str(entry['url']).split('?', 1)[0]}"
+    form = notes.get("form")
+    if isinstance(form, dict) and form.get("action"):
+        return f"{str(form.get('method') or 'POST').upper()} {str(form['action']).split('?', 1)[0]}"
+    label, _ = _request(notes)
+    return label.split(" field ", 1)[0]
+
+
 def _storage(notes: dict[str, Any]) -> str:
     written = notes.get("payload_write_sql")
     if isinstance(written, list):
@@ -732,7 +750,7 @@ def write_finding(
     # several lines of one page is one vulnerability, not three.
     sink_file = sink.split(":", 1)[0]
     key = hashlib.sha1(
-        "|".join([kind, sink_file, storage, request_label]).encode("utf-8")
+        "|".join([kind, sink_file, storage, _request_key(notes)]).encode("utf-8")
     ).hexdigest()[:8]
 
     directory = reports_root(store) / "vulnerabilities"
