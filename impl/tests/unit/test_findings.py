@@ -5,7 +5,12 @@ from pathlib import Path
 
 import pytest
 
-from tia.inf.findings import finding_db_only, finding_first_order, finding_second_order
+from tia.inf.findings import (
+    _request,
+    finding_db_only,
+    finding_first_order,
+    finding_second_order,
+)
 from tia.inf.store import Store
 
 
@@ -286,3 +291,23 @@ def test_sqli_finding_is_not_title_xss(tmp_path: Path, monkeypatch) -> None:
     assert "level=SQLI_CONFIRMED" in text
     index = (tmp_path / "reports" / "default" / "findings.md").read_text(encoding="utf-8")
     assert "Confirmed SQL injection" in index
+def test_the_payload_request_wins_over_a_later_constraint_template() -> None:
+    notes = {
+        "payload": "<img src=x>",
+        "payload_request": {
+            "method": "POST",
+            "url": "http://app.test/write.php",
+            "query": {"action": "write"},
+            "params": {"text": "{{PAYLOAD}}"},
+        },
+        "request_template": {
+            "method": "GET",
+            "url": "http://app.test/admin.php",
+            "query": {"action": "approve"},
+            "params": {},
+        },
+    }
+    label, detail = _request(notes)
+    assert label.startswith("POST http://app.test/write.php")
+    assert "field `text`" in detail
+    assert "admin.php" not in detail
