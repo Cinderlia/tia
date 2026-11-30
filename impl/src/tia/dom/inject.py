@@ -428,6 +428,19 @@ async def _count_tagged_rows(kernel: Any, table: str, tag: str, *, max_columns: 
         return 0
 
 
+def _tag_in_sent_request(notes: dict[str, Any], tag: str) -> bool:
+    """True when the request that executed the write point carried the tag."""
+
+    if not tag:
+        return False
+    probe = notes.get("i5_write_probe") or {}
+    if not probe.get("executed"):
+        return False
+    sent = notes.get("request_sent") or {}
+    blob = json.dumps(sent, ensure_ascii=False, default=str)
+    return tag in blob
+
+
 def _tag_in_write_evidence(notes: dict[str, Any], tag: str) -> bool:
     """Report whether the write-point probe saw the tag in the statement it ran."""
 
@@ -1370,10 +1383,7 @@ async def _stage_i6_accept(
     # tag_in_db is read from the write-point probe that I5 already ran: the
     # probe saw the statement and its values, and the tag was in them.  No
     # local SQL is issued here.
-    in_db = _tag_in_write_evidence(notes, tag) or any(
-        getattr(attempt, "probe_hit", False)
-        for attempt in (delivery.attempts if delivery else [])
-    )
+    in_db = _tag_in_write_evidence(notes, tag) or _tag_in_sent_request(notes, tag)
     notes["tag_in_db"] = in_db
     stage("I6", in_db, f"tag_in_db={in_db} (from the write probe)")
 

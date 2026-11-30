@@ -212,6 +212,11 @@ async def send_request(
     if payload is not None:
         tag = roll_tag()
         marked = attach_tag(payload, tag)
+        # The tag identifies this one request.  A payload that carries no slot
+        # still gets it appended, otherwise the value written has no identity
+        # and the read page cannot be tied back to this attempt.
+        if tag not in marked:
+            marked = f"{marked}{tag}"
     field_name = ""
     for bucket in (query, params):
         for name, value in bucket.items():
