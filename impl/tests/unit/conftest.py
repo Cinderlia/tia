@@ -38,7 +38,13 @@ class ScriptedModel:
                 "result": {
                     "url": root,
                     "method": "POST",
-                    "params": {"text": "{{PAYLOAD}}"},
+                    "params": {
+                        (
+                            re.search(r"^slice params: ([A-Za-z_][\w-]*)", user, re.M).group(1)
+                            if re.search(r"^slice params: ([A-Za-z_][\w-]*)", user, re.M)
+                            else "text"
+                        ): "{{PAYLOAD}}"
+                    },
                     "account": "",
                     "confidence": 80,
                     "why": "scripted test model",

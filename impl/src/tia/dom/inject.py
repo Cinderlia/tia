@@ -40,6 +40,15 @@ from tia.cap.investigate import prior_facts, run_investigation
 from tia.cap.locks import TableLocks
 from tia.cap.navigation import PageLocation
 from tia.cap.payload_plan import chain_context
+from tia.cap.placeholders import (
+    PAYLOAD,
+    PAYLOAD_JSON,
+    count_marks,
+    has_placeholder,
+)
+from tia.cap.placeholders import (
+    fill as fill_mark,
+)
 from tia.cap.request_plan import PlannedRequest, plan_request
 from tia.cap.requests import (
     endpoints_from_html,
@@ -750,6 +759,36 @@ async def _stage_i4_intersect(
     def stage(name: str, ok: bool, note: str) -> None:
         stages.append(StageRecord(stage=name, ok=ok, note=note))
 
+    template_raw = notes.get("request_template")
+    if isinstance(template_raw, dict) and notes.get("entry_fallback") != "endpoint":
+        merged = {
+            str(k): str(v)
+            for k, v in {
+                **(template_raw.get("query") or {}),
+                **(template_raw.get("params") or {}),
+            }.items()
+        }
+        holder = next(
+            (k for k, v in merged.items() if has_placeholder(v)),
+            "",
+        )
+        if holder:
+            merged[holder] = fill_mark(merged[holder], payload)[0]
+            forms = [
+                _Form(
+                    action=str(template_raw.get("url") or ""),
+                    method=str(template_raw.get("method") or "POST"),
+                    fields=merged,
+                    types={},
+                )
+            ]
+            candidates = [holder]
+            notes["entry_template"] = {
+                "url": str(template_raw.get("url") or ""),
+                "method": str(template_raw.get("method") or "POST"),
+                "field": holder,
+                "account": str(template_raw.get("account") or ""),
+            }
     fitting: list[tuple[int, str, str]] = []
     carrier = str(notes.get("payload_carrier") or "")
     param_columns = {parameter: column for column, parameter in column_params.items()}
@@ -890,22 +929,29 @@ async def _stage_i2_entry(
                     return False, f"{name} values must be scalars"
                 bucket[str(key)] = str(value)
         placeholders = sum(
-            1
-            for value in [*query.values(), *post.values()]
-            if "{{PAYLOAD}}" in value
+            count_marks(value) for value in [*query.values(), *post.values()]
         )
-        if placeholders > 1:
-            return False, "put the payload placeholder in at most one value"
         if constraint_task:
             if placeholders:
-                return False, "put the concrete value in the request, not {{PAYLOAD}}"
+                return False, (
+                    "this request must carry the concrete values the action "
+                    "needs; every value must be final"
+                )
             if not (query or post):
                 return False, "name the values that make the condition true"
-        elif placeholders == 0:
-            return False, (
-                "put the literal placeholder {{PAYLOAD}} in the value that "
-                "must carry the payload"
-            )
+        else:
+            if placeholders > 1:
+                return False, (
+                    "put exactly one payload placeholder in one value "
+                    "(" + PAYLOAD + " or " + PAYLOAD_JSON + ")"
+                )
+            if placeholders == 0:
+                return False, (
+                    "decide which single value carries the payload and mark it "
+                    "with exactly one placeholder: " + PAYLOAD + " inserts the "
+                    "payload as it is, " + PAYLOAD_JSON + " inserts it escaped for "
+                    "a JSON string"
+                )
         account = str(reply.get("account") or "")
         labels = {str(item.get("label") or "") for item in accounts}
         if account and account not in labels:
@@ -957,8 +1003,11 @@ async def _stage_i2_entry(
                 + constraint_task
                 + ". The write point it must reach is "
                 + f"{sink_file}:{sink_line}: name the page whose submission runs "
-                "exactly that statement. Put the concrete value in query or "
-                "params, never {{PAYLOAD}}."
+                "exactly that statement, not another handler that writes a similar "
+                "table. Put every value the request needs in query or params: "
+                "query holds the parameters the URL carries (routing, action "
+                "names), params holds the values the form posts. Never mix the two "
+                "objects."
             )
             if constraint_task
             else (
@@ -968,15 +1017,20 @@ async def _stage_i2_entry(
                 f"{sink_file}:{sink_line}: locate the page whose submission runs "
                 "exactly that statement, not another handler that writes a similar "
                 "table. Put values the URL carries (routing, action names) in "
-                "query, and values the form posts in params. Put the literal "
-                "placeholder {{PAYLOAD}} in exactly one value: the field this "
-                "slice writes. Do not put the payload, a probe value or a tag "
-                "anywhere else; the other values only navigate. If the page has no "
-                "form, still name the request a browser would make when it is "
-                "submitted. Example shape: {method: POST, url: <absolute page url>, "
-                "query: {<name>: <value>}, params: {<form field name>: <value>, "
-                "<field that carries the value>: {{PAYLOAD}}}, account: <label or "
-                "empty>, why: <source evidence>}."
+                "query, and values the form posts in params. Never mix the two "
+                "objects. Put exactly one payload placeholder in exactly one "
+                "value: the field this slice writes. " + PAYLOAD + " inserts the "
+                "payload as it is. " + PAYLOAD_JSON + " inserts the payload "
+                "escaped so it survives inside a JSON string: use it when the "
+                "server parses that value as JSON, for example params: {<json "
+                "field>: '{\"text\": \"" + PAYLOAD_JSON + "\"}'}. Do not put the "
+                "payload, a probe value or a tag anywhere else; the other values "
+                "only navigate. If the page has no form, still name the request a "
+                "browser would make when it is submitted. Example shape: {method: "
+                "POST, url: <absolute page url>, query: {<GET parameter>: <value>}, "
+                "params: {<POST form field>: <value>, <field that carries the "
+                "value>: " + PAYLOAD + "}, account: <label or empty>, why: <source "
+                "evidence>}."
             )
         ),
         context=chr(10).join(context_parts),
@@ -991,8 +1045,9 @@ async def _stage_i2_entry(
         ],
         submit_schema=(
             '{"method": "GET|POST", "url": "<absolute page url>", '
-            '"query": {"<name>": "<value>"}, '
-            '"params": {"<name>": "<value>"}, "account": "<label or empty>", '
+            '"query": {"<GET parameter>": "<value>"}, '
+            '"params": {"<POST parameter>": "<value>"}, '
+            '"account": "<label or empty>", '
             '"why": "<what in the source proves it>"}'
         ),
         validate=_accept_write_page,
@@ -1010,7 +1065,7 @@ async def _stage_i2_entry(
         params={
             key: value
             for key, value in {**template["query"], **template["params"]}.items()
-            if "{{PAYLOAD}}" not in value
+            if not has_placeholder(value)
         },
         account=str(template["account"]),
         confidence=90,
@@ -1787,6 +1842,99 @@ async def _stage_i5_deliver(
     ) -> dict[str, Any]:
         data = await kernel.call(tool, arguments, **kwargs)
         return data if isinstance(data, dict) else {}
+
+    template_raw = notes.get("request_template")
+    if (
+        isinstance(template_raw, dict)
+        and not feedback
+        and not copy_only
+        and not chain_only
+    ):
+        attempt_tag = roll_tag()
+        tagged_query = {
+            str(k): attach_tag(str(v), attempt_tag)
+            for k, v in (template_raw.get("query") or {}).items()
+        }
+        tagged_body = {
+            str(k): attach_tag(str(v), attempt_tag)
+            for k, v in (template_raw.get("params") or {}).items()
+        }
+        marked = attach_tag(payload, attempt_tag)
+        field = ""
+        for bucket in (tagged_query, tagged_body):
+            for name, value in bucket.items():
+                filled, replaced = fill_mark(value, marked)
+                if replaced:
+                    bucket[name] = filled
+                    if not field:
+                        field = name
+        if not field:
+            stage("I5", False, "the request template has no payload placeholder")
+            return None, {}, marked, "ENV_ERROR"
+        method = str(template_raw.get("method") or "POST").upper()
+        url = str(template_raw.get("url") or "")
+        if tagged_query:
+            url = url + ("&" if "?" in url else "?") + urlencode(tagged_query)
+        account = str(template_raw.get("account") or "")
+        request: dict[str, Any] = {"method": method, "url": url}
+        if method == "POST" and tagged_body:
+            request["body"] = urlencode(tagged_body)
+            request["headers"] = {
+                "Content-Type": "application/x-www-form-urlencoded"
+            }
+        if account:
+            request["account_label"] = account
+        evidence = await _run_constraint_action(
+            kernel,
+            case_id=case_id,
+            point={"file": sink_file, "line": sink_line},
+            request=request,
+            notes=notes,
+        )
+        notes.setdefault("attempt_tags", []).append(attempt_tag)
+        response = evidence.get("response") or {}
+        plan = PlannedRequest(
+            url=url,
+            method=method,
+            values={**tagged_query, **tagged_body},
+            payload_field=field,
+            source="template",
+            reason="I2 named this request",
+        )
+        attempt = DeliveryAttempt(
+            round=1,
+            method=method,
+            url=url,
+            values={**tagged_query, **tagged_body},
+            payload=marked,
+            tag=attempt_tag,
+            status=response.get("status"),
+            content_type=str(response.get("content_type") or ""),
+            html=str(response.get("body") or ""),
+            probe_hit=bool(evidence.get("executed")),
+            plan_source="template",
+            account=account,
+        )
+        template_delivery = Delivery(plan=plan, attempts=[attempt], tag=attempt_tag)
+        submitted_info: dict[str, Any] = {
+            "method": method,
+            "url": url,
+            "values": {**tagged_query, **tagged_body},
+            "account": account,
+        }
+        if evidence.get("executed"):
+            stage("I5", True, f"sent the request I2 named; the write point ran ({field})")
+            notes["payload"] = marked
+            return template_delivery, submitted_info, marked, ""
+        stage("I5", False, "the request I2 named did not reach the write point")
+        notes["write_failure_evidence"] = {
+            "method": method,
+            "url": url,
+            "values": {**tagged_query, **tagged_body},
+            "error": evidence.get("error") or "the write point did not run",
+            "feedback": evidence.get("feedback") or "",
+        }
+        return None, submitted_info, marked, "WRITE_NOT_REACHED"
 
     model = LlmClient.from_env()
     if model is None:
@@ -3475,25 +3623,49 @@ async def _run_inject(
         return await _finish(kernel, result)
 
     # ---- I4 Intersect: field and column that fit the payload ----
-    state = await _stage_i4_intersect(
-        kernel=kernel,
-        target=target,
-        tag=tag,
-        candidates=candidates,
-        column_params=column_params,
-        widths=widths,
-        payload=payload,
-        forms=forms,
-        source=source,
-        notes=notes,
-        result=result,
-        stages=stages,
+    # I4 is retired: the request template names the value's place, so local code
+    # no longer intersects form fields with columns. The function is kept for
+    # reference but is never called.
+    # state = await _stage_i4_intersect(
+    #     kernel=kernel,
+    #     target=target,
+    #     tag=tag,
+    #     candidates=candidates,
+    #     column_params=column_params,
+    #     widths=widths,
+    #     payload=payload,
+    #     forms=forms,
+    #     source=source,
+    #     notes=notes,
+    #     result=result,
+    #     stages=stages,
+    # )
+    state: dict[str, Any] = {
+        "kernel": kernel,
+        "case_id": result.case_id,
+        "tag": tag,
+        "pending": False,
+        "parents": [],
+        "snapshots": {},
+        "table": str(target.get("table") or ""),
+        "column": str(target.get("column") or ""),
+    }
+    template_info = notes.get("entry_template")
+    holder = (
+        str(template_info.get("field") or "")
+        if isinstance(template_info, dict)
+        else ""
     )
-    _stage_trace(notes, "I4", "field and column intersected" if state else "no field fits")
-    if state is None:
-        return await _finish(kernel, result)
-    form = state["form"]
-    field_name = str(state["field_name"])
+    field_name = holder or (candidates[0] if candidates else str(target.get("column") or ""))
+    form = forms[0] if forms else _Form(
+        action=str(notes.get("write_url") or base_url),
+        method="POST",
+        fields={field_name: payload},
+        types={},
+    )
+    state["form"] = form
+    state["field_name"] = field_name
+    _ACTIVE_CLEANUP.set(state)
 
     # ---- I5 delivery: use the application's own form ----
     delivery, submitted, payload, delivery_failure = await _stage_i5_deliver(
