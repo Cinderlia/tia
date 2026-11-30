@@ -38,7 +38,7 @@ from tia.cap.extra_constraints import accept_constraints
 from tia.cap.forms import FormField, PageForm, forms_from_document
 from tia.cap.investigate import prior_facts, run_investigation
 from tia.cap.locks import TableLocks
-from tia.cap.navigation import PageLocation, accept_location
+from tia.cap.navigation import PageLocation
 from tia.cap.payload_plan import chain_context
 from tia.cap.request_plan import PlannedRequest, plan_request
 from tia.cap.requests import (
@@ -654,14 +654,6 @@ async def _stage_i3_payload(
         candidate = str(reply.get("payload") or "")
         if not candidate:
             return False, "payload must not be empty"
-        carrier = str(reply.get("carrier") or "").strip()
-        if not carrier:
-            return False, (
-                "name the request parameter that must carry the payload in "
-                '"carrier" (for example "text" or "comment")'
-            )
-        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", carrier):
-            return False, f"carrier {carrier!r} is not a plain parameter name"
         if TAG_SLOT in candidate:
             return False, (
                 "payload must not contain a tag; the framework appends its own "
@@ -673,7 +665,6 @@ async def _stage_i3_payload(
                 f"most {budget_value}; the framework also appends a 5-char tag"
             )
         accepted_payloads.append((candidate, str(reply.get("why") or "")))
-        notes["payload_carrier"] = carrier
         return True, ""
 
     context = [
@@ -701,8 +692,8 @@ async def _stage_i3_payload(
             "block, a javascript: url, template syntax that the app evaluates). "
             "Do not assume a particular function is allowed to run; execution "
             "is what the harness detects, not a dialog. Do not add any tag or "
-            "placeholder: name in carrier the request parameter that must carry "
-            "the value, and stay within the column length budget. Read the sink "
+            "placeholder: the request shape already marks where the value goes. "
+            "Stay within the column length budget. Read the sink "
             "and its filters before answering."
         ),
         context=chr(10).join(context),
@@ -716,7 +707,6 @@ async def _stage_i3_payload(
         ],
         submit_schema=(
             '{"payload": "<executable attack vector>", '
-            '"carrier": "<request parameter that must carry it>", '
             '"why": "<what in the sink proves it executes>"}'
         ),
         validate=_accept_payload,
@@ -871,15 +861,69 @@ async def _stage_i2_entry(
         data = await call(tool, arguments, **kwargs)
         return data if isinstance(data, dict) else {}
 
+    templates: list[dict[str, Any]] = []
+
     def _accept_write_page(reply: dict[str, Any]) -> tuple[bool, str]:
-        location = accept_location(reply, base_url=site_root, accounts=accounts)
-        if location is None:
-            return False, (
-                "url must be an absolute http(s) address on the target origin; "
-                "method GET or POST; at most 8 scalar params; the parameters "
-                "navigate the page, they are never the payload"
+        method = str(reply.get("method") or "GET").upper()
+        if method not in ("GET", "POST"):
+            return False, "method must be GET or POST"
+        url = str(reply.get("url") or "")
+        base = urlsplit(site_root)
+        split_url = urlsplit(url)
+        if (
+            split_url.scheme not in ("http", "https")
+            or not split_url.netloc
+            or (split_url.scheme, split_url.netloc) != (base.scheme, base.netloc)
+        ):
+            return False, "url must be an absolute http(s) address on the target origin"
+        query: dict[str, str] = {}
+        post: dict[str, str] = {}
+        for name, bucket in (("query", query), ("params", post)):
+            raw = reply.get(name)
+            if raw is None:
+                continue
+            if not isinstance(raw, dict):
+                return False, f"{name} must be an object of name: value"
+            for key, value in raw.items():
+                if isinstance(value, (dict, list)):
+                    return False, f"{name} values must be scalars"
+                bucket[str(key)] = str(value)
+        params_names = [str(item) for item in params]
+        placeholders = sum(
+            1
+            for value in [*query.values(), *post.values()]
+            if "{{PAYLOAD}}" in value
+        )
+        if placeholders > 1:
+            return False, "put the payload placeholder in at most one value"
+        if placeholders == 0:
+            carrier = next(
+                (name for name in params_names if name in query or name in post),
+                params_names[0] if params_names else "",
             )
-        accepted.append(location)
+            if not carrier:
+                return False, (
+                    "put the literal placeholder {{PAYLOAD}} in the value that "
+                    "must carry the payload"
+                )
+            if carrier in post:
+                post[carrier] = "{{PAYLOAD}}"
+            else:
+                query[carrier] = "{{PAYLOAD}}"
+        account = str(reply.get("account") or "")
+        labels = {str(item.get("label") or "") for item in accounts}
+        if account and account not in labels:
+            return False, "account must be one of: " + ", ".join(sorted(labels))
+        templates.append(
+            {
+                "method": method,
+                "url": url,
+                "query": query,
+                "params": post,
+                "account": account,
+                "why": str(reply.get("why") or ""),
+            }
+        )
         return True, ""
 
     nodes = [
@@ -917,9 +961,16 @@ async def _stage_i2_entry(
             "open that page. The write point this slice reaches is "
             f"{sink_file}:{sink_line}: locate the page whose submission runs "
             "exactly that statement, not another handler that writes a similar "
-            "table. Do not put the payload, a probe value or a tag in the "
-            "parameters; they only navigate. If the page has no form, still "
-            "name the request a browser would make when that form is submitted."
+            "table. Put values the URL carries (routing, action names) in "
+            "query, and values the form posts in params. Put the literal "
+            "placeholder {{PAYLOAD}} in exactly one value: the field this slice "
+            "writes. Do not put the payload, a probe value or a tag anywhere "
+            "else; the other values only navigate. If the page has no form, "
+            "still name the request a browser would make when it is submitted. "
+            "Example shape: {method: POST, url: <absolute page url>, "
+            "query: {<name>: <value>}, params: {<form field name>: <value>, "
+            "<field that carries the value>: {{PAYLOAD}}}, "
+            "account: <label or empty>, why: <source evidence>}."
         ),
         context=chr(10).join(context_parts),
         tools=[
@@ -932,18 +983,34 @@ async def _stage_i2_entry(
             "http_request",
         ],
         submit_schema=(
-            '{"url": "<absolute page url>", "method": "GET|POST", '
+            '{"method": "GET|POST", "url": "<absolute page url>", '
+            '"query": {"<name>": "<value>"}, '
             '"params": {"<name>": "<value>"}, "account": "<label or empty>", '
-            '"confidence": 0-100, "why": "<what in the source proves it>"}'
+            '"why": "<what in the source proves it>"}'
         ),
         validate=_accept_write_page,
         notes=notes,
         prior=prior if prior is not None else prior_facts(notes),
     )
-    if not accepted:
+    if not templates:
         stage("I2", False, "no write page was located")
         return [], [], {}, base_url, "PATH_UNREACHABLE"
-    write_location = accepted[-1]
+    template = dict(templates[-1])
+    notes["request_template"] = template
+    write_location = PageLocation(
+        url=str(template["url"]),
+        method=str(template["method"]),
+        params={
+            key: value
+            for key, value in {**template["query"], **template["params"]}.items()
+            if "{{PAYLOAD}}" not in value
+        },
+        account=str(template["account"]),
+        confidence=90,
+        why=str(template["why"]),
+        source="model",
+    )
+    accepted.append(write_location)
     page_url = write_location.url
     notes["write_url"] = page_url
     if write_location is not None:
