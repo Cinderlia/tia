@@ -2815,18 +2815,25 @@ def _is_token(name: str) -> bool:
     return any(key in low for key in _TOKEN_NAMES)
 
 
-async def _action_tokens(kernel: Kernel, *, url: str, account: str) -> dict[str, str]:
+async def _action_tokens(
+    kernel: Kernel, *, url: str, account: str, params: dict[str, Any] | None = None
+) -> dict[str, str]:
     """Read the entry page and copy the CSRF-ish values it publishes.
 
     The page itself knows the token (a hidden input or a link), so the action
-    request is assembled from what the application said, not from a guess.
+    request is assembled from what the application said, not from a guess.  A
+    failed read just means no token: the planned request still goes out.
     """
     arguments: dict[str, Any] = {"url": url, "method": "GET"}
+    if params:
+        arguments["params"] = dict(params)
     if account:
         arguments["account_label"] = account
     try:
         page = await kernel.call("http_request", arguments)
     except (ToolCallError, ToolError):
+        return {}
+    if int((page or {}).get("status") or 0) >= 400:
         return {}
     body = str((page or {}).get("body") or "")
     found: dict[str, str] = {}
@@ -2998,8 +3005,15 @@ async def _apply_constraint_via_entry(
             info["parameter"] = parameter
             info["fields"] = sorted(info["values"])
             token_account = str(plan.get("account") or "")
+            # Read the page with the GET part of the plan only; a POST body is
+            # not sent on this read.  Missing tokens are filled from the page.
             for name, token in (
-                await _action_tokens(kernel, url=str(plan["url"]), account=token_account)
+                await _action_tokens(
+                    kernel,
+                    url=str(plan["url"]),
+                    account=token_account,
+                    params=query_values,
+                )
             ).items():
                 if name in query_values or name in body_values:
                     continue
