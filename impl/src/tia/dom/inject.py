@@ -843,8 +843,10 @@ async def _stage_i2_entry(
         stage("I2", False, "no model configured for I2")
         return [], [], {}, base_url, "ENV_ERROR"
 
-    async def _investigate_call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        data = await call(tool, arguments)
+    async def _investigate_call(
+        tool: str, arguments: dict[str, Any], **kwargs: Any
+    ) -> dict[str, Any]:
+        data = await call(tool, arguments, **kwargs)
         return data if isinstance(data, dict) else {}
 
     def _accept_write_page(reply: dict[str, Any]) -> tuple[bool, str]:
@@ -2043,11 +2045,11 @@ async def _stage_i5_deliver(
         ] = []
 
         async def _investigate_call(
-            tool: str, arguments: dict[str, Any]
+            tool: str, arguments: dict[str, Any], **kwargs: Any
         ) -> dict[str, Any]:
             if tool == "send_write_request":
                 return await _send_tool(arguments)
-            return await call(tool, arguments)
+            return await call(tool, arguments, **kwargs)
 
         def _accept_submit(reply: dict[str, Any]) -> tuple[bool, str]:
             parsed = _parse_request(reply)
@@ -2517,6 +2519,7 @@ async def _stage_i3_constraint(
     stages: list[StageRecord],
     statement: str = "",
     evidence: str = "",
+    requirement: str = "",
 ) -> dict[str, Any] | None:
     """I3 for a constraint: the model delivers the request that sets the column."""
 
@@ -2596,6 +2599,7 @@ async def _stage_i3_constraint(
                 f"site root: {base_url}",
                 f"sink: {sink_file}:{sink_line}",
                 f"column to set: {table}.{column} = {value!r}",
+                f"what must become true (from I0.5): {requirement}" if requirement else "",
                 f"parameter the source uses for it: {parameter}",
                 f"pages and forms already found: {json.dumps(form_lines, ensure_ascii=False)}",
                 f"the statement that writes the column (raw source): {statement}",
@@ -2647,17 +2651,6 @@ def _constraint_evidence(notes: dict[str, Any]) -> str:
                 f"affected={item.get('affected_rows')}]"
             )
         parts.append("\n".join(lines))
-    probe = notes.get("i0_5_read_probe") or {}
-    if probe.get("queries"):
-        lines = [f"the read point {probe.get('read_point')} returned (raw):"]
-        for query in probe["queries"][:3]:
-            lines.append(f"- SQL: {query.get('sql')}")
-            rows = query.get("rows") or []
-            if rows:
-                lines.append(f"  rows: {json.dumps(rows[:5], ensure_ascii=False)}")
-        parts.append("\n".join(lines))
-    elif probe.get("error"):
-        parts.append(f"the read-point probe did not return output: {probe['error']}")
     tried = notes.get("constraint_evidence") or []
     if tried:
         last = tried[-1]
@@ -2671,7 +2664,10 @@ def _constraint_evidence(notes: dict[str, Any]) -> str:
         lines.append(f"- response: status={last.get('status')}")
         if last.get("executed"):
             for query in (last.get("queries") or [])[:2]:
-                lines.append(f"- the write point executed: {query.get('sql')}")
+                lines.append(
+                    f"- the write point executed: {query.get('sql')} "
+                    f"[affected={query.get('affected_rows')}]"
+                )
         else:
             lines.append("- the write point did not execute any statement")
         parts.append("\n".join(lines))
@@ -2901,15 +2897,17 @@ async def _apply_constraint_via_entry(
             stages=stages,
             statement=str(constraint.get("sql") or "") or text[:2000],
             evidence=_constraint_evidence(notes),
+            requirement=str(constraint.get("requirement") or ""),
         )
         if plan is None:
             break
         query_values = dict(plan["query"])
         body_values = dict(plan["params"])
-        if parameter in query_values:
-            query_values[parameter] = value
-        else:
-            body_values[parameter] = value
+        if parameter:
+            if parameter in query_values:
+                query_values[parameter] = value
+            else:
+                body_values[parameter] = value
         info["values"] = {**query_values, **body_values}
         info["query"] = dict(query_values)
         info["params"] = dict(body_values)
@@ -3009,6 +3007,28 @@ async def _apply_constraint_via_entry(
                 f"body={str(response.get('body') or '')[:400]!r}. the probe saw no "
                 "statement at the write point; complete the request so the "
                 "application runs that statement."
+            )
+            continue
+        writes = [q for q in evidence["queries"] if q.get("write")]
+        affected = [q.get("affected_rows") for q in writes]
+        counts = [a for a in affected if isinstance(a, int)]
+        if writes and counts and not any(a > 0 for a in counts):
+            stage(
+                "I3",
+                False,
+                f"WRITE_POINT_EXECUTED_NOTHING {point['file']}:{point['line']}",
+            )
+            executed = "; ".join(
+                f"{q.get('sql')} [affected={q.get('affected_rows')}]"
+                for q in writes[:2]
+            )
+            feedback = (
+                f"the write point executed, but changed no row. request: "
+                f"{plan['method']} {plan['url']} "
+                f"values={json.dumps(info['values'], ensure_ascii=False)} "
+                f"account={plan['account']!r}. executed: {executed}. "
+                "use the row id from the payload write SQL above; the row this "
+                "request touched is not the row that carries the payload."
             )
             continue
         info["entry"] = {
@@ -3544,6 +3564,9 @@ async def _run_inject(
             for index, item in enumerate(sql_items[:3], start=1):
                 constraint: dict[str, Any] = {
                     "constraint_id": f"i0.5-{index}",
+                    "requirement": str(
+                        item.get("requirement") or item.get("constraint") or ""
+                    ),
                     "table": str(item.get("table") or ""),
                     "column": str(item.get("column") or ""),
                     "value": str(item.get("wanted") or item.get("value") or ""),
@@ -3562,7 +3585,7 @@ async def _run_inject(
                         table=constraint["table"],
                         column=constraint["column"],
                         op="set",
-                        value=constraint["value"],
+                        value=constraint["requirement"] or constraint["value"],
                         direction="constraint",
                     )
                     await respond_pairing(store, run_id)
@@ -3603,7 +3626,9 @@ async def _run_inject(
                 info["tried_write_slices"] = tried
                 notes.setdefault("constraint_steps", []).append(info)
                 if not applied.get("ok"):
-                    unresolved = f"{constraint.get('table')}.{constraint.get('column')}"
+                    unresolved = str(
+                        constraint.get("requirement") or "a constraint"
+                    )[:200]
                     break
                 point = dict(info.get("write_point") or {})
                 if run_id and point.get("file"):
@@ -3793,6 +3818,7 @@ async def _finish(kernel: Kernel, result: InjectResult, cleanup: bool = True) ->
     except ToolCallError:
         report = ""
     result.notes["account"] = os.environ.get("TIA_ACCOUNT") or "anonymous (no login)"
+    result.notes["budget_debug"] = kernel.usage_report()
     if result.case_id:
         get_runtime().store.merge_case_notes(result.case_id, result.notes)
     result.report = report

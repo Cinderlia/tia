@@ -86,18 +86,31 @@ class StepRecord:
 class Kernel:
     profile: str
     case_id: str | None = None
-    budget: int = 40
+    budget: int = 100
     client: ToolClient = field(default_factory=lambda: LocalToolClient(profile="trigger"))
     trace: list[StepRecord] = field(default_factory=list)
     used: int = 0
+    usage_by_stage: dict[str, int] = field(default_factory=dict)
     slice_id: str | None = None
     tool_errors: list[str] = field(default_factory=list)
     _recorder: ExperienceRecorder | None = None
+
+    def usage_report(self) -> dict[str, Any]:
+        """How much of the tool budget this case used, and where it went."""
+
+        by_stage = sorted(self.usage_by_stage.items(), key=lambda item: -item[1])
+        return {
+            "used": self.used,
+            "budget": self.budget,
+            "by_stage": dict(by_stage),
+            "top_stage": by_stage[0][0] if by_stage else "",
+        }
 
     def reset_budget(self) -> None:
         """Give the next phase inside this case its own tool-call allowance."""
 
         self.used = 0
+        self.usage_by_stage.clear()
 
     async def call(
         self,
@@ -105,12 +118,14 @@ class Kernel:
         arguments: dict[str, Any] | None = None,
         *,
         strict: bool = True,
+        charge: bool = False,
+        stage: str = "",
     ) -> Any:
         """Invoke a tool once; returns data on success, raises :class:`ToolCallError` on failure (in strict mode)."""
         args = dict(arguments or {})
         if self.case_id and "case_id" not in args and tool in {"db_read", "db_write", "db_undo"}:
             args["case_id"] = self.case_id
-        if tool not in UNCOUNTED:
+        if charge and tool not in UNCOUNTED:
             if self.used >= self.budget:
                 raise ToolCallError(
                     tool,
@@ -122,6 +137,8 @@ class Kernel:
                     ),
                 )
             self.used += 1
+            key = stage or "unknown"
+            self.usage_by_stage[key] = self.usage_by_stage.get(key, 0) + 1
 
         from tia.inf.calllog import case_scope
 

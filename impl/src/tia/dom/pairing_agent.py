@@ -373,7 +373,12 @@ async def respond(
     reader = _source_reader() if model is not None else None
     entries = {entry.slice_id: entry for entry in writes}
     for request in requests:
-        candidates = _pair_candidates(store, request, entries=writes)
+        candidates = _pair_candidates(
+            store,
+            request,
+            entries=writes,
+            limit=12 if str(request.get("kind") or "") == "constraint" else 5,
+        )
         if (
             model is not None
             and str(request.get("kind") or "") == "constraint"

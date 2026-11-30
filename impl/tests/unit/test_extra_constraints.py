@@ -34,7 +34,7 @@ def test_frequent_files_counts_the_slice_nodes() -> None:
     assert frequent_files(nodes, limit=2) == ["controller.php", "model.php"]
 
 
-def test_accept_constraints_drops_sql_without_a_column() -> None:
+def test_accept_constraints_keeps_a_sql_constraint_without_column_hints() -> None:
     accepted = accept_constraints(
         {
             "constraints": [
@@ -45,8 +45,9 @@ def test_accept_constraints_drops_sql_without_a_column() -> None:
             ]
         }
     )
-    assert [item["kind"] for item in accepted] == ["sql", "request"]
+    assert [item["kind"] for item in accepted] == ["sql", "sql", "request"]
     assert accepted[0]["wanted"] == "1"
+    assert accepted[1]["requirement"] == "broken"
 
 
 @pytest.mark.asyncio

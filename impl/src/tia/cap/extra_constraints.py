@@ -38,17 +38,20 @@ evidence decides; do not assume a shape.
 Return at most five constraints as JSON:
 {"constraints": [
   {"kind": "sql" | "request",
-   "constraint": "one sentence, in plain language",
+   "requirement": "plain language: what must become true, and for which row; name the row id from the write SQL when the evidence gives one",
    "evidence": "file:line or the SQL predicate that proves it",
-   "table": "table name (sql only)",
-   "column": "column name (sql only)",
-   "wanted": "the value the column must have (sql only)",
+   "table": "table name, when the evidence names it (optional)",
+   "column": "column name, when the evidence names it (optional)",
+   "wanted": "the value the column must have, when one is required (optional)",
    "read_point": "file:line of the read-path line that applies the constraint",
-   "write_point": "file:line of the application statement that sets it (sql only)",
-   "sql": "the raw application statement that sets it, copied whole from the source (sql only)",
+   "write_point": "file:line of the application statement that sets it, if the source shows it",
+   "sql": "the raw application statement that sets it, copied whole from the source (optional)",
    "action": "the application action/page that sets it, if the trace shows one",
    "why": "why this explains the difference"}
 ]}
+The requirement is the contract downstream stages act on; keep it concrete and
+self-contained, but do NOT force a fixed template. Use the table/column fields
+only as hints when the evidence names them.
 
 Rules:
 - Only report constraints the evidence supports; an empty list is a valid answer.
@@ -150,11 +153,14 @@ def accept_constraints(reply: Any) -> list[dict[str, str]]:
         kind = str(item.get("kind") or "").strip().lower()
         if kind not in {"request", "sql"}:
             continue
-        constraint = _clean(item.get("constraint"))
+        constraint = _clean(
+            item.get("requirement") or item.get("constraint"), 600
+        )
         if not constraint:
             continue
         row = {
             "kind": kind,
+            "requirement": constraint,
             "constraint": constraint,
             "evidence": _clean(item.get("evidence")),
             "why": _clean(item.get("why")),
@@ -163,8 +169,6 @@ def accept_constraints(reply: Any) -> list[dict[str, str]]:
             table = _clean(item.get("table"), 64)
             column = _clean(item.get("column"), 64)
             wanted = _clean(item.get("wanted"), 200)
-            if not table or not column:
-                continue
             row.update({"table": table, "column": column, "wanted": wanted})
             row["action"] = _clean(item.get("action"))
             point = _clean(item.get("read_point"), 200)

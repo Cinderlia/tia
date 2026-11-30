@@ -932,8 +932,10 @@ async def _stage_p1_locate(state: _TriggerState) -> TriggerResult | None:
     # parameters.  This is the P1 model call and it is the only one here.
     accounts = public_catalog(get_runtime().settings.accounts_path)
 
-    async def _investigate_call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        data = await kernel.call(tool, arguments)
+    async def _investigate_call(
+        tool: str, arguments: dict[str, Any], **kwargs: Any
+    ) -> dict[str, Any]:
+        data = await kernel.call(tool, arguments, **kwargs)
         return data if isinstance(data, dict) else {}
 
     def _accept_page(reply: dict[str, Any]) -> tuple[bool, str]:
@@ -1492,6 +1494,7 @@ async def _run_trigger(
     )
 
     def done(result: TriggerResult) -> TriggerResult:
+        result.notes["budget_debug"] = kernel.usage_report()
         record_case(rt.store, {"sinkFile": sink_file}, result.verdict, result.notes)
         return result
 

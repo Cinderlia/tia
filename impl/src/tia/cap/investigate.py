@@ -7,6 +7,7 @@ stage boundary, and the tools it can reach never change the application state.
 
 from __future__ import annotations
 
+import inspect
 import json
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
@@ -262,9 +263,31 @@ def _normalize_reply(reply: Any, tools: Sequence[str]) -> dict[str, Any]:
     return {"action": "submit", "result": reply}
 
 
+
+def _takes_charge(call: Callable[..., Awaitable[dict[str, Any]]]) -> bool:
+    try:
+        params = inspect.signature(call).parameters
+    except (TypeError, ValueError):
+        return False
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return True
+    return "charge" in params
+
+
+async def _invoke(
+    call: Callable[..., Awaitable[dict[str, Any]]],
+    name: str,
+    args: dict[str, Any],
+    stage: str,
+) -> dict[str, Any]:
+    if _takes_charge(call):
+        return await call(name, args, charge=True, stage=stage)
+    return await call(name, args)
+
+
 async def run_investigation(
     model: LlmClient | None,
-    call: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]],
+    call: Callable[..., Awaitable[dict[str, Any]]],
     *,
     agent: str,
     stage: str,
@@ -347,7 +370,9 @@ async def run_investigation(
             if name in tools and grace_left > 0:
                 grace_left -= 1
                 try:
-                    result = await call(name, grace_args)
+                    result = await _invoke(
+                        call, name, grace_args, f"{agent} {stage}"
+                    )
                     ok, error, summary = True, "", json.dumps(result, ensure_ascii=False)
                 except ToolCallError as exc:
                     ok, error, summary = False, str(exc), ""
@@ -394,7 +419,7 @@ async def run_investigation(
                 continue
             step = tool_steps + 1
             try:
-                data = await call(name, args)
+                data = await _invoke(call, name, args, f"{agent} {stage}")
             except ToolCallError as exc:
                 history.append(
                     {
