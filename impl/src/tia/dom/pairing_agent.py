@@ -194,7 +194,13 @@ Judge every candidate from the SQL and the source you are given:
 
 VALUE may be an integer, a string or a boolean; the application may pass it
 through the request, a cast or a default. Do not reward a slice just because it
-mentions the table. Reply with JSON only:
+mentions the table.
+
+When the SQL clearly writes a different column, score it 0-20: that is a
+mismatch you can prove from the statement. When the table or column cannot be
+read because the names are assembled dynamically, or the statement is not in the
+window, do not treat that as a mismatch: keep it and score it 40-69. Reply with
+JSON only:
 {"scores": [{"candidate_id": "...", "score": 0-100,
 "reason": "one sentence: the statement that settles it, or the link that is missing"}]}
 """

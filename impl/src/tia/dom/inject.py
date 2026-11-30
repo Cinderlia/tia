@@ -899,8 +899,11 @@ async def _stage_i2_entry(
         task=(
             "Find the page a real user fills in and submits so this sink stores "
             "data, and name it with the HTTP method and the parameters needed to "
-            "open that page. Do not put the payload, a probe value or a tag in "
-            "the parameters; they only navigate. If the page has no form, still "
+            "open that page. The write point this slice reaches is "
+            f"{sink_file}:{sink_line}: locate the page whose submission runs "
+            "exactly that statement, not another handler that writes a similar "
+            "table. Do not put the payload, a probe value or a tag in the "
+            "parameters; they only navigate. If the page has no form, still "
             "name the request a browser would make when that form is submitted."
         ),
         context=chr(10).join(context_parts),

@@ -642,8 +642,10 @@ async def _stage_d2_entry(
         stage="D2 page and entry",
         task=(
             "Locate the page that prints this sink and name the request parameters that "
-            "make it print. Read the sink, the code that includes it and the page's forms; "
-            "answer with the page url, the method, the parameters it needs and the account."
+            "make it print. The page you name must be the one whose request reaches "
+            f"exactly this sink at {file}:{line}; do not substitute a similar page. Read "
+            "the sink, the code that includes it and the page's forms; answer with the "
+            "page url, the method, the parameters it needs and the account."
         ),
         context=chr(10).join(
             [
