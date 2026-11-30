@@ -187,8 +187,8 @@ class ScriptedModel:
             return {
                 "action": "submit",
                 "result": {
-                    "payload": "<script>alert(1)</script>tia-tag-slot",
-                    "column": "comment",
+                    "payload": "<script>alert(1)</script>",
+                    "carrier": "content",
                     "why": "scripted test model puts the value into a script context",
                 },
             }

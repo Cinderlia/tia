@@ -654,18 +654,26 @@ async def _stage_i3_payload(
         candidate = str(reply.get("payload") or "")
         if not candidate:
             return False, "payload must not be empty"
-        if TAG_SLOT not in candidate:
+        carrier = str(reply.get("carrier") or "").strip()
+        if not carrier:
             return False, (
-                "payload must contain the literal placeholder "
-                f"{TAG_SLOT}; the framework replaces it with a random tag "
-                "after the last model call, so do not invent a tag yourself"
+                "name the request parameter that must carry the payload in "
+                '"carrier" (for example "text" or "comment")'
             )
-        if isinstance(budget_value, int) and len(candidate) > budget_value:
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", carrier):
+            return False, f"carrier {carrier!r} is not a plain parameter name"
+        if TAG_SLOT in candidate:
             return False, (
-                f"payload is {len(candidate)} chars, the column accepts at "
-                f"most {budget_value}"
+                "payload must not contain a tag; the framework appends its own "
+                "identity tag after the value, so write the attack vector only"
+            )
+        if isinstance(budget_value, int) and len(candidate) + len(TAG_SLOT) > budget_value:
+            return False, (
+                f"payload is {len(candidate)} chars and the column accepts at "
+                f"most {budget_value}; the framework also appends a 5-char tag"
             )
         accepted_payloads.append((candidate, str(reply.get("why") or "")))
+        notes["payload_carrier"] = carrier
         return True, ""
 
     context = [
@@ -687,11 +695,15 @@ async def _stage_i3_payload(
         agent="inject",
         stage="I3 rebuild payload" if feedback else "I3 payload",
         task=(
-            "Craft the payload that will be stored in the target column so the "
-            "read page renders it as executable markup. Keep the literal "
-            f"placeholder {TAG_SLOT} where the framework must place its tag; "
-            "stay within the column length budget. Read the sink and filters "
-            "before answering."
+            "Craft the attack vector that will be stored in the target column "
+            "and executed by the read page. It must run script in a browser: "
+            "any mechanism is fine (an element with an event handler, a script "
+            "block, a javascript: url, template syntax that the app evaluates). "
+            "Do not assume a particular function is allowed to run; execution "
+            "is what the harness detects, not a dialog. Do not add any tag or "
+            "placeholder: name in carrier the request parameter that must carry "
+            "the value, and stay within the column length budget. Read the sink "
+            "and its filters before answering."
         ),
         context=chr(10).join(context),
         tools=[
@@ -703,9 +715,9 @@ async def _stage_i3_payload(
             "trace_run",
         ],
         submit_schema=(
-            '{"payload": "<payload containing ' + TAG_SLOT + '>", '
-            '"column": "<column it is written to>", "why": "<what in the '
-            'sink proves it executes>"}'
+            '{"payload": "<executable attack vector>", '
+            '"carrier": "<request parameter that must carry it>", '
+            '"why": "<what in the sink proves it executes>"}'
         ),
         validate=_accept_payload,
         notes=notes,
@@ -714,11 +726,10 @@ async def _stage_i3_payload(
     if not accepted_payloads:
         stage("I3", False, "no payload was crafted for this column")
         return "", widths, column_limits, sink_class, constraints
-    # The tag is rolled per request, not before I3: keep the marker here so the
-    # value that reaches the write path and the value I6 looks for are one tag.
+    # The payload holds no tag: the delivery step rolls one tag for this one
+    # request and appends it to this value, so the value written and the value
+    # I6 looks for are the same.
     payload = str(accepted_payloads[-1][0])
-    if TAG_SLOT not in payload:
-        payload = payload + TAG_SLOT
     notes["payload_from_model"] = True
     notes["payload_model_reason"] = accepted_payloads[-1][1]
     stage("I3", True, "payload crafted by the model")
@@ -750,7 +761,10 @@ async def _stage_i4_intersect(
         stages.append(StageRecord(stage=name, ok=ok, note=note))
 
     fitting: list[tuple[int, str, str]] = []
+    carrier = str(notes.get("payload_carrier") or "")
     param_columns = {parameter: column for column, parameter in column_params.items()}
+    if carrier and carrier in candidates:
+        candidates = [carrier] + [item for item in candidates if item != carrier]
     for candidate in candidates:
         column = param_columns.get(candidate) or (
             candidate if candidate in target["columns"] else target["column"]
@@ -1973,27 +1987,24 @@ async def _stage_i5_deliver(
             for name, default in form.fields.items():
                 if default and name != field_name:
                     params.setdefault(str(name), str(default))
-            # The payload is the framework's material; the request must carry it
-            # somewhere, but where is the model's decision.
-            if not any(payload in str(item) for item in [*query.values(), *params.values()]):
-                return {
-                    "accepted": False,
-                    "error": (
-                        "the payload is missing from the request values; put the "
-                        "payload into the field the application reads"
-                    ),
-                }
+            # I4 chose the field, I3 wrote the value: the payload is the
+            # framework's material, so it is always placed here, not typed by
+            # the model.
+            params = dict(params)
+            params[field_name] = payload
             if len(attempts) >= WRITE_ATTEMPTS:
                 return {
                     "accepted": False,
                     "error": f"the write attempt budget ({WRITE_ATTEMPTS} sends) is spent",
                 }
-            # Roll the tag for this one request and put it where the marker is.
+            # Roll the tag for this one request; the value that reaches the
+            # application carries it, and I6 looks for this same tag.
             attempt_tag = roll_tag()
             tagged = {
                 str(key): attach_tag(str(value), attempt_tag)
                 for key, value in params.items()
             }
+            tagged[field_name] = attach_tag(str(payload), attempt_tag)
             tagged_query = {
                 str(key): attach_tag(str(value), attempt_tag)
                 for key, value in query.items()
@@ -2069,7 +2080,7 @@ async def _stage_i5_deliver(
         i5_context = [
             f"write handler: {form.action} ({entry_method})",
             f"payload goes through field: {field_name}",
-            f"payload to send (keep its marker): {payload}",
+            f"payload to send (the framework appends its tag): {payload}",
             f"page the form came from: {str(notes.get('entry_url') or base_url)}",
             "candidate fields: " + ", ".join(sorted(form.fields)),
             "page fields and their empty values: "
@@ -2125,11 +2136,14 @@ async def _stage_i5_deliver(
         )
         if submitted_plan:
             method, url, query, params, account = submitted_plan[-1]
+            params = dict(params)
+            params[field_name] = payload
             submitted_tag = roll_tag()
             submitted_values = {
                 str(key): attach_tag(str(value), submitted_tag)
                 for key, value in params.items()
             }
+            submitted_values[field_name] = attach_tag(str(payload), submitted_tag)
             submitted_query = {
                 str(key): attach_tag(str(value), submitted_tag)
                 for key, value in query.items()
