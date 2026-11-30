@@ -38,7 +38,7 @@ evidence decides; do not assume a shape.
 Return at most five constraints as JSON:
 {"constraints": [
   {"kind": "sql" | "request",
-   "requirement": "plain language: what must become true, and for which row; identify the row by where it came from (the row this run's write request created, the row carrying the marker, its description row) and, when the evidence shows a concrete key such as last_insert_id or a primary key, you may state that value literally too; keep it concrete and self-contained, without forcing a template",
+   "requirement": "plain language: what must become true, for which concrete row, and to what value; name the row by the keys the evidence gives (that is, state the real numbers/keys, do not leave them implied), and keep it self-contained; do not force a template",
    "evidence": "file:line or the SQL predicate that proves it",
    "table": "table name, when the evidence names it (optional)",
    "column": "column name, when the evidence names it (optional)",
@@ -52,6 +52,16 @@ Return at most five constraints as JSON:
 The requirement is the contract downstream stages act on; keep it concrete and
 self-contained, but do NOT force a fixed template. Use the table/column fields
 only as hints when the evidence names them.
+
+Every requirement must carry the real data a downstream stage needs to act and
+to check the result, all copied from the evidence rather than invented:
+- which row it applies to, identified by the keys the evidence shows (the id the
+  write request got back, the primary key of the row carrying the marker, the
+  join key of its description row), and
+- which column must change, and the exact value it must become.
+A requirement that only names a column, without saying which concrete row, is
+incomplete: downstream cannot tell whether it acted on the right row. State the
+row and the value in plain language; do not reduce it to a template.
 
 Rules:
 - Only report constraints the evidence supports; an empty list is a valid answer.
