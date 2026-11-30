@@ -631,7 +631,7 @@ async def run_flow_queue(
                 verify_url=read_url,
                 verify_entry=entry,
                 verify_values=(probe.notes or {}).get("read_entry_values"),
-                read_sql=str((probe.notes or {}).get("read_sql") or ""),
+                read_sql=(probe.notes or {}).get("read_sql") or "",
                 read_payload=str(
                     ((probe.notes or {}).get("payload_templates") or {}).get(
                         str((probe.notes or {}).get("payload_shape") or ""), ""
