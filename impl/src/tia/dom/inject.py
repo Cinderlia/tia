@@ -2972,7 +2972,7 @@ async def _apply_constraint_via_entry(
     accounts: list[dict[str, Any]],
     write_slice: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """I1 -> I2 -> I3: satisfy one condition through the app's own entry."""
+    """I1 -> I2 -> send -> I6: satisfy one condition through the app own entry."""
 
     def stage(name: str, ok: bool, note: str) -> None:
         stages.append(StageRecord(stage=name, ok=ok, note=note))
@@ -3086,11 +3086,8 @@ async def _apply_constraint_via_entry(
             body_raw = plan["params"] if isinstance(plan["params"], dict) else {}
             query_values = {str(k): str(v) for k, v in query_raw.items()}
             body_values = {str(k): str(v) for k, v in body_raw.items()}
-            if parameter:
-                if parameter in query_values:
-                    query_values[parameter] = value
-                else:
-                    body_values[parameter] = value
+            # The template names every concrete value; the local side
+            # must not overwrite one of them with the constraint value.
             info["values"] = {**query_values, **body_values}
             info["query"] = dict(query_values)
             info["params"] = dict(body_values)
@@ -3178,7 +3175,7 @@ async def _apply_constraint_via_entry(
                         "action needs, or change the request."
                     )
                     info["permission"] = feedback
-                    stage("I3", False, f"permission wall for {table}.{column}: {note}")
+                    stage("I5", False, f"permission wall for {table}.{column}: {note}")
                     continue
             info["status"] = response.get("status")
             info["account"] = plan["account"]
@@ -3200,7 +3197,7 @@ async def _apply_constraint_via_entry(
             )
             if not evidence["executed"]:
                 stage(
-                    "I3",
+                    "I5",
                     False,
                     f"WRITE_POINT_NOT_EXECUTED {point['file']}:{point['line']}",
                 )
@@ -3219,7 +3216,7 @@ async def _apply_constraint_via_entry(
             counts = [a for a in affected if isinstance(a, int)]
             if writes and counts and not any(a > 0 for a in counts):
                 stage(
-                    "I3",
+                    "I5",
                     False,
                     f"WRITE_POINT_EXECUTED_NOTHING {point['file']}:{point['line']}",
                 )
@@ -3227,7 +3224,7 @@ async def _apply_constraint_via_entry(
                     f"{q.get('sql')} [affected={q.get('affected_rows')}]"
                     for q in writes[:2]
                 )
-                feedback = (
+                entry_feedback = (
                     f"the write point executed, but changed no row. request: "
                     f"{plan['method']} {plan['url']} "
                     f"values={json.dumps(info['values'], ensure_ascii=False)} "
@@ -3236,7 +3233,8 @@ async def _apply_constraint_via_entry(
                     "request touched is not the row that carries the payload.\n"
                     + CONSTRAINT_RETRY_NOTICE
                 )
-                continue
+                feedback = entry_feedback
+                break
             info["entry"] = {
                 "method": plan["method"],
                 "url": plan["url"],
@@ -3256,14 +3254,14 @@ async def _apply_constraint_via_entry(
                 "column": column,
             }
             stage(
-                "I3",
+                "I5",
                 True,
                 f"the action for {table}.{column} reached the write point; acceptance decides",
             )
             return {"ok": True, "info": info}
 
         if entry_round < 2:
-            entry_feedback = (
+            entry_feedback = entry_feedback or (
                 f"no request reached the statement at {point['file']}:"
                 f"{point['line']}.\n" + CONSTRAINT_RETRY_NOTICE
             )
