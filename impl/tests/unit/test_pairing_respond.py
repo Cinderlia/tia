@@ -149,3 +149,56 @@ def test_pair_candidates_rank_column_matches(tmp_path: Path, table: str) -> None
 
     assert candidates
     assert candidates[0]["write_slice_id"] == ids[0]
+
+class _ScoringModel:
+    """Rank the candidate whose file mentions the wanted column highest."""
+
+    async def complete_json(self, system: str, user: str) -> dict[str, Any]:
+        import json
+
+        payload = json.loads(user)
+        scores = []
+        for item in payload["candidates"]:
+            high = "b.php" in item["file"]
+            scores.append(
+                {
+                    "candidate_id": item["candidate_id"],
+                    "score": 88 if high else 12,
+                    "reason": "writes the column" if high else "unrelated table",
+                }
+            )
+        return {"scores": scores}
+
+
+async def test_the_model_ranks_constraint_candidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tia.ad import llm
+
+    store = Store(tmp_path / "tia.db")
+    _seed(
+        store,
+        "pair-run",
+        [
+            _write_slice("a.php", 10, "insert into posts (status) values(:status)"),
+            _write_slice("b.php", 20, "insert into posts (status) values(:status)"),
+        ],
+    )
+    store.add_pair_request(
+        run_id="pair-run",
+        read_slice_id="read-slice",
+        kind="constraint",
+        table="posts",
+        column="status",
+        op="set",
+        value="publish",
+        direction="payload_then_write",
+    )
+    monkeypatch.setattr(llm.LlmClient, "from_env", classmethod(lambda cls: _ScoringModel()))
+
+    result = await respond(store, "pair-run")
+
+    candidates = result["requests"][0]["candidates"]
+    assert "b.php" in candidates[0]["reasons"][0] or candidates[0]["score"] == 88
+    assert candidates[0]["score"] == 88
+    assert candidates[1]["score"] == 12

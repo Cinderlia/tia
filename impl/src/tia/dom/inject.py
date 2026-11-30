@@ -2656,6 +2656,61 @@ async def _probe_read_point(
     }
 
 
+async def _run_constraint_action(
+    kernel: Kernel,
+    *,
+    case_id: str,
+    point: dict[str, Any],
+    request: dict[str, Any],
+    notes: dict[str, Any],
+) -> dict[str, Any]:
+    """Send one constraint action with the write point armed, then read what ran.
+
+    The probe turns "the page answered 200" into "this statement executed or
+    not", which is what the next I3 round needs to see.
+    """
+    output = f"constraint-{case_id[-8:]}.json"
+    armed = False
+    try:
+        await kernel.call(
+            "probe_arm",
+            {
+                "case_id": case_id,
+                "targets": [{"file": point["file"], "line": int(point.get("line") or 0)}],
+                "output": output,
+            },
+        )
+        armed = True
+        arguments: dict[str, Any] = {
+            "case_id": case_id,
+            "url": request["url"],
+            "method": str(request.get("method") or "GET"),
+            "params": dict(request.get("params") or {}),
+            "capture_html": True,
+            "account_label": str(request.get("account_label") or ""),
+            "allow_miss": True,
+        }
+        if request.get("body"):
+            arguments["body"] = request["body"]
+            arguments["headers"] = dict(request.get("headers") or {})
+        response = await kernel.call("probe_run", arguments)
+    except (ToolCallError, ToolError) as exc:
+        return {
+            "response": {},
+            "queries": [],
+            "executed": False,
+            "error": f"action request failed: {exc}",
+            "feedback": f"the request failed: {exc}",
+        }
+    finally:
+        if armed:
+            with contextlib.suppress(ToolCallError, ToolError):
+                await kernel.call("probe_disarm", {"case_id": case_id})
+    response = response if isinstance(response, dict) else {}
+    queries = [item for item in response.get("queries") or [] if isinstance(item, dict)]
+    return {"response": response, "queries": queries, "executed": bool(queries), "error": ""}
+
+
 async def _apply_constraint_via_entry(
     *,
     kernel: Kernel,
@@ -2794,13 +2849,18 @@ async def _apply_constraint_via_entry(
             request["params"] = values
         if plan["account"]:
             request["account_label"] = str(plan["account"])
-        try:
-            response = await kernel.call("http_request", request)
-        except ToolCallError as exc:
-            info["error"] = f"action request failed: {exc}"
-            feedback = f"the request failed: {exc}"
+        evidence = await _run_constraint_action(
+            kernel, case_id=case_id, point=point, request=request, notes=notes
+        )
+        info["probe"] = {
+            "executed": evidence["executed"],
+            "queries": evidence["queries"][:3],
+        }
+        if evidence["error"]:
+            info["error"] = evidence["error"]
+            feedback = evidence["feedback"]
             continue
-        response = response if isinstance(response, dict) else {}
+        response = evidence["response"]
         account = str(plan.get("account") or "")
         if _login_wall(response):
             note = (
@@ -2842,23 +2902,64 @@ async def _apply_constraint_via_entry(
         info["status"] = response.get("status")
         info["account"] = plan["account"]
         observed = ""
-        with contextlib.suppress(ToolCallError):
-            check = await kernel.call(
-                "db_read",
-                {
-                    "sql": (
-                        f"SELECT `{column}` AS v FROM `{table}` "
-                        f"WHERE `{payload_column}` LIKE '%{tag}%' LIMIT 1"
-                    )
-                    if payload_column and tag
-                    else f"SELECT `{column}` AS v FROM `{table}` "
-                    f"WHERE `{column}` = '{value}' LIMIT 1"
-                },
+        payload_row: dict[str, Any] = {}
+        payload_table = str(target.get("table") or "")
+        if payload_table and payload_column and tag:
+            with contextlib.suppress(ToolCallError):
+                check = await kernel.call(
+                    "db_read",
+                    {
+                        "sql": (
+                            f"SELECT * FROM `{payload_table}` "
+                            f"WHERE `{payload_column}` LIKE '%{tag}%' LIMIT 1"
+                        )
+                    },
+                )
+                check = check if isinstance(check, dict) else {}
+                rows = check.get("rows") or []
+                if rows:
+                    payload_row = dict(rows[0])
+        if payload_row and table and payload_table and table.lower() == payload_table.lower():
+            observed = str(payload_row.get(column) or "")
+        if payload_row and not observed:
+            key = next(
+                (
+                    str(name)
+                    for name in payload_row
+                    if str(name).lower() == f"{table.lower()}_id"
+                ),
+                "",
             )
-            check = check if isinstance(check, dict) else {}
-            rows = check.get("rows") or []
-            if rows:
-                observed = str(rows[0].get("v"))
+            if key:
+                with contextlib.suppress(ToolCallError):
+                    check = await kernel.call(
+                        "db_read",
+                        {
+                            "sql": (
+                                f"SELECT `{column}` AS v FROM `{table}` "
+                                f"WHERE `{key}` = '{payload_row[key]}' LIMIT 1"
+                            )
+                        },
+                    )
+                    check = check if isinstance(check, dict) else {}
+                    rows = check.get("rows") or []
+                    if rows:
+                        observed = str(rows[0].get("v"))
+        if not observed and not payload_row:
+            with contextlib.suppress(ToolCallError):
+                check = await kernel.call(
+                    "db_read",
+                    {
+                        "sql": (
+                            f"SELECT `{column}` AS v FROM `{table}` "
+                            f"WHERE `{column}` = '{value}' LIMIT 1"
+                        )
+                    },
+                )
+                check = check if isinstance(check, dict) else {}
+                rows = check.get("rows") or []
+                if rows:
+                    observed = str(rows[0].get("v"))
         info["observed"] = observed
         if observed == value:
             info["entry"] = {
@@ -2883,9 +2984,47 @@ async def _apply_constraint_via_entry(
             }
             stage("I3", True, f"{table}.{column} = {value} through {plan['url']}")
             return {"ok": True, "info": info}
-        feedback = (
-            f"the request returned status {info.get('status')}, but a db read on the row "
-            f"carrying the tag still shows {column}={observed!r}"
+        sent = json.dumps(values, ensure_ascii=False)
+        body = str(response.get("body") or "")[:400]
+        final = str(response.get("final_url") or "")
+        if not evidence["executed"]:
+            stage(
+                "I3",
+                False,
+                f"WRITE_POINT_NOT_EXECUTED {point['file']}:{point['line']} "
+                f"for {table}.{column}",
+            )
+            feedback = (
+                f"the write point {point['file']}:{point['line']} did not execute "
+                f"for this request. request: {plan['method']} {plan['url']} "
+                f"values={sent} account={plan['account']!r}. response: "
+                f"status={info.get('status')} final_url={final!r} "
+                f"body={body!r}. the probe saw no statement at the write point. "
+                "complete the request so the application runs that statement: "
+                "check the action parameter, the row id and the page the action "
+                "lives on."
+            )
+        else:
+            ran = " | ".join(str(item.get("sql") or "")[:300] for item in evidence["queries"][:3])
+            stage("I3", False, f"WRITE_POINT_RAN for {table}.{column}")
+            feedback = (
+                f"the write point ran, but {table}.{column} is still "
+                f"{observed!r}: the executed statement was {ran}. request: "
+                f"{plan['method']} {plan['url']} values={sent} "
+                f"account={plan['account']!r}. response: status={info.get('status')} "
+                f"final_url={final!r} body={body!r}. change the row id or the value "
+                "the statement writes."
+            )
+        notes.setdefault("constraint_evidence", []).append(
+            {
+                "table": table,
+                "column": column,
+                "request": request,
+                "status": info.get("status"),
+                "executed": evidence["executed"],
+                "queries": evidence["queries"][:3],
+                "observed": observed,
+            }
         )
     stage("I1", False, f"CONSTRAINT_UNSATISFIED {table}.{column}")
     info["error"] = info.get("error") or "the action did not set the column"

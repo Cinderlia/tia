@@ -21,7 +21,6 @@ Stages: R0 load → R1 static extract → R2 model (source window / optional LLM
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import re
@@ -29,6 +28,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
+from tia.ad.llm import LlmClient
 from tia.inf.pair_cache import PairCache, fingerprint
 from tia.orch.identity import identity_of
 from tia.orch.identity import write_identity as write_identity_of
@@ -178,52 +178,109 @@ def _ops_from_payload(items: Any) -> list[DbOp]:
     return ops
 
 
-def _assigned_values(op: DbOp, column: str) -> list[str]:
-    """The right-hand sides a write operation assigns to *column*."""
+CONSTRAINT_SCORE_PROMPT = """You rank write slices for one extra SQL condition.
 
-    sql = op.sql or ""
-    lowered = sql.lower()
-    name = column.strip().lower()
-    if not sql or not name:
-        return []
-    values: list[str] = []
-    pattern = re.compile(rf"\b{re.escape(name)}\b\s*=\s*([^,)]+)", re.IGNORECASE)
-    for match in pattern.finditer(lowered):
-        values.append(match.group(1).strip())
-    insert = re.search(
-        r"insert\s+into\s+[`\"]?\w+[`\"]?\s*\(([^)]*)\)\s*values\s*\(([^)]*)\)",
-        lowered,
+The goal is that one row ends up with COLUMN = VALUE in TABLE, so that the read
+page shows the row that carries the payload marker. A candidate is one write
+slice of the application: the file and line where it writes, the write
+operations parsed from that slice, and a window of the surrounding source.
+
+Judge every candidate from the SQL and the source you are given:
+  90-100 the slice writes that column and its statement assigns VALUE
+  70-89  the slice writes that column and the value comes from the request
+  50-69  the slice writes that table, but not clearly that column
+  30-49  the slice writes a related table (a description or child row)
+  0-29   unrelated, or it cannot set the column at all
+
+VALUE may be an integer, a string or a boolean; the application may pass it
+through the request, a cast or a default. Do not reward a slice just because it
+mentions the table. Reply with JSON only:
+{"scores": [{"candidate_id": "...", "score": 0-100,
+"reason": "one sentence: the statement that settles it, or the link that is missing"}]}
+"""
+
+
+def _dbop_material(op: DbOp) -> dict[str, Any]:
+    return {
+        "op": op.op,
+        "table": op.table,
+        "columns": list(op.columns[:12]),
+        "has_where": op.has_where,
+        "sql": (op.sql or "")[:600],
+    }
+
+
+def _source_window(reader: Reader | None, file_: str, line: int) -> str:
+    if reader is None or not file_ or line <= 0:
+        return ""
+    try:
+        rows = reader(file_, max(1, line - 8), line + 20)
+    except Exception:  # noqa: BLE001 - the score degrades to the prior
+        return ""
+    return "\n".join(f"{number}: {text}" for number, text in rows)[:1200]
+
+
+async def _score_constraint_candidates(
+    model: Any,
+    request: dict[str, Any],
+    candidates: list[dict[str, Any]],
+    entries: dict[str, SliceEntry],
+    reader: Reader | None,
+) -> None:
+    """Let the model rank the candidates from the raw slices; local sorts."""
+    payload = {
+        "condition": {
+            "table": str(request.get("table_name") or ""),
+            "column": str(request.get("column_name") or ""),
+            "value": str(request.get("value") or ""),
+            "read_point": str(request.get("read_point") or ""),
+        },
+        "candidates": [
+            {
+                "candidate_id": item["write_slice_id"],
+                "file": entries[item["write_slice_id"]].file,
+                "line": entries[item["write_slice_id"]].line,
+                "params": list(entries[item["write_slice_id"]].params),
+                "writes": [
+                    _dbop_material(op) for op in entries[item["write_slice_id"]].ops[:8]
+                ],
+                "source": _source_window(
+                    reader,
+                    entries[item["write_slice_id"]].file,
+                    entries[item["write_slice_id"]].line,
+                ),
+            }
+            for item in candidates
+            if item["write_slice_id"] in entries
+        ],
+    }
+    try:
+        reply = await model.complete_json(
+            CONSTRAINT_SCORE_PROMPT, json.dumps(payload, ensure_ascii=False)
+        )
+    except Exception:  # noqa: BLE001 - a score is a hint, the queue still works
+        return
+    scores = reply.get("scores") if isinstance(reply, dict) else None
+    by_id = (
+        {str(item.get("candidate_id") or ""): item for item in scores if isinstance(item, dict)}
+        if isinstance(scores, list)
+        else {}
     )
-    if insert:
-        names = [item.strip().strip("`\"") for item in insert.group(1).split(",")]
-        parts = [item.strip() for item in insert.group(2).split(",")]
-        if name in names and len(parts) >= len(names):
-            values.append(parts[names.index(name)])
-    return values
-
-
-def _constraint_fit(op: DbOp, column: str, wanted: str) -> tuple[int, str]:
-    """How well a write operation can leave *column* at *wanted*."""
-
-    wanted_text = wanted.strip().strip("'\"")
-    best = 0
-    reason = ""
-    for value in _assigned_values(op, column):
-        literal = value.startswith(("'", '"')) or value[:1].isdigit()
-        if literal:
-            text = value.strip().strip("'\"")
-            if wanted_text and text == wanted_text:
-                if best < 30:
-                    best, reason = 30, f"hardcodes {column}={text}"
-            elif wanted_text:
-                best, reason = -60, f"hardcodes {column}={text}, not {wanted_text}"
-        elif (
-            value
-            and any(token in value for token in ("$", "?", ":", "("))
-            and best < 25
-        ):
-            best, reason = 25, f"computes {column} from input"
-    return best, reason
+    for item in candidates:
+        found = by_id.get(str(item["write_slice_id"]))
+        if not found:
+            continue
+        raw = found.get("score")
+        if not isinstance(raw, (int, str)):
+            continue
+        try:
+            score = max(0, min(100, int(raw)))
+        except (TypeError, ValueError):
+            continue
+        item["score"] = score
+        reason = str(found.get("reason") or "").strip()
+        if reason:
+            item["reasons"] = [f"model: {reason}"] + list(item["reasons"])
 
 
 def _pair_candidates(
@@ -263,19 +320,6 @@ def _pair_candidates(
         reasons = [f"write slice reaches {entry.file}:{entry.line}"]
         if column:
             reasons.append(f"column {column}")
-        if str(request.get("kind") or "") == "constraint" and column:
-            wanted = request.get("value")
-            if isinstance(wanted, str):
-                with contextlib.suppress(ValueError):
-                    wanted = json.loads(wanted)
-            delta, why = 0, ""
-            for op in columns:
-                fit, fit_reason = _constraint_fit(op, column, str(wanted or ""))
-                if abs(fit) > abs(delta) or (fit > 0 and fit == delta and not why):
-                    delta, why = fit, fit_reason
-            score += delta
-            if why:
-                reasons.append(why)
         candidates.append(
             {
                 "write_slice_id": entry.slice_id,
@@ -287,6 +331,22 @@ def _pair_candidates(
         )
     candidates.sort(key=lambda item: (-int(item["score"]), str(item["write_slice_id"])))
     return candidates[:limit]
+
+
+def _source_reader() -> Reader | None:
+    """Read-only source window from ``app_root``; scoring degrades without it."""
+    try:
+        from tia.ad.fs import FsAdapter
+        from tia.inf.runtime import get_runtime
+
+        adapter = FsAdapter(get_runtime().settings.app_root)
+    except Exception:  # noqa: BLE001 - the queue still works
+        return None
+
+    def read(path: str, line_from: int, line_to: int) -> list[tuple[int, str]]:
+        return adapter.read(path, line_from, line_to).lines
+
+    return read
 
 
 async def respond(
@@ -304,8 +364,27 @@ async def respond(
     results: list[dict[str, Any]] = []
     answered = 0
     no_path = 0
+    model = None
+    if any(str(item.get("kind") or "") == "constraint" for item in requests):
+        try:
+            model = LlmClient.from_env()
+        except Exception:  # noqa: BLE001 - scoring degrades to the local prior
+            model = None
+    reader = _source_reader() if model is not None else None
+    entries = {entry.slice_id: entry for entry in writes}
     for request in requests:
         candidates = _pair_candidates(store, request, entries=writes)
+        if (
+            model is not None
+            and str(request.get("kind") or "") == "constraint"
+            and candidates
+        ):
+            await _score_constraint_candidates(
+                model, request, candidates, entries, reader
+            )
+            candidates.sort(
+                key=lambda item: (-int(item["score"]), str(item["write_slice_id"]))
+            )
         request_id = str(request["request_id"])
         if candidates:
             store.respond_pair_request(
