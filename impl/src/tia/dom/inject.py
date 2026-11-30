@@ -15,9 +15,10 @@ import secrets
 import string
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from html import unescape
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from tia.ad.llm import LlmClient
 from tia.cap.cleanup import (
@@ -2806,6 +2807,45 @@ async def _run_constraint_action(
     return {"response": response, "queries": queries, "executed": bool(queries), "error": ""}
 
 
+_TOKEN_NAMES = ("formid", "csrf", "token", "nonce", "security", "authenticity")
+
+
+def _is_token(name: str) -> bool:
+    low = name.lower()
+    return any(key in low for key in _TOKEN_NAMES)
+
+
+async def _action_tokens(kernel: Kernel, *, url: str, account: str) -> dict[str, str]:
+    """Read the entry page and copy the CSRF-ish values it publishes.
+
+    The page itself knows the token (a hidden input or a link), so the action
+    request is assembled from what the application said, not from a guess.
+    """
+    arguments: dict[str, Any] = {"url": url, "method": "GET"}
+    if account:
+        arguments["account_label"] = account
+    try:
+        page = await kernel.call("http_request", arguments)
+    except (ToolCallError, ToolError):
+        return {}
+    body = str((page or {}).get("body") or "")
+    found: dict[str, str] = {}
+    for tag in re.findall(r"<input\b[^>]*>", body, re.I):
+        name_match = re.search(r'name="([^"]+)"', tag, re.I)
+        value_match = re.search(r'value="([^"]*)"', tag, re.I)
+        if name_match is None or value_match is None:
+            continue
+        name = unescape(name_match.group(1))
+        if _is_token(name):
+            found.setdefault(name, unescape(value_match.group(1)))
+    for href in re.findall(r'href="([^"]+)"', body, re.I):
+        query = parse_qs(urlsplit(unescape(href)).query)
+        for name, values in query.items():
+            if values and _is_token(name):
+                found.setdefault(name, values[0])
+    return found
+
+
 CONSTRAINT_RETRY_NOTICE = (
     "Before you answer, check whether your previous submission was wrong. "
     "If it was wrong, fix it; if it was right, submit exactly the same request "
@@ -2957,6 +2997,20 @@ async def _apply_constraint_via_entry(
             info["action"] = plan["url"]
             info["parameter"] = parameter
             info["fields"] = sorted(info["values"])
+            token_account = str(plan.get("account") or "")
+            for name, token in (
+                await _action_tokens(kernel, url=str(plan["url"]), account=token_account)
+            ).items():
+                if name in query_values or name in body_values:
+                    continue
+                if str(plan["method"]).upper() == "GET":
+                    query_values[name] = token
+                else:
+                    body_values[name] = token
+            info["values"] = {**query_values, **body_values}
+            info["query"] = dict(query_values)
+            info["params"] = dict(body_values)
+            info["fields"] = sorted(info["values"])
             request: dict[str, Any] = {"method": plan["method"], "url": plan["url"]}
             request["params"] = query_values
             if body_values:
@@ -2974,6 +3028,8 @@ async def _apply_constraint_via_entry(
             }
             if evidence["error"]:
                 info["error"] = evidence["error"]
+                info.setdefault("errors", []).append(evidence["error"])
+                constraint["last_error"] = evidence["error"]
                 feedback = evidence["feedback"]
                 continue
             response = evidence["response"]

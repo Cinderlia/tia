@@ -447,12 +447,40 @@ async def run_flow_queue(
             )
             continue
         if success:
-            writer_raw, writer_id = target_raw, str(flow["target_slice_id"])
+            writer_raw: dict[str, Any] | None = None
+            writer_id = ""
             for candidate_id in flow.get("writer_slice_ids") or []:
                 row = store.get_slice(str(candidate_id))
                 if row is not None:
                     writer_raw, writer_id = dict(row["slice"]), str(candidate_id)
                     break
+            if writer_raw is None:
+                # No write slice was paired with this read slice.  Injecting into
+                # the read slice would point every later stage at the read sink,
+                # so the honest answer is that no entry was proven.
+                verdict = "NO_HTTP_ENTRY"
+                proof_notes = dict(notes)
+                proof_notes["writer_error"] = "no write slice paired with this read flow"
+                store.archive_flow(
+                    str(flow["flow_id"]),
+                    "failed",
+                    verdict,
+                    case_id=case_id,
+                    notes=proof_notes,
+                )
+                reports.add(case_id, flow_class.name, verdict, str(flow["flow_id"]))
+                result.outcomes.append(
+                    CaseOutcome(
+                        slice_id=str(flow["flow_id"]),
+                        case_id=case_id,
+                        verdict=verdict,
+                        evidence_refs=refs,
+                        residue=residue,
+                        notes=proof_notes,
+                        duration_ms=int((time.monotonic() - started) * 1000),
+                    )
+                )
+                continue
             write_url = base_url
             raw_plan = (probe.notes or {}).get("constraint_plan")
             plan: dict[str, Any] = raw_plan if isinstance(raw_plan, dict) else {}
