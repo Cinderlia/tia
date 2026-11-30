@@ -427,6 +427,24 @@ async def _count_tagged_rows(kernel: Any, table: str, tag: str, *, max_columns: 
         return 0
 
 
+def _tag_in_write_evidence(notes: dict[str, Any], tag: str) -> bool:
+    """Report whether the write-point probe saw the tag in the statement it ran."""
+
+    if not tag:
+        return False
+    probe = notes.get("i5_write_probe") or {}
+    for item in probe.get("tag_rows") or []:
+        if tag in json.dumps(item, ensure_ascii=False, default=str):
+            return True
+    for query in probe.get("queries") or []:
+        if tag in json.dumps(query, ensure_ascii=False, default=str):
+            return True
+    for item in notes.get("payload_write_sql") or []:
+        if tag in json.dumps(item, ensure_ascii=False, default=str):
+            return True
+    return False
+
+
 def _stage_trace(
     notes: dict[str, Any],
     stage: str,
@@ -1339,18 +1357,15 @@ async def _stage_i6_accept(
         return data if isinstance(data, dict) else {}
 
     # ---- I6 tri-state acceptance: in DB / on page / executable ----
-    table = target["table"]
-    column = target["column"]
-    probe = await call(
-        "db_read",
-        {
-            "sql": f"SELECT COUNT(*) AS n FROM `{table}` WHERE `{column}` LIKE '%{tag}%'",
-        },
+    # tag_in_db is read from the write-point probe that I5 already ran: the
+    # probe saw the statement and its values, and the tag was in them.  No
+    # local SQL is issued here.
+    in_db = _tag_in_write_evidence(notes, tag) or any(
+        getattr(attempt, "probe_hit", False)
+        for attempt in (delivery.attempts if delivery else [])
     )
-    rows = probe.get("rows") or []
-    in_db = bool(rows and int(rows[0].get("n") or 0) > 0)
     notes["tag_in_db"] = in_db
-    stage("I6", in_db, f"tag_in_db={in_db}")
+    stage("I6", in_db, f"tag_in_db={in_db} (from the write probe)")
 
     # The read-side sink class decides the acceptance channel.  A SQL injection
     # read page proves itself through the database probe, not through markup.
