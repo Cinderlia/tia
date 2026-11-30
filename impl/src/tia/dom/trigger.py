@@ -33,6 +33,7 @@ from tia.cap.navigation import accept_location, locate_page, page_feedback
 from tia.cap.read_evidence import collect_read_sql
 from tia.cap.read_path import resolve_session_read_path, session_names
 from tia.cap.schema import fetch_brief, render_brief
+from tia.cap.send import RequestTemplate, TemplateError, parse_template, send_request
 from tia.cap.session import renew_session
 from tia.cap.tags import TAG_SLOT, attach_tag, roll_tag
 from tia.dom.state_probe import StateProbeRequest, constant_review, run_state_probe
@@ -94,53 +95,6 @@ def _read_line(lines: list[dict[str, Any]], table: str) -> int | None:
             if isinstance(number, int):
                 return number
     return None
-
-
-async def _probe_sink_read(
-    kernel: Kernel,
-    case_id: str,
-    sink_file: str,
-    read_line: int,
-    base_url: str,
-    tag: str,
-    entry: tuple[str, dict[str, str]] | None = None,
-) -> dict[str, Any]:
-    """Arm the SQL capture on the read line, fetch the page, and check whether our row was returned."""
-    note: dict[str, Any] = {"line": read_line}
-    try:
-        await kernel.call("probe_arm", {"case_id": case_id, "file": sink_file, "line": read_line})
-    except ToolCallError as exc:
-        note["error"] = exc.code.value
-        return note
-    arguments: dict[str, Any] = {"case_id": case_id, "url": base_url}
-    if entry:
-        arguments["method"] = entry[0]
-        if arguments["method"] == "POST":
-            arguments["body"] = urlencode(entry[1])
-        else:
-            arguments["params"] = entry[1]
-    try:
-        run = await kernel.call("probe_run", arguments)
-    except ToolCallError as exc:
-        note["error"] = exc.code.value
-        return note
-    finally:
-        with contextlib.suppress(ToolCallError):
-            await kernel.call("probe_disarm", {"case_id": case_id})
-    queries = run.get("queries") or []
-    note["hit"] = bool(run.get("hit"))
-    note["mode"] = run.get("mode")
-    if queries:
-        query = queries[0]
-        note["sql"] = query.get("sql")
-        note["matched_at"] = query.get("matched_at")
-        note["row_count"] = query.get("row_count")
-        note["rows_with_tag"] = sum(
-            1
-            for row in query.get("rows") or []
-            if tag in " ".join(str(value) for value in row.values())
-        )
-    return note
 
 
 _MAX_READ_LINES = 4
@@ -1021,15 +975,21 @@ async def _stage_p2_page(state: _TriggerState) -> TriggerResult | None:
     page_attempts = 0
     while True:
         try:
-            state.page = await kernel.call(
-                "http_request",
-                {
-                    "method": "GET",
-                    "url": read_url,
-                    "params": dict(state.read_location.params) if state.read_location else {},
-                    "account_label": (state.read_location.account if state.read_location else ""),
+            page_template = RequestTemplate(
+                method="GET",
+                url=read_url,
+                params={
+                    str(key): str(value)
+                    for key, value in (
+                        state.read_location.params if state.read_location else {}
+                    ).items()
                 },
+                account=(state.read_location.account if state.read_location else ""),
             )
+            sent_page = await send_request(
+                kernel, page_template, arm_probe=False, notes=state.notes
+            )
+            state.page = sent_page.get("response") or {}
         except (ToolCallError, ToolError) as exc:
             state.page = {"status": 599, "body": "", "error": f"{exc.code.value}: {exc.message}"}
         status = int(state.page.get("status", 0))
@@ -1345,7 +1305,7 @@ async def _stage_p5_read_request(
     The payload and the tag never appear here: this stage decides which page
     state is read (parameters, session, order), not what is written.
     """
-    accepted: list[tuple[str, dict[str, str], str]] = []
+    accepted: list[Any] = []
 
     async def call(
         tool: str, arguments: dict[str, Any], **kwargs: Any
@@ -1354,20 +1314,10 @@ async def _stage_p5_read_request(
         return data if isinstance(data, dict) else {}
 
     def _accept_read_request(reply: dict[str, Any]) -> tuple[bool, str]:
-        method = str(reply.get("method") or "GET").upper()
-        if method not in {"GET", "POST"}:
-            return False, "method must be GET or POST"
-        raw = reply.get("params")
-        if raw is not None and not isinstance(raw, dict):
-            return False, "params must be an object of name: value"
-        params = {
-            str(key): str(value)
-            for key, value in (raw or {}).items()
-            if value is not None
-        }
-        if len(params) > 8:
-            return False, "at most 8 parameters; keep only the ones the query needs"
-        accepted.append((method, params, str(reply.get("why") or "")))
+        try:
+            accepted.append(parse_template(reply, base_url=state.base_url))
+        except TemplateError as exc:
+            return False, str(exc)
         return True, ""
 
     context_parts = [
@@ -1413,21 +1363,16 @@ async def _stage_p5_read_request(
     )
     if not accepted:
         return variants
-    method, values, why = accepted[-1]
-    state.notes["read_request_plan"] = {
-        "source": "investigation",
-        "method": method,
-        "values": values,
-        "reason": why,
-    }
+    template = accepted[-1]
+    state.notes["read_request_plan"] = template.to_dict()
     planned = EntryCandidate(
-        method=method,
-        values=values,
+        method=template.method,
+        values={**template.query, **template.params},
         confidence=90,
         basis={"plan": "investigation"},
     )
     return [planned] + [
-        c for c in variants if (c.method, c.values) != (method, values)
+        c for c in variants if (c.method, c.values) != (planned.method, planned.values)
     ]
 
 
@@ -1796,10 +1741,36 @@ async def _run_trigger(
         variants = await _stage_p5_read_request(state, variants)
         if variants and entry_request is None:
             entry_request = (variants[0].method, variants[0].values)
-        if read_line is not None:
-            notes["sink_read"] = await _probe_sink_read(
-                kernel, case_id, sink_file, read_line, base_url, tag, entry_request
-            )
+        read_plan = notes.get("read_request_plan") or {}
+        if read_line is not None and read_plan:
+            try:
+                read_template = parse_template(read_plan, base_url=state.base_url)
+            except TemplateError:
+                read_template = None
+            if read_template is not None:
+                sent = await send_request(
+                    kernel,
+                    read_template,
+                    target={"file": sink_file, "line": read_line},
+                    case_id=case_id,
+                    arm_probe=True,
+                    notes=notes,
+                )
+                queries = sent.get("queries") or []
+                first = queries[0] if queries else {}
+                notes["sink_read"] = {
+                    "line": read_line,
+                    "hit": bool(sent.get("executed")),
+                    "sql": first.get("sql"),
+                    "matched_at": first.get("matched_at"),
+                    "rows_with_tag": sum(
+                        1
+                        for query in queries
+                        for row in query.get("rows") or []
+                        if isinstance(row, dict)
+                        and any(tag in str(value) for value in row.values())
+                    ),
+                }
 
         attempt_verify: dict[str, Any] | None = None
         for candidate in variants:

@@ -67,8 +67,8 @@ class DirectClient:
                 ],
             }
         if tool == "http_request":
-            if not self.page_fetched:
-                self.page_fetched = True
+            method = str(arguments.get("method") or "GET").upper()
+            if method == "GET":
                 return {
                     "status": 200,
                     "body": '<form action="" method="post"><input name="target" maxlength="100"></form>',

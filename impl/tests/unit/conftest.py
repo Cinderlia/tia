@@ -82,18 +82,17 @@ class ScriptedModel:
             match = re.match(r"(\S+)\s+\((\w+)\)", form_line)
             action = match.group(1) if match else root
             method = match.group(2).upper() if match else "POST"
-            payload = _field(user, "payload to submit (contains the marker):")
-            request = {
-                "method": method,
-                "url": action,
-                "values": {"target": payload},
-                "account": "",
-                "why": "scripted test model posts the payload to the page",
+            return {
+                "action": "submit",
+                "result": {
+                    "method": method,
+                    "url": action,
+                    "query": {},
+                    "params": {"target": "{{PAYLOAD}}"},
+                    "account": "",
+                    "why": "scripted test model posts the payload to the page",
+                },
             }
-            if payload not in self.payloads_sent:
-                self.payloads_sent.add(payload)
-                return {"action": "tool", "tool": "send_request", "args": request}
-            return {"action": "submit", "result": request}
         if stage.startswith("P1"):
             root = _field(user, "site root:")
             return {

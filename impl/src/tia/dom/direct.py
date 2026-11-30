@@ -36,7 +36,8 @@ from tia.cap.forms import (
 )
 from tia.cap.investigate import prior_facts, run_investigation
 from tia.cap.navigation import PageLocation
-from tia.cap.tags import TAG_SLOT, attach_tag, roll_tag
+from tia.cap.send import RequestTemplate, TemplateError, parse_template, send_request
+from tia.cap.tags import TAG_SLOT
 from tia.dom.trigger import _POST_VAR_RE, StageRecord, TriggerResult, normalize_slice
 from tia.inf.accounts import public_catalog
 from tia.inf.reports import write_case_report
@@ -188,36 +189,12 @@ async def run_direct(
         return (method.upper(), url, tuple(sorted(values.items())), account)
 
     def _accept_delivery(reply: dict[str, Any]) -> tuple[bool, str]:
-        method = str(reply.get("method") or form.method).upper()
-        if method not in ("GET", "POST"):
-            return False, "method must be GET or POST"
-        url = str(reply.get("url") or form.action)
-        if not _same_origin(base_url, url):
-            return False, "the url must stay on the target origin"
-        raw_query = reply.get("query")
-        raw_params = reply.get("params")
-        if raw_query is not None and not isinstance(raw_query, dict):
-            return False, "query must be an object of name: value"
-        if raw_params is not None and not isinstance(raw_params, dict):
-            return False, "params must be an object of name: value"
-        accepted.update(
-            {
-                "method": method,
-                "url": url,
-                "query": {
-                    str(key): str(value)
-                    for key, value in (raw_query or {}).items()
-                    if value is not None
-                },
-                "params": {
-                    str(key): str(value)
-                    for key, value in (raw_params or {}).items()
-                    if value is not None
-                },
-                "account": str(reply.get("account") or ""),
-                "why": str(reply.get("why") or ""),
-            }
-        )
+        try:
+            accepted["template"] = parse_template(
+                reply, base_url=base_url, require_placeholder=True
+            )
+        except TemplateError as exc:
+            return False, str(exc)
         return True, ""
 
     for recraft in range(3):
@@ -229,10 +206,9 @@ async def run_direct(
             stage="D4 delivery",
             task=(
                 "Deliver the request that makes this page print the sink. Read the page "
-                "and the source, then submit the method, url, values and account the browser "
-                "would send. The payload is already crafted; local code puts it in the "
-                "parameter that carries it, tags it, sends one request and reports what the "
-                "page rendered."
+                "and the source, then submit the method, url, query, params and account "
+                "the browser would send. Mark exactly one value with {{PAYLOAD}} where "
+                "the payload goes; the payload is already crafted."
             ),
             context=chr(10).join(
                 part
@@ -242,7 +218,6 @@ async def run_direct(
                     f"sink code: {sink_code}",
                     f"form the page shows: {form.action} ({form.method})",
                     f"form fields: {json.dumps({item.name: item.value for item in form.fields}, ensure_ascii=False)}",
-                    f"parameter that carries the payload: {param}",
                     f"payload to submit (contains the marker): {payload}",
                     f"accounts: {json.dumps(accounts, ensure_ascii=False)}",
                     f"feedback from the last attempt: {feedback}" if feedback else "",
@@ -255,7 +230,7 @@ async def run_direct(
             tools=["source_read", "source_grep", "form_parse", "http_request", "context_classify"],
             submit_schema=(
                 '{"method": "POST|GET", "url": "http://host/path.php", '
-                '"query": {"<name>": "<value>"}, "params": {"<field>": "<value>"}, '
+                '"query": {"<get name>": "<value>"}, "params": {"<post field>": "{{PAYLOAD}}"}, '
                 '"account": "<label or empty>", '
                 '"why": "<what in the page shows this request reaches the sink>"}'
             ),
@@ -265,67 +240,51 @@ async def run_direct(
         )
         if not accepted:
             break
-        method = str(accepted["method"])
-        url = str(accepted["url"])
-        query = dict(accepted["query"])
-        values = dict(accepted["params"])
-        attempt_tag = roll_tag()
-        if param in query:
-            query[param] = attach_tag(payload, attempt_tag)
-        else:
-            values[param] = attach_tag(payload, attempt_tag)
-        tagged = {key: attach_tag(value, attempt_tag) for key, value in values.items()}
-        tagged_query = {
-            key: attach_tag(value, attempt_tag) for key, value in query.items()
-        }
-        request: dict[str, Any] = {"method": method, "url": url}
-        if tagged_query:
-            request["params"] = tagged_query
-        if accepted["account"]:
-            request["account_label"] = str(accepted["account"])
-        if method == "POST":
-            if tagged:
-                request["body"] = urlencode(tagged)
-                request["headers"] = {"Content-Type": form.enctype}
-        elif tagged:
-            request["params"] = {**tagged_query, **tagged}
-        try:
-            page = await kernel.call("http_request", request)
-        except ToolCallError as exc:
-            body = exc.envelope.error
-            attempts.append(
+        sent = await send_request(
+            kernel,
+            accepted["template"],
+            payload=payload,
+            target={"file": file, "line": line},
+            case_id=case_id,
+            notes=notes,
+        )
+        attempt_tag = str(sent.get("tag") or "")
+        marked = str(sent.get("payload") or "")
+        response = sent.get("response") or {}
+        html = str(response.get("body") or "")
+        values = {**sent.get("values_query", {}), **sent.get("values_params", {})}
+        writes = [item for item in sent.get("queries") or [] if item.get("write")]
+        if writes:
+            notes["payload_write_sql"] = [
                 {
-                    "method": method,
-                    "url": url,
-                    "values": tagged,
-                    "payload": attach_tag(payload, attempt_tag),
-                    "tag": attempt_tag,
-                    "delivered": False,
-                    "error": body.code if body else "TOOL_ERROR",
+                    "sql": item.get("sql"),
+                    "last_insert_id": item.get("last_insert_id"),
+                    "affected_rows": item.get("affected_rows"),
+                    "write": item.get("write"),
                 }
-            )
-            feedback = f"the request failed: {body.code if body else 'TOOL_ERROR'}"
-            continue
-        html = str(page.get("body") or "")
+                for item in writes
+            ]
         verify = await kernel.call(
             "verify_tag",
             {
                 "html": html,
-                "content_type": str(page.get("content_type") or "text/html"),
+                "content_type": str(response.get("content_type") or "text/html"),
                 "tag": attempt_tag,
-                "payload": attach_tag(payload, attempt_tag),
+                "payload": marked,
             },
         )
         best = verify.get("best") if isinstance(verify.get("best"), dict) else {}
         attempts.append(
             {
-                "method": method,
-                "url": url,
-                "values": tagged,
-                "submitted": dict(values),
-                "payload": attach_tag(payload, attempt_tag),
+                "method": str(sent.get("method") or "POST"),
+                "url": str(sent.get("url") or ""),
+                "values": values,
+                "submitted": values,
+                "payload": marked,
                 "tag": attempt_tag,
-                "status": page.get("status"),
+                "status": response.get("status"),
+                "probe_hit": bool(sent.get("executed")),
+                "write_sql": [item.get("sql") for item in writes],
                 "verify": verify,
                 "found": bool(verify.get("found")),
                 "executable": bool(best.get("executable")),
@@ -682,12 +641,14 @@ async def _stage_d2_entry(
         stages.append(StageRecord("D2", False, "the model did not name a page"))
         return None
     location = accepted[-1]
-    request: dict[str, Any] = {"method": "GET", "url": location.url}
-    if location.params:
-        request["params"] = location.params
-    if location.account:
-        request["account_label"] = location.account
-    page = await kernel.call("http_request", request)
+    page_template = RequestTemplate(
+        method="GET",
+        url=location.url,
+        params={str(key): str(value) for key, value in (location.params or {}).items()},
+        account=location.account,
+    )
+    opened = await send_request(kernel, page_template, arm_probe=False, notes=notes)
+    page = opened.get("response") or {}
     status = int(page.get("status") or 0)
     notes["page_status"] = status
     if status >= 400:

@@ -57,6 +57,7 @@ from tia.cap.requests import (
     nonces_from,
 )
 from tia.cap.schema import fetch_brief, render_brief
+from tia.cap.send import TemplateError, parse_template, send_request
 from tia.cap.session import looks_like_login, renew_session
 from tia.cap.tags import TAG_SLOT, attach_tag, roll_tag
 from tia.dom.trigger import StageRecord
@@ -1874,51 +1875,33 @@ async def _stage_i5_deliver(
         and not copy_only
         and not chain_only
     ):
-        attempt_tag = roll_tag()
-        raw_query = {
-            str(k): str(v) for k, v in (template_raw.get("query") or {}).items()
-        }
-        raw_body = {
-            str(k): str(v) for k, v in (template_raw.get("params") or {}).items()
-        }
-        method = str(template_raw.get("method") or "POST").upper()
-        url = str(template_raw.get("url") or "")
-        account = str(template_raw.get("account") or "")
-        entry_query = {
-            key: value for key, value in raw_query.items() if not has_placeholder(value)
-        }
-        tokens = await _action_tokens(
-            kernel, url=url, account=account, params=entry_query
+        try:
+            request_template = parse_template(template_raw, base_url=base_url)
+        except TemplateError as exc:
+            stage("I5", False, str(exc))
+            return None, {}, payload, "ENV_ERROR"
+        sent = await send_request(
+            kernel,
+            request_template,
+            payload=payload,
+            target={"file": sink_file, "line": sink_line},
+            case_id=case_id,
+            notes=notes,
         )
-        refreshed: list[str] = []
-        for name, token in tokens.items():
-            if name in raw_query or name in raw_body:
-                continue
-            if method == "GET":
-                raw_query[name] = token
-            else:
-                raw_body[name] = token
-            refreshed.append(name)
-        if refreshed:
-            notes["tokens_refreshed"] = refreshed
-        tagged_query = {
-            str(k): attach_tag(str(v), attempt_tag) for k, v in raw_query.items()
-        }
-        tagged_body = {
-            str(k): attach_tag(str(v), attempt_tag) for k, v in raw_body.items()
-        }
-        marked = attach_tag(payload, attempt_tag)
-        field = ""
-        for bucket in (tagged_query, tagged_body):
-            for name, value in bucket.items():
-                filled, replaced = fill_mark(value, marked)
-                if replaced:
-                    bucket[name] = filled
-                    if not field:
-                        field = name
+        if sent.get("tokens_added"):
+            notes["tokens_refreshed"] = sent["tokens_added"]
+        attempt_tag = str(sent.get("tag") or "")
+        marked = str(sent.get("payload") or "")
+        field = str(sent.get("field") or "")
+        method = str(sent.get("method") or "POST")
+        url = str(sent.get("url") or "")
+        account = str(sent.get("account") or "")
+        tagged_query = dict(sent.get("values_query") or {})
+        tagged_body = dict(sent.get("values_params") or {})
         if not field:
             stage("I5", False, "the request template has no payload placeholder")
             return None, {}, marked, "ENV_ERROR"
+        evidence = sent
         if tagged_query:
             url = url + ("&" if "?" in url else "?") + urlencode(tagged_query)
         request: dict[str, Any] = {"method": method, "url": url}
