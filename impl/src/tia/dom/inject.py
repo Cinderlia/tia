@@ -1925,6 +1925,29 @@ async def _stage_i5_deliver(
                 }
                 for q in writes
             ]
+        carried_rows: list[dict[str, Any]] = []
+        for query in evidence.get("queries") or []:
+            write = query.get("write") or {}
+            for row in write.get("rows") or []:
+                if isinstance(row, dict) and any(
+                    attempt_tag in str(value) for value in row.values()
+                ):
+                    carried_rows.append(
+                        {
+                            "sql": query.get("sql"),
+                            "columns": write.get("columns"),
+                            "row": row,
+                            "last_insert_id": query.get("last_insert_id"),
+                        }
+                    )
+        notes["i5_write_probe"] = {
+            "target": {"file": sink_file, "line": sink_line},
+            "tag": attempt_tag,
+            "executed": bool(evidence.get("executed")),
+            "error": evidence.get("error") or "",
+            "queries": evidence.get("queries") or [],
+            "tag_rows": carried_rows,
+        }
         plan = PlannedRequest(
             url=url,
             method=method,
@@ -3405,6 +3428,14 @@ async def _stage_i0_5_constraints(
             "rows that contain the tag (raw):"
             + chr(10)
             + json.dumps(tag_rows[:3], ensure_ascii=False, default=str)
+        )
+    write_probe = notes.get("i5_write_probe") or {}
+    write_probe_rows = write_probe.get("tag_rows") or []
+    if write_probe_rows:
+        context_parts.append(
+            "the row the payload was written into at the I5 write point (raw):"
+            + chr(10)
+            + json.dumps(write_probe_rows[:3], ensure_ascii=False, default=str)
         )
     previous = [str(item) for item in notes.get("i0_5_previous") or []]
     if previous:
