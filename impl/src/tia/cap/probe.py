@@ -252,6 +252,7 @@ class ProbeRunInput(BaseModel):
     files: dict[str, Any] = Field(default_factory=dict)
     session_id: str | None = None
     account_label: str = ""
+    allow_miss: bool = False
 
 
 async def probe_run(arguments: dict[str, Any]) -> ToolOutput:
@@ -311,7 +312,8 @@ async def probe_run(arguments: dict[str, Any]) -> ToolOutput:
     capture_started = time.perf_counter()
     snapshot = adapter.snapshot(output)
     capture_ms = round((time.perf_counter() - capture_started) * 1000.0, 1)
-    if snapshot.output is None:
+    missed = snapshot.output is None
+    if missed and not params.allow_miss:
         raise ToolError(
             ErrorCode.NOT_FOUND,
             "The probe produced no output for this request",
@@ -320,8 +322,13 @@ async def probe_run(arguments: dict[str, Any]) -> ToolOutput:
                 "the probe; check the debug log of the same request"
             ),
         )
-    queries = [_normalize_query(query) for query in snapshot.output.get("queries") or []
-               if isinstance(query, dict)]
+    queries = [
+        _normalize_query(query)
+        for query in (snapshot.output or {}).get("queries") or []
+        if isinstance(query, dict)
+    ]
+    if missed:
+        warnings.append("PROBE_NO_MATCH")
     raw_targets = config.get("targets") or []
     config_targets = [
         {"file": str(item.get("file") or ""), "line": int(item.get("line") or 0)}

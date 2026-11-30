@@ -1778,6 +1778,7 @@ async def _stage_i5_deliver(
                     "headers": extra,
                     "capture_html": True,
                     "account_label": account,
+                    "allow_miss": True,
                 },
             )
             http = page.get("http") or {}
@@ -1917,6 +1918,12 @@ async def _stage_i5_deliver(
                 if value is not None
             }
             account = str(arguments.get("account") or "")
+            # A browser sends the form's hidden fields with every submission;
+            # do the same so a CSRF token reaches the page without the model
+            # having to remember it.
+            for name, default in form.fields.items():
+                if (form.types.get(name) or "").lower() == "hidden" and default:
+                    values.setdefault(str(name), str(default))
             # The payload is the framework's material: whatever the model sent
             # for the carrier field, the tag-bearing payload replaces it.  The
             # marker is still a marker here, so identical repeats dedupe.
