@@ -14,6 +14,8 @@ import string
 # The placeholder the model writes where the identity marker belongs.  It is
 # deliberately long and boring so a payload template reads like real markup.
 TAG_SLOT = "tia-tag-slot"
+#: ``roll_tag`` always returns one prefix letter plus four drawn chars.
+TAG_CHARS = 5
 
 _ALPHABET = string.ascii_lowercase + string.digits
 

@@ -59,7 +59,7 @@ from tia.cap.requests import (
 from tia.cap.schema import fetch_brief, render_brief
 from tia.cap.send import TemplateError, parse_template, send_request
 from tia.cap.session import looks_like_login, renew_session
-from tia.cap.tags import TAG_SLOT, attach_tag, roll_tag
+from tia.cap.tags import TAG_CHARS, TAG_SLOT, attach_tag, roll_tag
 from tia.dom.trigger import StageRecord
 from tia.inf.accounts import public_catalog
 from tia.inf.reports import write_case_report
@@ -696,7 +696,7 @@ async def _stage_i3_payload(
                 "payload must not contain a tag; the framework appends its own "
                 "identity tag after the value, so write the attack vector only"
             )
-        if isinstance(budget_value, int) and len(candidate) + len(TAG_SLOT) > budget_value:
+        if isinstance(budget_value, int) and len(candidate) + TAG_CHARS > budget_value:
             return False, (
                 f"payload is {len(candidate)} chars and the column accepts at "
                 f"most {budget_value}; the framework also appends a 5-char tag"
