@@ -1753,13 +1753,16 @@ async def _stage_i5_deliver(
         account: str = "",
         url: str = "",
         headers: dict[str, str] | None = None,
+        query: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         sent_values.clear()
         sent_values.update(values)
         target = url or form.action
         extra = dict(headers or {})
         get = method.upper() == "GET"
+        params = {str(key): str(value) for key, value in (query or {}).items()}
         if get:
+            params.update({str(key): str(value) for key, value in values.items()})
             body = ""
         else:
             body = urlencode(values)
@@ -1771,11 +1774,8 @@ async def _stage_i5_deliver(
                     "case_id": case_id,
                     "url": target,
                     "method": method,
-                    **(
-                        {"params": dict(values), "files": {}}
-                        if get
-                        else {"body": body, "files": files}
-                    ),
+                    "params": params,
+                    **({"body": body, "files": files} if not get else {"files": {}}),
                     "headers": extra,
                     "capture_html": True,
                     "account_label": account,
@@ -1797,11 +1797,8 @@ async def _stage_i5_deliver(
             {
                 "method": method,
                 "url": target,
-                **(
-                    {"params": dict(values)}
-                    if get
-                    else {"body": body, "files": files}
-                ),
+                "params": params,
+                **({"body": body, "files": files} if not get else {}),
                 "headers": extra,
                 "account_label": account,
             },
@@ -1905,31 +1902,66 @@ async def _stage_i5_deliver(
         catalog_accounts = public_catalog(get_runtime().settings.accounts_path)
 
         def _fingerprint(
-            method: str, url: str, values: dict[str, str], account: str
+            method: str,
+            url: str,
+            query: dict[str, str],
+            params: dict[str, str],
+            account: str,
         ) -> tuple[Any, ...]:
-            return (method.upper(), url, tuple(sorted(values.items())), account)
+            return (
+                method.upper(),
+                url,
+                tuple(sorted(query.items())),
+                tuple(sorted(params.items())),
+                account,
+            )
 
-        async def _send_tool(arguments: dict[str, Any]) -> dict[str, Any]:
-            method = str(arguments.get("method") or entry_method).upper()
-            url = str(arguments.get("url") or form.action)
-            raw_values = arguments.get("values")
-            values = {
+        def _parse_request(
+            reply: dict[str, Any],
+        ) -> tuple[str, str, dict[str, str], dict[str, str], str] | None:
+            method = str(reply.get("method") or entry_method).upper()
+            url = str(reply.get("url") or form.action)
+            query_raw = reply.get("query")
+            params_raw = reply.get("params")
+            if query_raw is not None and not isinstance(query_raw, dict):
+                return None
+            if params_raw is not None and not isinstance(params_raw, dict):
+                return None
+            query = {
                 str(key): str(value)
-                for key, value in (raw_values or {}).items()
+                for key, value in (query_raw or {}).items()
                 if value is not None
             }
-            account = str(arguments.get("account") or "")
-            # A browser sends the form's hidden fields with every submission;
-            # do the same so a CSRF token reaches the page without the model
-            # having to remember it.
+            params = {
+                str(key): str(value)
+                for key, value in (params_raw or {}).items()
+                if value is not None
+            }
+            account = str(reply.get("account") or "")
+            return method, url, query, params, account
+
+        async def _send_tool(arguments: dict[str, Any]) -> dict[str, Any]:
+            parsed = _parse_request(arguments)
+            if parsed is None:
+                return {
+                    "accepted": False,
+                    "error": "query and params must be objects of name: value",
+                }
+            method, url, query, params, account = parsed
+            # A browser sends every form field, including hidden tokens; seed
+            # the ones that already carry a value so a CSRF token reaches the
+            # page without the model having to remember it.
             for name, default in form.fields.items():
-                if (form.types.get(name) or "").lower() == "hidden" and default:
-                    values.setdefault(str(name), str(default))
+                if default and name != field_name:
+                    params.setdefault(str(name), str(default))
             # The payload is the framework's material: whatever the model sent
             # for the carrier field, the tag-bearing payload replaces it.  The
-            # marker is still a marker here, so identical repeats dedupe.
-            values[field_name] = payload
-            fingerprint = _fingerprint(method, url, values, account)
+            # carrier lives on the side the model declared for it.
+            if field_name in query:
+                query[field_name] = payload
+            else:
+                params[field_name] = payload
+            fingerprint = _fingerprint(method, url, query, params, account)
             if fingerprint in seen:
                 return {
                     "accepted": False,
@@ -1950,10 +1982,14 @@ async def _stage_i5_deliver(
             attempt_tag = roll_tag()
             tagged = {
                 str(key): attach_tag(str(value), attempt_tag)
-                for key, value in values.items()
+                for key, value in params.items()
+            }
+            tagged_query = {
+                str(key): attach_tag(str(value), attempt_tag)
+                for key, value in query.items()
             }
             notes.setdefault("attempt_tags", []).append(attempt_tag)
-            page = await _send(method, tagged, {}, account, url)
+            page = await _send(method, tagged, {}, account, url, query=tagged_query)
             attempt = DeliveryAttempt(
                 round=len(attempts),
                 method=method,
@@ -1969,6 +2005,7 @@ async def _stage_i5_deliver(
                 probe_hit=bool(page.get("probe_hit")),
             )
             attempt.extra["raw"] = page.get("raw") or {}
+            attempt.extra["query"] = tagged_query
             attempts.append(attempt)
             last_page.clear()
             last_page.update(
@@ -2001,7 +2038,9 @@ async def _stage_i5_deliver(
                 ],
             }
 
-        submitted_plan: list[tuple[str, str, dict[str, str], str]] = []
+        submitted_plan: list[
+            tuple[str, str, dict[str, str], dict[str, str], str]
+        ] = []
 
         async def _investigate_call(
             tool: str, arguments: dict[str, Any]
@@ -2011,24 +2050,20 @@ async def _stage_i5_deliver(
             return await call(tool, arguments)
 
         def _accept_submit(reply: dict[str, Any]) -> tuple[bool, str]:
-            method = str(reply.get("method") or entry_method).upper()
-            url = str(reply.get("url") or form.action)
-            raw_values = reply.get("values")
-            if raw_values is not None and not isinstance(raw_values, dict):
-                return False, "values must be an object of name: value"
-            values = {
-                str(key): str(value)
-                for key, value in (raw_values or {}).items()
-                if value is not None
-            }
-            account = str(reply.get("account") or "")
-            values[field_name] = payload
-            if _fingerprint(method, url, values, account) not in hits:
+            parsed = _parse_request(reply)
+            if parsed is None:
+                return False, "query and params must be objects of name: value"
+            method, url, query, params, account = parsed
+            if field_name in query:
+                query[field_name] = payload
+            else:
+                params[field_name] = payload
+            if _fingerprint(method, url, query, params, account) not in hits:
                 return False, (
                     "that request has not reached the write point yet; call "
                     "send_write_request and read the result before submitting"
                 )
-            submitted_plan.append((method, url, values, account))
+            submitted_plan.append((method, url, query, params, account))
             return True, ""
 
         i5_context = [
@@ -2056,13 +2091,16 @@ async def _stage_i5_deliver(
             stage="I5 deliver",
             task=(
                 "Send the payload through the application's own write path. Use "
-                "send_write_request with the method, url, fields and account a "
-                "browser would use; read the observation it returns (status, "
-                "redirect, whether the write statement ran, whether the tag is "
-                "in the database) and adjust the request a few times if needed. "
-                "Submit only once a request has actually reached the write point. "
-                "If the page bounces you to a login page with no permission, "
-                "switch the account instead of giving up."
+                "send_write_request with the method, the base url, the query "
+                "parameters that select the action, the form fields as params, "
+                "and the account a browser would use; read the observation it "
+                "returns (status, redirect, whether the write statement ran, "
+                "whether the tag is in the database) and adjust the request a "
+                "few times if needed. Dispatch parameters such as action, page "
+                "or id usually belong in query; form fields belong in params. "
+                "Submit only once a request has actually reached the write "
+                "point. If the page bounces you to a login page with no "
+                "permission, switch the account instead of giving up."
             ),
             context=chr(10).join(i5_context),
             tools=[
@@ -2076,19 +2114,24 @@ async def _stage_i5_deliver(
             ],
             submit_schema=(
                 '{"method": "GET|POST", "url": "<write handler>", '
-                '"values": {"<name>": "<value>"}, "account": "<label or empty>", '
-                '"note": "<which observation proved it arrived>"}'
+                '"query": {"<name>": "<value>"}, '
+                '"params": {"<name>": "<value>"}, "account": "<label or empty>", '
+                '"why": "<which observation proved it arrived>"}'
             ),
             validate=_accept_submit,
             notes=notes,
             prior=prior_facts(notes),
         )
         if submitted_plan:
-            method, url, values, account = submitted_plan[-1]
+            method, url, query, params, account = submitted_plan[-1]
+            full_url = url
+            if query:
+                joiner = "&" if "?" in url else "?"
+                full_url = f"{url}{joiner}{urlencode(query)}"
             planned = PlannedRequest(
-                url=url,
+                url=full_url,
                 method=method,
-                values=values,
+                values=params,
                 payload_field=field_name,
                 payload=payload,
                 source="investigation",
@@ -2097,7 +2140,7 @@ async def _stage_i5_deliver(
             )
             delivery = Delivery(plan=planned, attempts=attempts, tag=tag)
             sent_values.clear()
-            sent_values.update(values)
+            sent_values.update(params)
             submitted = dict((attempts[-1].extra.get("raw") or {}) if attempts else {})
         elif attempts:
             notes["write_failure_evidence"] = {
@@ -2494,15 +2537,24 @@ async def _stage_i3_constraint(
             return False, "url must be an absolute http(s) address"
         if (split_url.scheme, split_url.netloc) != (base.scheme, base.netloc):
             return False, "the url must stay on the target origin"
-        raw = reply.get("values")
-        raw_values: dict[Any, Any] = raw if isinstance(raw, dict) else {}
+        raw_query = reply.get("query")
+        raw_params = reply.get("params")
+        if raw_query is not None and not isinstance(raw_query, dict):
+            return False, "query must be an object of name: value"
+        if raw_params is not None and not isinstance(raw_params, dict):
+            return False, "params must be an object of name: value"
         accepted.append(
             {
                 "method": method,
                 "url": url,
-                "values": {
+                "query": {
                     str(key): str(item)
-                    for key, item in raw_values.items()
+                    for key, item in (raw_query or {}).items()
+                    if item is not None
+                },
+                "params": {
+                    str(key): str(item)
+                    for key, item in (raw_params or {}).items()
                     if item is not None
                 },
                 "account": str(reply.get("account") or ""),
@@ -2558,7 +2610,8 @@ async def _stage_i3_constraint(
         tools=["source_read", "source_grep", "form_parse", "http_request", "includer_trace", "db_read"],
         submit_schema=(
             '{"method": "POST|GET", "url": "http://host/path.php", '
-            '"values": {"<field>": "<value>"}, "account": "<label or empty>", '
+            '"query": {"<name>": "<value>"}, "params": {"<field>": "<value>"}, '
+            '"account": "<label or empty>", '
             '"why": "<what in the source shows this request sets the column>"}'
         ),
         validate=validate,
@@ -2851,18 +2904,24 @@ async def _apply_constraint_via_entry(
         )
         if plan is None:
             break
-        values = dict(plan["values"])
-        values[parameter] = value
-        info["values"] = dict(values)
+        query_values = dict(plan["query"])
+        body_values = dict(plan["params"])
+        if parameter in query_values:
+            query_values[parameter] = value
+        else:
+            body_values[parameter] = value
+        info["values"] = {**query_values, **body_values}
+        info["query"] = dict(query_values)
+        info["params"] = dict(body_values)
         info["action"] = plan["url"]
         info["parameter"] = parameter
-        info["fields"] = sorted(values)
+        info["fields"] = sorted(info["values"])
         request: dict[str, Any] = {"method": plan["method"], "url": plan["url"]}
-        if plan["method"] == "POST":
-            request["body"] = urlencode(values)
+        request["params"] = query_values
+        if body_values:
+            body = urlencode(body_values)
+            request["body"] = body
             request["headers"] = {"Content-Type": "application/x-www-form-urlencoded"}
-        else:
-            request["params"] = values
         if plan["account"]:
             request["account_label"] = str(plan["account"])
         evidence = await _run_constraint_action(
@@ -2944,7 +3003,7 @@ async def _apply_constraint_via_entry(
             feedback = (
                 f"the write point {point['file']}:{point['line']} did not execute "
                 f"for this request. request: {plan['method']} {plan['url']} "
-                f"values={json.dumps(values, ensure_ascii=False)} "
+                f"values={json.dumps(info['values'], ensure_ascii=False)} "
                 f"account={plan['account']!r}. response: status={info['status']} "
                 f"final_url={response.get('final_url')!r} "
                 f"body={str(response.get('body') or '')[:400]!r}. the probe saw no "
@@ -2955,7 +3014,7 @@ async def _apply_constraint_via_entry(
         info["entry"] = {
             "method": plan["method"],
             "url": plan["url"],
-            "fields": sorted(values),
+            "fields": sorted(info["values"]),
             "account": plan["account"],
         }
         info["path"] = {
@@ -2966,7 +3025,7 @@ async def _apply_constraint_via_entry(
                 "line": int(point.get("line") or 0),
                 "kind": "SqlWrite",
             },
-            "params": sorted(values),
+            "params": sorted(info["values"]),
             "table": table,
             "column": column,
         }

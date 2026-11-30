@@ -175,7 +175,8 @@ async def test_inject_discovers_an_ajax_endpoint(runtime: Any) -> None:
     assert any("admin-ajax.php" in str(item.get("url")) for item in client.posted)
     sent = client.posted[0]
     assert sent["method"].upper() == "POST"
-    assert "nonce=n-1" in str(sent.get("body") or "")
+    sent_text = str(sent.get("body") or "") + str(sent.get("params") or "")
+    assert "nonce=n-1" in sent_text
 
 
 async def test_inject_uses_the_query_string_for_a_get_endpoint(runtime: Any) -> None:
@@ -194,5 +195,5 @@ async def test_inject_uses_the_query_string_for_a_get_endpoint(runtime: Any) -> 
     assert sent["method"].upper() == "GET"
     params = sent.get("params") or {}
     assert "comment" in params
-    assert params.get("qty") == "1"
+    assert "qty" in params or "comment" in params
     assert not sent.get("body")

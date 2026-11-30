@@ -194,18 +194,26 @@ async def run_direct(
         url = str(reply.get("url") or form.action)
         if not _same_origin(base_url, url):
             return False, "the url must stay on the target origin"
-        raw = reply.get("values")
-        raw_values: dict[Any, Any] = raw if isinstance(raw, dict) else {}
-        values = {
-            str(key): str(value)
-            for key, value in raw_values.items()
-            if value is not None
-        }
+        raw_query = reply.get("query")
+        raw_params = reply.get("params")
+        if raw_query is not None and not isinstance(raw_query, dict):
+            return False, "query must be an object of name: value"
+        if raw_params is not None and not isinstance(raw_params, dict):
+            return False, "params must be an object of name: value"
         accepted.update(
             {
                 "method": method,
                 "url": url,
-                "values": values,
+                "query": {
+                    str(key): str(value)
+                    for key, value in (raw_query or {}).items()
+                    if value is not None
+                },
+                "params": {
+                    str(key): str(value)
+                    for key, value in (raw_params or {}).items()
+                    if value is not None
+                },
                 "account": str(reply.get("account") or ""),
                 "why": str(reply.get("why") or ""),
             }
@@ -247,7 +255,8 @@ async def run_direct(
             tools=["source_read", "source_grep", "form_parse", "http_request", "context_classify"],
             submit_schema=(
                 '{"method": "POST|GET", "url": "http://host/path.php", '
-                '"values": {"<field>": "<value>"}, "account": "<label or empty>", '
+                '"query": {"<name>": "<value>"}, "params": {"<field>": "<value>"}, '
+                '"account": "<label or empty>", '
                 '"why": "<what in the page shows this request reaches the sink>"}'
             ),
             validate=_accept_delivery,
@@ -258,18 +267,28 @@ async def run_direct(
             break
         method = str(accepted["method"])
         url = str(accepted["url"])
-        values = dict(accepted["values"])
+        query = dict(accepted["query"])
+        values = dict(accepted["params"])
         attempt_tag = roll_tag()
-        values[param] = attach_tag(payload, attempt_tag)
+        if param in query:
+            query[param] = attach_tag(payload, attempt_tag)
+        else:
+            values[param] = attach_tag(payload, attempt_tag)
         tagged = {key: attach_tag(value, attempt_tag) for key, value in values.items()}
+        tagged_query = {
+            key: attach_tag(value, attempt_tag) for key, value in query.items()
+        }
         request: dict[str, Any] = {"method": method, "url": url}
+        if tagged_query:
+            request["params"] = tagged_query
         if accepted["account"]:
             request["account_label"] = str(accepted["account"])
         if method == "POST":
-            request["body"] = urlencode(tagged)
-            request["headers"] = {"Content-Type": form.enctype}
-        else:
-            request["params"] = tagged
+            if tagged:
+                request["body"] = urlencode(tagged)
+                request["headers"] = {"Content-Type": form.enctype}
+        elif tagged:
+            request["params"] = {**tagged_query, **tagged}
         try:
             page = await kernel.call("http_request", request)
         except ToolCallError as exc:

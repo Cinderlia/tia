@@ -49,9 +49,10 @@ CATALOG: dict[str, str] = {
         "repeats are refused."
     ),
     "send_write_request": (
-        "send the write request now: method, url, values, account; the result "
-        "says the status, the redirect, whether the application write ran and "
-        "whether the row is in the database. Identical repeats are refused."
+        "send the write request now: method, url, query, params, account; query "
+        "is the GET query string, params is the POST body. The result says the "
+        "status, the redirect, whether the application write ran and whether the "
+        "row is in the database. Identical repeats are refused."
     ),
 }
 
