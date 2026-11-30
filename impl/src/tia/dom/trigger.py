@@ -1347,8 +1347,10 @@ async def _stage_p5_read_request(
     """
     accepted: list[tuple[str, dict[str, str], str]] = []
 
-    async def call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        data = await state.kernel.call(tool, arguments)
+    async def call(
+        tool: str, arguments: dict[str, Any], **kwargs: Any
+    ) -> dict[str, Any]:
+        data = await state.kernel.call(tool, arguments, **kwargs)
         return data if isinstance(data, dict) else {}
 
     def _accept_read_request(reply: dict[str, Any]) -> tuple[bool, str]:

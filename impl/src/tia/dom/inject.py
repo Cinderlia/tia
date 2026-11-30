@@ -456,8 +456,10 @@ async def _stage_i0_baseline(
     def stage(name: str, ok: bool, note: str) -> None:
         stages.append(StageRecord(stage=name, ok=ok, note=note))
 
-    async def call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        data = await kernel.call(tool, arguments)
+    async def call(
+        tool: str, arguments: dict[str, Any], **kwargs: Any
+    ) -> dict[str, Any]:
+        data = await kernel.call(tool, arguments, **kwargs)
         return data if isinstance(data, dict) else {}
 
     try:
@@ -624,8 +626,10 @@ async def _stage_i3_payload(
     def stage(name: str, ok: bool, note: str) -> None:
         stages.append(StageRecord(stage=name, ok=ok, note=note))
 
-    async def call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        data = await kernel.call(tool, arguments)
+    async def call(
+        tool: str, arguments: dict[str, Any], **kwargs: Any
+    ) -> dict[str, Any]:
+        data = await kernel.call(tool, arguments, **kwargs)
         return data if isinstance(data, dict) else {}
 
     # ---- I3 Length budget: pick the widest writable column that fits the payload ----
@@ -830,8 +834,10 @@ async def _stage_i2_entry(
     def stage(name: str, ok: bool, note: str) -> None:
         stages.append(StageRecord(stage=name, ok=ok, note=note))
 
-    async def call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        data = await kernel.call(tool, arguments)
+    async def call(
+        tool: str, arguments: dict[str, Any], **kwargs: Any
+    ) -> dict[str, Any]:
+        data = await kernel.call(tool, arguments, **kwargs)
         return data if isinstance(data, dict) else {}
 
     # ---- I2 Entry reconstruction: locate the page, then read its form ----
@@ -1100,8 +1106,10 @@ async def _stage_i5_5_constraints(
     def stage(name: str, ok: bool, note: str) -> None:
         stages.append(StageRecord(stage=name, ok=ok, note=note))
 
-    async def call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        data = await kernel.call(tool, arguments)
+    async def call(
+        tool: str, arguments: dict[str, Any], **kwargs: Any
+    ) -> dict[str, Any]:
+        data = await kernel.call(tool, arguments, **kwargs)
         return data if isinstance(data, dict) else {}
 
     # ---- I5.5 database constraints: replay the branch conditions trigger found ----
@@ -1176,8 +1184,10 @@ async def _stage_i6_accept(
     def stage(name: str, ok: bool, note: str) -> None:
         stages.append(StageRecord(stage=name, ok=ok, note=note))
 
-    async def call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        data = await kernel.call(tool, arguments)
+    async def call(
+        tool: str, arguments: dict[str, Any], **kwargs: Any
+    ) -> dict[str, Any]:
+        data = await kernel.call(tool, arguments, **kwargs)
         return data if isinstance(data, dict) else {}
 
     # ---- I6 tri-state acceptance: in DB / on page / executable ----
@@ -1679,8 +1689,10 @@ async def _stage_i5_deliver(
     def stage(name: str, ok: bool, note: str) -> None:
         stages.append(StageRecord(stage=name, ok=ok, note=note))
 
-    async def call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        data = await kernel.call(tool, arguments)
+    async def call(
+        tool: str, arguments: dict[str, Any], **kwargs: Any
+    ) -> dict[str, Any]:
+        data = await kernel.call(tool, arguments, **kwargs)
         return data if isinstance(data, dict) else {}
 
     model = LlmClient.from_env()
@@ -2428,8 +2440,10 @@ async def _stage_i0_6_write_point(
     if model is None:
         return None
 
-    async def call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        data = await kernel.call(tool, arguments)
+    async def call(
+        tool: str, arguments: dict[str, Any], **kwargs: Any
+    ) -> dict[str, Any]:
+        data = await kernel.call(tool, arguments, **kwargs)
         return data if isinstance(data, dict) else {}
 
     table = str(constraint.get("table") or "")
@@ -3151,8 +3165,10 @@ async def _stage_i0_5_constraints(
         return [], "I0_5_EXHAUSTED"
     notes["i0_5_attempts"] = attempts + 1
 
-    async def call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        data = await kernel.call(tool, arguments)
+    async def call(
+        tool: str, arguments: dict[str, Any], **kwargs: Any
+    ) -> dict[str, Any]:
+        data = await kernel.call(tool, arguments, **kwargs)
         return data if isinstance(data, dict) else {}
 
     accepted: list[list[dict[str, str]]] = []
@@ -3309,8 +3325,10 @@ async def _run_inject(
     tag = _tag()
     notes.update({"tag": tag, "sink": f"{sink_file}:{sink_line}"})
 
-    async def call(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        data = await kernel.call(tool, arguments)
+    async def call(
+        tool: str, arguments: dict[str, Any], **kwargs: Any
+    ) -> dict[str, Any]:
+        data = await kernel.call(tool, arguments, **kwargs)
         return data if isinstance(data, dict) else {}
 
     # ---- I0 Baseline: page does not contain new tag, and no residue in DB ----
