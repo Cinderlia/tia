@@ -2465,6 +2465,7 @@ async def _stage_i3_constraint(
     notes: dict[str, Any],
     stages: list[StageRecord],
     statement: str = "",
+    evidence: str = "",
 ) -> dict[str, Any] | None:
     """I3 for a constraint: the model delivers the request that sets the column."""
 
@@ -2538,6 +2539,7 @@ async def _stage_i3_constraint(
                 f"parameter the source uses for it: {parameter}",
                 f"pages and forms already found: {json.dumps(form_lines, ensure_ascii=False)}",
                 f"the statement that writes the column (raw source): {statement}",
+                evidence,
                 f"accounts: {json.dumps(accounts, ensure_ascii=False)}",
                 f"feedback from the last attempt: {feedback}" if feedback else "",
                 "source around the write point:",
@@ -2556,6 +2558,78 @@ async def _stage_i3_constraint(
         prior=prior_facts(notes, db=True),
     )
     return accepted[-1] if accepted else None
+
+
+def _constraint_evidence(notes: dict[str, Any]) -> str:
+    """Raw first-hand facts: the SQL that carried the payload in, and the read-point probe."""
+    parts: list[str] = []
+    carried = notes.get("payload_write_sql") or []
+    if carried:
+        lines = ["the SQL that carried the payload into the database (raw):"]
+        for item in carried:
+            lines.append(
+                f"- {item.get('sql')} [last_insert_id={item.get('last_insert_id')} "
+                f"affected={item.get('affected_rows')}]"
+            )
+        parts.append("\n".join(lines))
+    probe = notes.get("i0_5_read_probe") or {}
+    if probe.get("queries"):
+        lines = [f"the read point {probe.get('read_point')} returned (raw):"]
+        for query in probe["queries"][:3]:
+            lines.append(f"- SQL: {query.get('sql')}")
+            rows = query.get("rows") or []
+            if rows:
+                lines.append(f"  rows: {json.dumps(rows[:5], ensure_ascii=False)}")
+        parts.append("\n".join(lines))
+    elif probe.get("error"):
+        parts.append(f"the read-point probe did not return output: {probe['error']}")
+    return "\n".join(parts)
+
+
+async def _probe_read_point(
+    kernel: Kernel,
+    *,
+    case_id: str,
+    url: str,
+    read_point: str,
+    account: str = "",
+) -> dict[str, Any]:
+    """Arm the read point once, run the read request, keep the raw SQL and rows.
+
+    Supplementary evidence only: failures are recorded and never change a verdict.
+    """
+    file, _, line_text = str(read_point).partition(":")
+    try:
+        line = int(line_text)
+    except ValueError:
+        return {"error": f"read point {read_point!r} is not file:line"}
+    try:
+        await kernel.call("probe_arm", {"file": file, "line": line})
+        page = await kernel.call(
+            "probe_run",
+            {"case_id": case_id, "url": url, **({"account_label": account} if account else {})},
+        )
+        page = page if isinstance(page, dict) else {}
+        await kernel.call("probe_disarm", {})
+    except ToolCallError as exc:
+        with contextlib.suppress(ToolCallError):
+            await kernel.call("probe_disarm", {})
+        return {"error": str(exc)}
+    queries = page.get("queries") or []
+    rows: list[dict[str, Any]] = []
+    for query in queries:
+        for row in query.get("rows") or []:
+            if isinstance(row, dict):
+                rows.append(row)
+    return {
+        "read_point": read_point,
+        "url": url,
+        "queries": [
+            {"sql": str(query.get("sql") or ""), "rows": query.get("rows") or []}
+            for query in queries
+        ],
+        "rows": rows,
+    }
 
 
 async def _apply_constraint_via_entry(
@@ -2678,6 +2752,7 @@ async def _apply_constraint_via_entry(
             notes=notes,
             stages=stages,
             statement=str(constraint.get("sql") or "") or text[:2000],
+            evidence=_constraint_evidence(notes),
         )
         if plan is None:
             break
@@ -3153,6 +3228,19 @@ async def _run_inject(
         tag = delivery.last.tag
         notes["attempt_tag"] = tag
         state["tags"] = list(notes.get("attempt_tags") or [])
+        raw = (delivery.last.extra or {}).get("raw") or {}
+        carried = [
+            {
+                "sql": str(query.get("sql") or ""),
+                "last_insert_id": query.get("last_insert_id"),
+                "affected_rows": query.get("affected_rows"),
+                "write": query.get("write") or {},
+            }
+            for query in raw.get("queries") or []
+            if tag in str(query.get("sql") or "")
+        ]
+        if carried:
+            notes["payload_write_sql"] = carried
 
     # ---- I5.5 database constraints: replay the branch conditions trigger found ----
     constraint_failure = await _stage_i5_5_constraints(
@@ -3229,6 +3317,15 @@ async def _run_inject(
             from tia.inf.runtime import get_runtime
 
             notes.setdefault("i0_5_sql_constraints", []).extend(sql_items)
+            read_point = str(sql_items[0].get("read_point") or "")
+            if read_point:
+                notes["i0_5_read_probe"] = await _probe_read_point(
+                    kernel,
+                    case_id=result.case_id,
+                    url=str(verify_url or base_url),
+                    read_point=read_point,
+                    account=str(notes.get("account") or ""),
+                )
             store = get_runtime().store
             run_id = str(notes.get("run_id") or "")
             read_slice_id = str(notes.get("read_slice_id") or "")
