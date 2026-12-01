@@ -3594,6 +3594,11 @@ async def _stage_i0_5_constraints(
     return constraints, ""
 
 
+def _reuse_payload(payload: str) -> str:
+    """Take the proven payload as it ran; local code only adds the tag slot."""
+    return payload if TAG_SLOT in payload else payload + TAG_SLOT
+
+
 async def _run_inject(
     raw_slice: dict[str, Any],
     base_url: str,
@@ -3744,7 +3749,7 @@ async def _run_inject(
 
     # ---- I3 Length budget: pick the widest writable column that fits the payload ----
     if read_payload and not feedback and not shape_hint:
-        payload = read_payload if TAG_SLOT in read_payload else read_payload + TAG_SLOT
+        payload = _reuse_payload(read_payload)
         widths: dict[str, int | None] = {}
         column_limits: dict[str, str] = {}
         sink_class = sink_class_for(str(raw_slice.get("kind") or "Xss"))
