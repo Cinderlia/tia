@@ -323,33 +323,6 @@ async def test_inject_sql_read_channel_uses_probe(runtime: Any) -> None:
     assert not [call for call in client.verify_calls if "list.php" in str(call.get("url") or "")]
 
 
-class ShapeCapturingClient(FakeInjectClient):
-    """Records the form values the inject stage actually writes."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.bodies: list[str] = []
-
-    def _data(self, tool: str, args: dict[str, Any]) -> dict[str, Any]:
-        if tool == "probe_run":
-            self.bodies.append(str(args.get("body") or ""))
-        return super()._data(tool, args)
-
-
-async def test_shape_hint_rewrites_the_payload_after_a_failed_attempt(runtime: Any) -> None:
-    client = ShapeCapturingClient()
-    result = await run_inject(
-        _slice(),
-        base_url="http://127.0.0.1/xvwa/",
-        client=client,
-        shape_hint="attr_breakout",
-        feedback="read context kind=attr; the payload sits inside a double-quoted attribute",
-    )
-    assert result.notes["payload_from_model"] is True
-    assert result.notes["feedback"].startswith("read context kind=attr")
-    assert any("alert(1)" in unquote(body) for body in client.bodies)
-
-
 class HandlerPageClient(FakeInjectClient):
     """The write handler is an action file; the form that posts to it lives elsewhere."""
 

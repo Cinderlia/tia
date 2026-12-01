@@ -49,12 +49,6 @@ CATALOG: dict[str, str] = {
         "status, whether the tag was found and how the page rendered it. Identical "
         "repeats are refused."
     ),
-    "send_write_request": (
-        "send the write request now: method, url, query, params, account; query "
-        "is the GET query string, params is the POST body. The result says the "
-        "status, the redirect, whether the application write ran and whether the "
-        "row is in the database. Identical repeats are refused."
-    ),
 }
 
 SUBMIT_BIAS = (

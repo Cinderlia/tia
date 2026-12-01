@@ -59,7 +59,8 @@ from tia.cap.requests import (
 from tia.cap.schema import fetch_brief, render_brief
 from tia.cap.send import RequestTemplate, TemplateError, parse_template, send_request
 from tia.cap.session import looks_like_login, renew_session
-from tia.cap.tags import TAG_CHARS, TAG_SLOT, attach_tag, roll_tag
+from tia.cap.tags import TAG_CHARS, TAG_SLOT, roll_tag
+from tia.dom.hops import bind_step_ids, build_hops
 from tia.dom.trigger import StageRecord
 from tia.inf.accounts import public_catalog
 from tia.inf.reports import write_case_report
@@ -1879,6 +1880,141 @@ async def _canary_request(
     }
 
 
+async def _walk_hops(
+    *,
+    kernel: Kernel,
+    case_id: str,
+    base_url: str,
+    hops: list[Any],
+    payload: str,
+    tag: str,
+    verify_url: str | None,
+    notes: dict[str, Any],
+    stages: list[StageRecord],
+) -> dict[str, Any]:
+    """Walk the hop list through the inject stages: I2, then I5 per hop."""
+
+    ids: dict[int, int] = {}
+    marked = payload
+    submitted: dict[str, Any] = {}
+    delivery: Delivery | None = None
+    summary: list[dict[str, Any]] = []
+    for hop in hops:
+        raw = dict(hop.slice)
+        sink = str(raw.get("sink") or raw.get("sinkCode") or "")
+        file_ = str(raw.get("sinkFile") or (sink.split(":", 1)[0] if ":" in sink else ""))
+        match = re.search(r":(\d+)", sink)
+        line = int(match.group(1)) if match else int(raw.get("sinkLine") or 0)
+        if not file_ or not line:
+            stages.append(StageRecord("I2", False, "a hop carries no sink location"))
+            return {"failure": "WRITE_NOT_REACHED", "summary": "a hop carries no sink location"}
+        try:
+            source = await kernel.call(
+                "source_read",
+                {"file": file_, "start_line": max(1, line - 40), "end_line": line + 40},
+            )
+        except ToolCallError:
+            source = {}
+        text = chr(10).join(
+            str(item.get("text") or "")
+            for item in (source.get("lines") or [])
+            if isinstance(item, dict)
+        )
+        params = [str(item) for item in raw.get("params") or [] if str(item)]
+        notes.pop("request_template", None)
+        _forms, _candidates, _column_params, _page, failed = await _stage_i2_entry(
+            kernel=kernel,
+            base_url=base_url,
+            sink=sink,
+            sink_file=file_,
+            sink_line=line,
+            raw_slice=raw,
+            text=text,
+            params=params,
+            verify_url=verify_url,
+            notes=notes,
+            stages=stages,
+            prior=prior_facts(notes),
+        )
+        if failed:
+            stages.append(StageRecord("I2", False, f"hop {hop.index}: {failed}"))
+            return {"failure": failed}
+        template_raw = notes.get("request_template")
+        if not isinstance(template_raw, dict):
+            stages.append(StageRecord("I2", False, f"hop {hop.index}: no request template"))
+            return {"failure": "NO_HTTP_ENTRY"}
+        try:
+            template = parse_template(template_raw, base_url=base_url)
+        except TemplateError as exc:
+            stages.append(StageRecord("I2", False, f"hop {hop.index}: {exc}"))
+            return {"failure": "NO_HTTP_ENTRY"}
+        query = bind_step_ids(template.query, hop.binds, ids)
+        params_bound = bind_step_ids(template.params, hop.binds, ids)
+        bound = RequestTemplate(
+            method=template.method,
+            url=template.url,
+            query=query,
+            params=params_bound,
+            account=template.account,
+            why=template.why,
+        )
+        value = marked if hop.value else None
+        sent = await send_request(
+            kernel,
+            bound,
+            payload=value,
+            target={"file": file_, "line": line},
+            case_id=case_id,
+            notes=notes,
+        )
+        if not sent.get("executed"):
+            stages.append(StageRecord("I5", False, f"hop {hop.index} never reached its write point"))
+            return {"failure": "WRITE_NOT_REACHED"}
+        inserted = 0
+        for query_doc in sent.get("queries") or []:
+            write = query_doc.get("write") or {}
+            if write and int(query_doc.get("last_insert_id") or 0) > inserted:
+                inserted = int(query_doc.get("last_insert_id") or 0)
+        ids[hop.index] = inserted
+        if hop.value:
+            marked = str(sent.get("payload") or marked)
+        merged = {**dict(sent.get("values_query") or {}), **dict(sent.get("values_params") or {})}
+        submitted = {
+            "method": sent.get("method"),
+            "url": sent.get("url"),
+            "values": merged,
+            "account": sent.get("account") or "",
+        }
+        plan = PlannedRequest(
+            url=str(sent.get("url") or ""),
+            method=str(sent.get("method") or "POST"),
+            values=merged,
+            payload_field=str(sent.get("field") or ""),
+            source="hop",
+            reason=f"hop {hop.index}",
+        )
+        attempt = DeliveryAttempt(
+            round=hop.index + 1,
+            method=str(sent.get("method") or "POST"),
+            url=str(sent.get("url") or ""),
+            values=merged,
+            payload=marked,
+            tag=str(sent.get("tag") or ""),
+            status=(sent.get("response") or {}).get("status"),
+            content_type=str((sent.get("response") or {}).get("content_type") or ""),
+            html=str((sent.get("response") or {}).get("body") or ""),
+            probe_hit=True,
+            plan_source="hop",
+            account=str(sent.get("account") or ""),
+        )
+        delivery = Delivery(plan=plan, attempts=[attempt], tag=str(sent.get("tag") or ""))
+        summary.append(
+            {"hop": hop.index, "file": file_, "line": line, "inserted": inserted, "final": hop.final}
+        )
+    notes["hops"] = summary
+    return {"delivery": delivery, "payload": marked, "submitted": submitted, "stored": 1, "summary": summary}
+
+
 async def _retry_with_a_new_value(
     *,
     kernel: Kernel,
@@ -2215,518 +2351,45 @@ async def _stage_i5_deliver(
         }
         return None, submitted_info, marked, "WRITE_NOT_REACHED"
 
-    model = LlmClient.from_env()
-    if model is None:
-        stage("I5", False, "no model configured for I5")
-        return None, {}, payload, "ENV_ERROR"
-
-    # ---- I4/I5 delivery: use the application's own form ----
-    # The model plans the request; local code only fills a page every field
-    # blank and validates the plan. Execution (probe/verify) decides if it worked.
-    fallback = {
-        name: _default_field_value(name, form.types.get(name, "text"), value)
-        for name, value in form.fields.items()
-    }
-    fallback[field_name] = payload
-    # A hidden token from the entry GET can be stale by the time the write is
-    # sent; take one fresh page and copy whatever token that page carries.
-    # Everything else is shipped as the model planned it: field formats in the
-    # browser are not a server-side rule.
-    refreshed = await _refresh_tokens(
-        call,
-        page_url=str(notes.get("entry_url") or base_url),
-        action=form.action,
-        values=fallback,
-    )
-    if refreshed:
-        notes["tokens_refreshed"] = sorted(refreshed)
-    def _diagnose(html: str, status: Any, probe_hit: bool) -> str:
-        parts = [f"HTTP {status}"]
-        if not probe_hit:
-            parts.append(
-                "no SQL matched the armed target lines, so the request did not reach the sink"
-            )
-        if html:
-            lowered = html.lower()
-            for keyword in (
-                "error",
-                "fatal",
-                "warning",
-                "invalid",
-                "required",
-                "not found",
-                "can not use both",
-            ):
-                position = lowered.find(keyword)
-                if position >= 0:
-                    snippet = " ".join(html[max(0, position - 60): position + 140].split())
-                    parts.append(f"page text near {keyword!r}: {snippet}")
-                    break
-            if tag not in html:
-                parts.append("the case tag does not appear in the response")
-        return "; ".join(parts)
-
-    submitted: dict[str, Any] = {}
-    sent_values: dict[str, str] = {}
-    armed = False
-    arm_targets: list[dict[str, Any]] = []
-    # A single request can insert into several tables (a parent row plus the row
-    # that stores the payload), so arm every INSERT in the window, not just the
-    # first one, plus the read site when it lives in another file.
-    window = [item for item in source.get("lines") or [] if isinstance(item, dict)]
-    for number in _insert_lines(window):
-        arm_targets.append({"file": sink_file, "line": number})
-    if read_file and read_line and (read_file, read_line) not in {
-        (sink_file, number) for number in _insert_lines(window)
-    }:
-        arm_targets.append({"file": read_file, "line": read_line})
-    async def _send(
-        method: str,
-        values: dict[str, str],
-        files: dict[str, dict[str, str]],
-        account: str = "",
-        url: str = "",
-        headers: dict[str, str] | None = None,
-        query: dict[str, str] | None = None,
-    ) -> dict[str, Any]:
-        sent_values.clear()
-        sent_values.update(values)
-        target = url or form.action
-        extra = dict(headers or {})
-        get = method.upper() == "GET"
-        params = {str(key): str(value) for key, value in (query or {}).items()}
-        if get:
-            params.update({str(key): str(value) for key, value in values.items()})
-            body = ""
-        else:
-            body = urlencode(values)
-            extra.setdefault("Content-Type", "application/x-www-form-urlencoded")
-        if armed:
-            page = await call(
-                "probe_run",
-                {
-                    "case_id": case_id,
-                    "url": target,
-                    "method": method,
-                    "params": params,
-                    **({"body": body, "files": files} if not get else {"files": {}}),
-                    "headers": extra,
-                    "capture_html": True,
-                    "account_label": account,
-                    "allow_miss": True,
-                },
-            )
-            http = page.get("http") or {}
-            queries = page.get("queries") or []
-            hit = any(int(query.get("affected_rows") or 0) > 0 for query in queries)
-            return {
-                "status": http.get("status"),
-                "body": str(http.get("html") or ""),
-                "content_type": str(http.get("content_type") or "text/html"),
-                "probe_hit": hit,
-                "raw": page,
-            }
-        page = await call(
-            "http_request",
-            {
-                "method": method,
-                "url": target,
-                "params": params,
-                **({"body": body, "files": files} if not get else {}),
-                "headers": extra,
-                "account_label": account,
-            },
-        )
-        return {
-            "status": page.get("status"),
-            "body": str(page.get("body") or ""),
-            "content_type": str(page.get("content_type") or "text/html"),
-            "probe_hit": False,
-            "raw": page,
-        }
-
-    async def _accept(attempt: DeliveryAttempt, page: dict[str, Any]) -> bool:
-        attempt.extra["raw"] = page.get("raw") or {}
-        status = int(attempt.status or 0)
-        return status < 400 and (not armed or attempt.probe_hit)
-
-    if arm_targets:
-        try:
-            await call(
-                "probe_arm",
-                {
-                    "case_id": case_id,
-                    "targets": arm_targets,
-                    "output": f"inject-{tag}.json",
-                },
-            )
-            armed = True
-        except ToolCallError as exc:
-            notes["probe_error"] = str(exc.envelope.error.message if exc.envelope.error else exc)
+    hops = build_hops(copy_paths=copy_paths, chain_steps=chain_steps)
     copy_delivery: dict[str, Any] | None = None
-    if copy_only and copy_paths:
-        chain_path = next((path for path in copy_paths if path.get("hops")), None)
-        if chain_path is not None:
-            from tia.dom.copy_run import run_copy_chain
-
-            notes["copy_path_id"] = str(chain_path.get("path_id") or "")
-            chain = await run_copy_chain(
-                call,
-                case_id=case_id,
-                copy_path=chain_path,
-                base_url=base_url,
-                payload=payload,
-                tag=tag,
-            )
-            notes["copy_hops"] = chain["hops"]
-            if chain["ok"]:
-                copy_delivery = {
-                    "accepted": True,
-                    "probed": True,
-                    "stored": int(chain["stored"] or 0),
-                    "submitted": dict(chain["submitted"] or {}),
-                }
-                notes["write_signal"] = "copy_path"
-                target["columns"] = list(
-                    dict.fromkeys(
-                        [
-                            *[str(column) for column in target.get("columns") or []],
-                            *[
-                                str(hop.get("column") or "")
-                                for hop in chain_path.get("hops") or []
-                                if hop.get("column")
-                            ],
-                        ]
-                    )
-                )
-            else:
-                notes["copy_failure"] = chain["failed_kind"]
     chain_delivery: dict[str, Any] | None = None
-    if chain_only and chain_steps:
-        from tia.dom.chain_run import run_chain
-
-        walked = await run_chain(
-            call,
+    skip_delivery = bool(hops)
+    if hops:
+        hop_walk = await _walk_hops(
+            kernel=kernel,
             case_id=case_id,
-            chain=chain_steps,
             base_url=base_url,
+            hops=hops,
             payload=payload,
             tag=tag,
-        )
-        notes["chain_hops"] = walked["hops"]
-        if walked["ok"]:
-            chain_delivery = {
-                "accepted": True,
-                "probed": True,
-                "stored": int(walked["stored"] or 0),
-                "submitted": dict(walked["submitted"] or {}),
-            }
-            notes["write_signal"] = "chain"
-            _merge_chain_columns(target, chain_steps)
-        else:
-            notes["chain_failure"] = walked["failed_kind"]
-    entry_method = "GET" if notes.get("entry_method") == "GET" else "POST"
-    skip_delivery = (copy_only and copy_paths) or (chain_only and chain_steps)
-    delivery: Delivery | None = None
-    if not skip_delivery:
-        attempts: list[DeliveryAttempt] = []
-        last_page: dict[str, Any] = {}
-        catalog_accounts = public_catalog(get_runtime().settings.accounts_path)
-
-        def _fingerprint(
-            method: str,
-            url: str,
-            query: dict[str, str],
-            params: dict[str, str],
-            account: str,
-        ) -> tuple[Any, ...]:
-            return (
-                method.upper(),
-                url,
-                tuple(sorted(query.items())),
-                tuple(sorted(params.items())),
-                account,
-            )
-
-        def _parse_request(
-            reply: dict[str, Any],
-        ) -> tuple[str, str, dict[str, str], dict[str, str], str] | None:
-            method = str(reply.get("method") or entry_method).upper()
-            url = str(reply.get("url") or form.action)
-            query_raw = reply.get("query")
-            params_raw = reply.get("params")
-            if params_raw is None:
-                params_raw = reply.get("values")
-            if query_raw is not None and not isinstance(query_raw, dict):
-                return None
-            if params_raw is not None and not isinstance(params_raw, dict):
-                return None
-            query = {
-                str(key): str(value)
-                for key, value in (query_raw or {}).items()
-                if value is not None
-            }
-            params = {
-                str(key): str(value)
-                for key, value in (params_raw or {}).items()
-                if value is not None
-            }
-            account = str(reply.get("account") or "")
-            return method, url, query, params, account
-
-        async def _send_tool(arguments: dict[str, Any]) -> dict[str, Any]:
-            parsed = _parse_request(arguments)
-            if parsed is None:
-                return {
-                    "accepted": False,
-                    "error": "query and params must be objects of name: value",
-                }
-            method, url, query, params, account = parsed
-            # A browser sends every form field, including hidden tokens; seed
-            # the ones that already carry a value so a CSRF token reaches the
-            # page without the model having to remember it.
-            for name, default in form.fields.items():
-                if default and name != field_name:
-                    params.setdefault(str(name), str(default))
-            # I4 chose the field, I3 wrote the value: the payload is the
-            # framework's material, so it is always placed here, not typed by
-            # the model.
-            params = dict(params)
-            params[field_name] = payload
-            if len(attempts) >= WRITE_ATTEMPTS:
-                return {
-                    "accepted": False,
-                    "error": f"the write attempt budget ({WRITE_ATTEMPTS} sends) is spent",
-                }
-            # Roll the tag for this one request; the value that reaches the
-            # application carries it, and I6 looks for this same tag.
-            attempt_tag = roll_tag()
-            tagged = {
-                str(key): attach_tag(str(value), attempt_tag)
-                for key, value in params.items()
-            }
-            tagged[field_name] = attach_tag(str(payload), attempt_tag)
-            tagged_query = {
-                str(key): attach_tag(str(value), attempt_tag)
-                for key, value in query.items()
-            }
-            notes.setdefault("attempt_tags", []).append(attempt_tag)
-            page = await _send(method, tagged, {}, account, url, query=tagged_query)
-            attempt = DeliveryAttempt(
-                round=len(attempts),
-                method=method,
-                url=url,
-                values=tagged,
-                payload=attach_tag(payload, attempt_tag),
-                plan_source="investigation",
-                account=account,
-                tag=attempt_tag,
-                status=page.get("status"),
-                content_type=str(page.get("content_type") or "text/html"),
-                html=str(page.get("body") or ""),
-                probe_hit=bool(page.get("probe_hit")),
-            )
-            attempt.extra["raw"] = page.get("raw") or {}
-            attempt.extra["query"] = tagged_query
-            attempts.append(attempt)
-            last_page.clear()
-            last_page.update(
-                {"status": attempt.status, "probe_hit": attempt.probe_hit}
-            )
-            ok = int(attempt.status or 0) < 400 and (not armed or attempt.probe_hit)
-            notes.setdefault("write_sends", []).append({"tag": attempt_tag, "ok": ok, "probe_hit": attempt.probe_hit})
-            raw = page.get("raw") or {}
-            queries = [item for item in raw.get("queries") or [] if isinstance(item, dict)]
-            write_sql = [
-                str(item.get("sql") or "")
-                for item in queries
-                if str(item.get("operation") or "").lower()
-                in {"insert", "update", "delete"}
-                or item.get("write")
-            ]
-            body = str(page.get("body") or "")
-            return {
-                "accepted": ok,
-                "status": attempt.status,
-                "redirect_to": str((raw.get("http") or {}).get("location") or ""),
-                "probe_hit": attempt.probe_hit,
-                "write_sql": write_sql,
-                "tag_in_db": bool(attempt.probe_hit),
-                "body": body[:600],
-                "accounts": [
-                    f"{item['label']}({','.join(item.get('roles') or [])})"
-                    for item in catalog_accounts
-                ],
-            }
-
-        submitted_plan: list[
-            tuple[str, str, dict[str, str], dict[str, str], str]
-        ] = []
-
-        async def _investigate_call(
-            tool: str, arguments: dict[str, Any], **kwargs: Any
-        ) -> dict[str, Any]:
-            if tool == "send_write_request":
-                return await _send_tool(arguments)
-            return await call(tool, arguments, **kwargs)
-
-        def _accept_submit(reply: dict[str, Any]) -> tuple[bool, str]:
-            parsed = _parse_request(reply)
-            if parsed is None:
-                return False, "query and params must be objects of name: value"
-            method, url, query, params, account = parsed
-            submitted_plan.append((method, url, query, params, account))
-            return True, ""
-
-        i5_context = [
-            f"write handler: {form.action} ({entry_method})",
-            f"payload goes through field: {field_name}",
-            f"payload to send (the framework appends its tag): {payload}",
-            f"page the form came from: {str(notes.get('entry_url') or base_url)}",
-            "candidate fields: " + ", ".join(sorted(form.fields)),
-            "page fields and their empty values: "
-            + json.dumps(
-                {
-                    name: _default_field_value(
-                        name, form.types.get(name, "text"), value
-                    )
-                    for name, value in form.fields.items()
-                },
-                ensure_ascii=False,
-            ),
-        ]
-        if feedback:
-            i5_context.append("previous attempt failed:" + chr(10) + feedback)
-        await run_investigation(
-            model,
-            _investigate_call,
-            agent="inject",
-            stage="I5 deliver",
-            task=(
-                "Send the payload through the application's own write path. Use "
-                "send_write_request with the method, the base url, the query "
-                "parameters that select the action, the form fields as params, "
-                "and the account a browser would use; read the observation it "
-                "returns (status, redirect, whether the write statement ran, "
-                "whether the tag is in the database) and adjust the request a "
-                "few times if needed. Dispatch parameters such as action, page "
-                "or id usually belong in query; form fields belong in params. "
-                "Submit only once a request has actually reached the write "
-                "point. If the page bounces you to a login page with no "
-                "permission, switch the account instead of giving up."
-            ),
-            context=chr(10).join(i5_context),
-            tools=[
-                "send_write_request",
-                "source_read",
-                "source_grep",
-                "form_parse",
-                "db_read",
-                "http_request",
-                "trace_run",
-            ],
-            submit_schema=(
-                '{"method": "GET|POST", "url": "<write handler>", '
-                '"query": {"<name>": "<value>"}, '
-                '"params": {"<name>": "<value>"}, "account": "<label or empty>", '
-                '"why": "<which observation proved it arrived>"}'
-            ),
-            validate=_accept_submit,
+            verify_url=verify_url,
             notes=notes,
-            prior=prior_facts(notes),
+            stages=stages,
         )
-        if submitted_plan:
-            method, url, query, params, account = submitted_plan[-1]
-            params = dict(params)
-            params[field_name] = payload
-            submitted_tag = roll_tag()
-            submitted_values = {
-                str(key): attach_tag(str(value), submitted_tag)
-                for key, value in params.items()
-            }
-            submitted_values[field_name] = attach_tag(str(payload), submitted_tag)
-            submitted_query = {
-                str(key): attach_tag(str(value), submitted_tag)
-                for key, value in query.items()
-            }
-            notes.setdefault("attempt_tags", []).append(submitted_tag)
-            page = await _send(method, submitted_values, {}, account, url, query=submitted_query)
-            attempt = DeliveryAttempt(
-                round=len(attempts),
-                method=method,
-                url=url,
-                values=submitted_values,
-                payload=attach_tag(payload, submitted_tag),
-                plan_source="submit",
-                account=account,
-                tag=submitted_tag,
-                status=page.get("status"),
-                content_type=str(page.get("content_type") or "text/html"),
-                html=str(page.get("body") or ""),
-                probe_hit=bool(page.get("probe_hit")),
-            )
-            attempt.extra["raw"] = page.get("raw") or {}
-            attempt.extra["query"] = submitted_query
-            attempts.append(attempt)
-            params = submitted_values
-            full_url = url
-            if query:
-                joiner = "&" if "?" in url else "?"
-                full_url = f"{url}{joiner}{urlencode(query)}"
-            planned = PlannedRequest(
-                url=full_url,
-                method=method,
-                values=params,
-                payload_field=field_name,
-                payload=payload,
-                source="investigation",
-                account=account,
-                reason=str(notes.get("investigations") or ""),
-            )
-            delivery = Delivery(plan=planned, attempts=attempts, tag=tag)
-            sent_values.clear()
-            sent_values.update(params)
-            submitted = dict((attempts[-1].extra.get("raw") or {}) if attempts else {})
-        elif attempts:
-            notes["write_failure_evidence"] = {
-                "attempts": [item.to_dict() for item in attempts],
-                "last_status": attempts[-1].status,
-            }
-            notes["stage_trace"] = list(notes.get("stage_trace") or []) + [
-                {
-                    "stage": "I5",
-                    "note": f"{len(attempts)} sends, write point never reached",
-                    "verdict": "WRITE_NOT_REACHED",
-                }
-            ]
-    if delivery is not None:
-        notes["write_attempts"] = [item.to_dict() for item in delivery.attempts]
-    if delivery is not None and delivery.plan is not None:
-        notes["request_plan"] = delivery.plan.to_dict()
-        if delivery.plan.warnings:
-            notes["request_plan_warnings"] = delivery.plan.warnings
-        if delivery.plan.payload:
-            payload = delivery.plan.payload
-            notes["payload"] = payload
-        if delivery.plan.column and delivery.plan.column in widths:
-            width = widths.get(delivery.plan.column)
-            if width is None or len(payload) <= int(width):
-                chosen_column = delivery.plan.column
-                target["column"] = chosen_column
-                notes["column_chosen_by"] = "llm"
-            else:
-                notes["column_rejected"] = (
-                    f"{delivery.plan.column} holds {width} chars, payload needs {len(payload)}"
-                )
-        notes["entry"] = {
-            "url": delivery.plan.url or form.action,
-            "method": delivery.plan.method.lower(),
-            "field": delivery.plan.payload_field or field_name,
-            "fields": dict(form.fields),
-            "planned_by": delivery.plan.source,
-        }
-    walked_delivery = copy_delivery or chain_delivery
+        if hop_walk.get("failure"):
+            stage("I5", False, str(hop_walk.get("summary") or "a hop did not reach its write point"))
+            return None, dict(hop_walk.get("submitted") or {}), payload, str(hop_walk["failure"])
+        if copy_paths:
+            copy_delivery = hop_walk
+        if chain_steps:
+            chain_delivery = hop_walk
+
+    # I5 only sends the request I2 named.  Without a template there is nothing
+    # to send; the model-driven delivery loop is gone with the local path.
+    if not skip_delivery:
+        stage("I5", False, "I2 named no request template")
+        return None, {}, payload, "ENV_ERROR"
+
+    delivery: Delivery | None = None
+    armed = False
+    submitted: dict[str, Any] = {}
+    accepted = False
+    probed = False
+    stored = 0
+    walked_delivery = copy_delivery if copy_delivery is not None else chain_delivery
     if walked_delivery is not None:
+        delivery = walked_delivery.get("delivery")
         probed = True
         stored = int(walked_delivery["stored"] or 0)
         submitted = dict(walked_delivery["submitted"] or {})
@@ -2763,99 +2426,8 @@ async def _stage_i5_deliver(
         notes["write_signal"] = "chain"
     if copy_delivery is None and delivery is not None:
         submitted = dict((delivery.last.extra.get("raw") if delivery.last else {}) or {})
-    if not accepted and sent_values and target.get("table"):
-        # The application's INSERT may need rows it never created (a parent key,
-        # a non-null scope column).  Resolve them once and send the same request.
-        plan = await _probe_state(kernel, case_id, target, notes)
-        if plan is not None:
-            try:
-                retry = await _send(
-                    delivery.plan.method if delivery is not None and delivery.plan else "POST",
-                    dict(sent_values),
-                    {},
-                    delivery.plan.account if delivery is not None and delivery.plan else "",
-                )
-            except ToolCallError as exc:
-                notes["state_probe_retry_error"] = f"{exc.code.value}: {exc.message}"
-            else:
-                retry_status = int(retry.get("status") or 0)
-                retry_probed = bool(retry.get("probe_hit"))
-                retry_stored = 0
-                if retry_status < 400 and not retry_probed:
-                    with contextlib.suppress(ToolCallError):
-                        retry_stored = await _count_tagged_rows(
-                            kernel, str(target["table"]), tag
-                        )
-                notes["state_probe_retry"] = {
-                    "status": retry_status,
-                    "probed": retry_probed,
-                    "stored": retry_stored,
-                }
-                if retry_status < 400 and (retry_probed or retry_stored > 0):
-                    accepted = True
-                    stored = retry_stored or 1
-                    notes["write_signal"] = "probe" if retry_probed else "db_read"
     if delivery is not None and delivery.last is not None and not submitted:
         submitted = {"http": {"status": delivery.last.status, "html": delivery.last.html}}
-    if not accepted and copy_paths and not copy_only:
-        # A direct write cannot carry the marker; walk the copy chain instead:
-        # the entry hop stores the payload, later hops make the application
-        # copy it into the column the read path renders.
-        from tia.dom.copy_run import run_copy_chain
-
-        chain_path = next((path for path in copy_paths if path.get("hops")), None)
-        if chain_path is not None:
-            notes["copy_path_id"] = str(chain_path.get("path_id") or "")
-            chain = await run_copy_chain(
-                call,
-                case_id=case_id,
-                copy_path=chain_path,
-                base_url=base_url,
-                payload=payload,
-                tag=tag,
-            )
-            notes["copy_hops"] = chain["hops"]
-            if chain["ok"]:
-                accepted = True
-                probed = True
-                stored = int(chain["stored"] or 0)
-                submitted = dict(chain["submitted"] or {})
-                notes["write_signal"] = "copy_path"
-                target["columns"] = list(
-                    dict.fromkeys(
-                        [
-                            *[str(column) for column in target.get("columns") or []],
-                            *[
-                                str(hop.get("column") or "")
-                                for hop in chain_path.get("hops") or []
-                                if hop.get("column")
-                            ],
-                        ]
-                    )
-                )
-            else:
-                notes["copy_failure"] = chain["failed_kind"]
-    if not accepted and chain_steps and not chain_only:
-        from tia.dom.chain_run import run_chain
-
-        walked = await run_chain(
-            call,
-            case_id=case_id,
-            chain=chain_steps,
-            base_url=base_url,
-            payload=payload,
-            tag=tag,
-        )
-        notes["chain_hops"] = walked["hops"]
-        if walked["ok"]:
-            accepted = True
-            probed = True
-            stored = int(walked["stored"] or 0)
-            submitted = dict(walked["submitted"] or {})
-            notes["write_signal"] = "chain"
-            _merge_chain_columns(target, chain_steps)
-        else:
-            notes["chain_failure"] = walked["failed_kind"]
     if not accepted:
         if armed:
             with contextlib.suppress(ToolCallError):
@@ -2866,7 +2438,7 @@ async def _stage_i5_deliver(
         with contextlib.suppress(ToolCallError):
             await call("probe_disarm", {"case_id": case_id})
     state["pending"] = True
-    state["column"] = str(target.get("column") or chosen_column)
+    state["column"] = str(target.get("column") or "")
     state["columns"] = [str(c) for c in target.get("columns") or [] if str(c)]
     extra_tables: list[str] = []
     extra_rows: list[dict[str, Any]] = []
