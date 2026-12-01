@@ -35,7 +35,7 @@ from tia.cap.read_path import resolve_session_read_path, session_names
 from tia.cap.schema import fetch_brief, render_brief
 from tia.cap.send import RequestTemplate, TemplateError, parse_template, send_request
 from tia.cap.session import renew_session
-from tia.cap.tags import TAG_SLOT, attach_tag, roll_tag
+from tia.cap.tags import TAG_CHARS, TAG_SLOT, attach_tag, roll_tag
 from tia.dom.state_probe import StateProbeRequest, constant_review, run_state_probe
 from tia.inf.accounts import load_accounts, public_catalog
 from tia.inf.reports import write_case_report
@@ -1187,25 +1187,23 @@ async def _stage_p3_schema(state: _TriggerState) -> TriggerResult | None:
 _P4_POINT = re.compile(r"^[^:\\s]+:\d+$")
 
 
-def _p4_accept(reply: dict[str, Any], *, table: str, columns: list[str]) -> tuple[bool, str]:
-    payload = str(reply.get("payload") or "")
+def _p4_sql_accept(reply: dict[str, Any], *, table: str, columns: list[str]) -> tuple[bool, str]:
     sql = str(reply.get("sql") or "").strip()
-    if not payload:
-        return False, "payload is required"
-    if TAG_SLOT not in payload:
-        return False, f"payload must contain the marker {TAG_SLOT}"
-    bare = payload.replace(TAG_SLOT, "").strip()
-    if not bare or not any(ch in bare for ch in "<&\"'"):
-        return False, (
-            "the marker alone is not a payload: put the markup that should execute "
-            f"in the sink around {TAG_SLOT}"
-        )
     if not sql:
         return False, "sql is required"
     if sql.count(_PAYLOAD_SLOT) != 1:
         return False, (
             "sql must contain the placeholder {{PAYLOAD}} exactly once, at the "
             "position where the payload value goes; do not write the payload twice"
+        )
+    index = sql.index(_PAYLOAD_SLOT)
+    before = sql[index - 1 : index] if index else ""
+    after = sql[index + len(_PAYLOAD_SLOT) : index + len(_PAYLOAD_SLOT) + 1]
+    if before in {"'", '"'} or after in {"'", '"'}:
+        return False, (
+            "write the placeholder bare: it stands for the whole quoted value, so "
+            "local code supplies the quotes -- SET comment = {{PAYLOAD}}, not "
+            "SET comment = '{{PAYLOAD}}'"
         )
     head = sql.split(None, 1)[0].lower() if sql.split() else ""
     if head not in {"update", "insert"}:
@@ -1220,7 +1218,29 @@ def _p4_accept(reply: dict[str, Any], *, table: str, columns: list[str]) -> tupl
     column = str(reply.get("column") or "")
     if column and columns and column not in columns:
         return False, f"column {column} is not writable here; choose from {', '.join(columns)}"
+    try:
+        max_chars = int(str(reply.get("max_chars") or ""))
+    except (TypeError, ValueError):
+        return False, "max_chars must be the number of characters the placeholder's value may take"
+    if max_chars <= TAG_CHARS:
+        return False, f"max_chars must leave room for a value longer than {TAG_CHARS} characters"
     return True, ""
+
+
+def _p4_payload_accept(reply: dict[str, Any], *, budget: int) -> tuple[bool, str]:
+    payload = str(reply.get("payload") or "")
+    if not payload.strip():
+        return False, "payload is required"
+    if TAG_SLOT in payload:
+        return False, "the value must stand on its own; do not write any marker"
+    if len(payload) > budget:
+        return False, f"payload is {len(payload)} characters; at most {budget} fit in this column"
+    return True, ""
+
+
+def _with_tag(payload: str, tag: str) -> str:
+    """Append the fresh tag; the model is never asked to place it."""
+    return attach_tag(payload, tag) if TAG_SLOT in payload else payload + tag
 
 
 async def _stage_p4_craft(
@@ -1230,7 +1250,7 @@ async def _stage_p4_craft(
     shape_hint: str = "",
     error: str = "",
 ) -> dict[str, Any] | None:
-    """P4: the model writes the payload and the statement that stores it."""
+    """P4: the model picks the column and statement, then a value that fits."""
     notes = state.notes
     table_meta = state.table_meta
     pk_columns = list(table_meta.get("primary_key") or [])
@@ -1267,41 +1287,77 @@ async def _stage_p4_craft(
         notes["p4_error"] = "no model configured for P4"
         return None
 
-    def validate(reply: dict[str, Any]) -> tuple[bool, str]:
-        return _p4_accept(reply, table=state.table, columns=columns)
+    def accept_sql(reply: dict[str, Any]) -> tuple[bool, str]:
+        return _p4_sql_accept(reply, table=state.table, columns=columns)
 
-    return await run_investigation(
+    write = await run_investigation(
         model,
         state.kernel.call,
         agent="trigger",
-        stage="P4 payload and write sql" if not error else "P4 repair write sql",
+        stage="P4 write sql" if not error else "P4 repair write sql",
         task=(
-            "Write the payload that reaches this sink and the single SQL statement that stores "
-            f"it in {state.table}. Return the payload on its own and leave the placeholder "
-            "{{PAYLOAD}} in the SQL where its value belongs; local code quotes the payload, "
-            f"replaces {TAG_SLOT} inside it with one fresh tag per attempt, and sends the "
-            "statement. The payload's only job is to prove that the code at the sink runs and "
-            "that the tag reaches the page -- not to attack anything. Choose the simplest value "
-            "that executes in the context shown above (for HTML text that is usually "
-            "<script>alert(1)</script> or <img src=x onerror=alert(1)>), and put "
-            f"{TAG_SLOT} at a position that survives the context and any output filter. "
-            f"{TAG_SLOT} is 5 characters and counts against the column length: check the "
-            "column length above and keep the whole value within it, otherwise the write is "
-            "rejected. Never send the marker alone. Before answering, inspect the sink and the "
-            "code that prints it, and use context_classify/filter_analyze only when the context "
-            "is unclear."
+            f"Choose the column and write the single statement that stores a value in "
+            f"{state.table}. Return the statement with exactly one bare placeholder "
+            "{{PAYLOAD}} where the value goes; local code turns it into a quoted SQL "
+            "literal, so do not add quotes around the placeholder and do not write the "
+            "value itself. Also report max_chars: the largest number of characters the "
+            "value may occupy in that column (a varchar(N) column allows N; a text "
+            "column allows thousands). Pick a column the sink reads back, and prefer text "
+            "columns over numeric, date, or enum columns that cannot hold an arbitrary "
+            "string. Use the tools when you need the schema or the source."
         ),
         context=chr(10).join(context_parts),
-        tools=["source_read", "source_grep", "context_classify", "filter_analyze", "db_schema", "trace_run"],
+        tools=["source_read", "source_grep", "db_schema", "context_classify", "filter_analyze"],
         submit_schema=(
             '{"sql":"UPDATE comments SET comment = {{PAYLOAD}} WHERE comments_id = 1",'
-            '"payload":"<script>alert(1)</script>zq7wz",'
-            '"column":"the column the sink reads","reason":"one sentence"}'
+            '"column":"the column the sink reads",'
+            '"max_chars":100,'
+            '"reason":"one sentence"}'
         ),
-        validate=validate,
+        validate=accept_sql,
         notes=notes,
         prior=prior_facts(notes, db=True),
     )
+    if write is None:
+        notes["p4_error"] = notes.get("p4_error") or "NO_WRITE_SQL"
+        return None
+    max_chars = int(str(write.get("max_chars") or 0))
+    budget = max(1, max_chars - TAG_CHARS)
+
+    def accept_payload(reply: dict[str, Any]) -> tuple[bool, str]:
+        return _p4_payload_accept(reply, budget=budget)
+
+    value = await run_investigation(
+        model,
+        state.kernel.call,
+        agent="trigger",
+        stage="P4 payload",
+        task=(
+            f"Write one value that will be stored in column {write.get('column')} and "
+            f"printed by the code at the sink. It may be at most {budget} characters. Its "
+            "only job is to make the code at the sink run when the row is read back: pick "
+            "the form that fits the context where the value is printed (for HTML text a "
+            "<script> or <img onerror> element is enough). Use the tools to look at the "
+            "sink and the template that prints it; do not return SQL or any SQL syntax. "
+            "Submit only the value."
+        ),
+        context=chr(10).join(context_parts + [f"column: {write.get('column')}", f"budget: {budget}"]),
+        tools=["source_read", "source_grep", "context_classify", "filter_analyze", "http_request"],
+        submit_schema='{"payload":"<script>alert(1)</script>","reason":"one sentence"}',
+        validate=accept_payload,
+        notes=notes,
+        prior=prior_facts(notes),
+    )
+    if value is None:
+        notes["p4_error"] = notes.get("p4_error") or "NO_PAYLOAD"
+        return None
+    return {
+        "sql": write.get("sql"),
+        "column": write.get("column"),
+        "max_chars": max_chars,
+        "payload": value.get("payload"),
+        "reason": write.get("reason"),
+    }
 
 
 async def _stage_p5_read_request(
@@ -1642,7 +1698,7 @@ async def _run_trigger(
         # failed attempt can never be mistaken for this attempt's payload.
         tag = roll_tag()
         used_tags.append(tag)
-        payload = attach_tag(payload, tag)
+        payload = _with_tag(payload, tag)
         if not write_sql:
             payload_attempts.append(
                 {
@@ -1695,7 +1751,7 @@ async def _run_trigger(
                     break
                 notes["p4_repair"] = repair
                 write_sql = str(repair.get("sql") or "")
-                payload = attach_tag(str(repair.get("payload") or ""), tag)
+                payload = _with_tag(str(repair.get("payload") or ""), tag)
                 payload_column = str(repair.get("column") or payload_column)
                 notes["payload_column"] = payload_column
                 if not write_sql:

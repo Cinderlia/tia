@@ -125,12 +125,20 @@ class ScriptedModel:
             except ValueError:
                 names = []
             column = names[0] if names else "comment"
+            if "payload" in stage:
+                return {
+                    "action": "submit",
+                    "result": {
+                        "payload": "<script>alert(1)</script>",
+                        "reason": "scripted test model",
+                    },
+                }
             return {
                 "action": "submit",
                 "result": {
-                    "sql": f"UPDATE `{table}` SET `{column}` = 'tia-tag-slot' WHERE `id` = 1",
-                    "payload": "tia-tag-slot",
+                    "sql": f"UPDATE `{table}` SET `{column}` = {{{{PAYLOAD}}}} WHERE `id` = 1",
                     "column": column,
+                    "max_chars": 100,
                     "reason": "scripted test model",
                 },
             }
