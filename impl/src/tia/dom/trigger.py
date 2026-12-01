@@ -1227,6 +1227,17 @@ def _p4_sql_accept(reply: dict[str, Any], *, table: str, columns: list[str]) -> 
     return True, ""
 
 
+_DEFAULT_PAYLOADS = ("<script>alert(1)</script>", "<svg onload=alert(1)>")
+
+
+def _default_payload(budget: int) -> str:
+    """The shortest plain value that proves the sink runs and fits the column."""
+    for value in _DEFAULT_PAYLOADS:
+        if len(value) <= budget:
+            return value
+    return ""
+
+
 def _p4_payload_accept(reply: dict[str, Any], *, budget: int) -> tuple[bool, str]:
     payload = str(reply.get("payload") or "")
     if not payload.strip():
@@ -1323,6 +1334,20 @@ async def _stage_p4_craft(
         return None
     max_chars = int(str(write.get("max_chars") or 0))
     budget = max(1, max_chars - TAG_CHARS)
+    default = _default_payload(budget)
+    if default and not error and not feedback:
+        # The first attempt only has to prove that the sink runs: a plain value
+        # that fits is enough, so the payload stage stays for the cases where
+        # that value does not come back executed.
+        notes["p4_default_payload"] = default
+        notes["p4_payload_source"] = "default"
+        return {
+            "sql": write.get("sql"),
+            "column": write.get("column"),
+            "max_chars": max_chars,
+            "payload": default,
+            "reason": write.get("reason"),
+        }
 
     def accept_payload(reply: dict[str, Any]) -> tuple[bool, str]:
         return _p4_payload_accept(reply, budget=budget)
