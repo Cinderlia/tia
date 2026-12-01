@@ -435,6 +435,20 @@ def classify_inject(result: Any) -> FailureReport | None:
             agent="inject",
             **base,
         )
+    canary = notes.get("canary") or {}
+    if canary.get("says") == "payload" and verdict in {
+        "WRITE_NOT_REACHED",
+        "WRITTEN_NOT_VISIBLE",
+    }:
+        return FailureReport(
+            stage="I3",
+            reason=(
+                "a request carrying a benign tag went through, so the request "
+                "shape is right and the payload is what fails"
+            ),
+            agent="inject",
+            **base,
+        )
     in_db = tri["tag_in_db"]
     on_page = tri["tag_in_page"]
     executable = tri["executable"]

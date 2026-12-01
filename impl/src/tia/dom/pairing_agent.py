@@ -196,11 +196,12 @@ VALUE may be an integer, a string or a boolean; the application may pass it
 through the request, a cast or a default. Do not reward a slice just because it
 mentions the table.
 
-When the SQL clearly writes a different column, score it 0-20: that is a
-mismatch you can prove from the statement. When the table or column cannot be
-read because the names are assembled dynamically, or the statement is not in the
-window, do not treat that as a mismatch: keep it and score it 40-69. Reply with
-JSON only:
+Drop a candidate only when the statement clearly writes a different column:
+that is a mismatch you can prove. When the table or column cannot be read
+because the names are assembled dynamically, passed through variables, or the
+statement is not in the window, that is not a mismatch: keep the candidate and
+score it lower (40-69). Never require a candidate to prove its column. Reply
+with JSON only:
 {"scores": [{"candidate_id": "...", "score": 0-100,
 "reason": "one sentence: the statement that settles it, or the link that is missing"}]}
 """

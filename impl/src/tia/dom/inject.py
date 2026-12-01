@@ -261,32 +261,6 @@ _INSERT_RE = re.compile(
 )
 
 
-_ASSIGN_RE = re.compile(r"^\s*\$(\w+)\s*=")
-_POST_READ_RE = re.compile(r"\$_POST\[\s*[\'\"](\w+)[\'\"]\s*\]")
-_BIND_RE = re.compile(r"bind(?:Param|Value)\(\s*[\'\"]:(\w+)[\'\"]\s*,\s*\$(\w+)")
-
-
-def _column_params(text: str) -> dict[str, str]:
-    """Map INSERT column -> POST parameter via assignments and bindParam calls.
-
-    Assignments are matched per line so that direct reads and guard forms such as
-    ``$user = isset($_POST['name']) ? $_POST['name'] : ''`` both resolve.
-    """
-    variables: dict[str, str] = {}
-    for line in text.splitlines():
-        assigned = _ASSIGN_RE.match(line)
-        if assigned is None:
-            continue
-        reads = _POST_READ_RE.findall(line)
-        if reads:
-            variables[assigned.group(1)] = reads[0]
-    mapping: dict[str, str] = {}
-    for column, variable in _BIND_RE.findall(text):
-        if variable in variables:
-            mapping[column] = variables[variable]
-    return mapping
-
-
 def _insert_line(lines: list[dict[str, Any]]) -> int | None:
     """Absolute line number of the INSERT statement inside a source window."""
     for item in lines:
@@ -1172,7 +1146,7 @@ async def _stage_i2_entry(
         # shapes from the page, its scripts and the source, keep the ones whose
         # names can carry this record, and resolve their hidden tokens.
         html_text = str(page.get("body") or "")
-        wanted = set(params) | set(_column_params(text))
+        wanted = set(params)
         shapes = endpoints_from_html(html_text, base_url)
         shapes += endpoints_from_source(text or "", base_url, base_url=base_url)
         picked: list[_Form] = []
@@ -1229,17 +1203,14 @@ async def _stage_i2_entry(
             notes["entry_fallback"] = "endpoint"
             notes["entry_url"] = picked[0].action
             stage("I2", True, f"entry endpoint={picked[0].method} {picked[0].action}")
-    column_params = _column_params(text)
-    notes["column_params"] = column_params
+    column_params: dict[str, str] = {}
     if not forms:
         # No form on the page is not a missing entry: the handler may be a bare
         # script, an AJAX endpoint or a page that only accepts a forged POST.
         # Ship the request the model asked for and let the response decide.
         method = ((write_location.method if write_location else "POST") or "POST").lower()
         model_params = dict(write_location.params) if write_location else {}
-        names = list(dict.fromkeys([*params, *column_params.values(), *model_params]))
-        if not names:
-            names = ["payload"]
+        names = list(dict.fromkeys([*model_params, *params]))
         forms = [
             _Form(
                 action=page_url,
@@ -1254,21 +1225,12 @@ async def _stage_i2_entry(
             "fields": names,
         }
         stage("I2", True, f"free request {method.upper()} {page_url} fields={names}")
-    candidates = [
-        parameter
-        for column, parameter in column_params.items()
-        if any(parameter in form.fields for form in forms)
-    ] or [name for name in params if any(name in form.fields for form in forms)]
-    if not candidates:
-        # The model named a parameter the page never shows; keep it anyway.
-        fallback_name = next(iter(column_params.values()), "") or (params[0] if params else "")
-        if not fallback_name:
-            fallback_name = "payload"
-            for form in forms:
-                form.fields.setdefault(fallback_name, "")
-                form.types.setdefault(fallback_name, "text")
-        candidates = [fallback_name]
-        notes["entry_forced_field"] = fallback_name
+    # The fields come from the model's request and the page; local code does
+    # not guess which parameter carries which column.
+    model_fields = (
+        list(write_location.params) if write_location and write_location.params else []
+    )
+    candidates = list(dict.fromkeys([*model_fields, *params]))
     notes["candidates"] = candidates
     stage("I2", True, f"forms={len(forms)} candidate fields={candidates}")
 
@@ -1829,9 +1791,92 @@ async def _stage_i6_accept(
         )
     verdict = inject_verdict(outcome)
     notes["explanation"] = outcome.reason
-
-
+    if verdict == "WRITTEN_NOT_VISIBLE" and isinstance(notes.get("request_template"), dict):
+        # The row went in but the page does not show it.  Send the same request
+        # with a benign tag: if the page shows that tag, the write and read
+        # paths work and only the payload is at fault.
+        await _canary_request(
+            kernel=kernel,
+            case_id=case_id,
+            template=notes["request_template"],
+            target={
+                "file": str(raw_slice.get("sinkFile") or ""),
+                "line": int(raw_slice.get("sinkLine") or 0),
+            },
+            notes=notes,
+            read_url=str(verify_url or target.get("url") or ""),
+            mode="hidden",
+        )
     return verdict
+
+
+async def _canary_request(
+    *,
+    kernel: Kernel,
+    case_id: str,
+    template: dict[str, Any],
+    target: dict[str, Any],
+    notes: dict[str, Any],
+    read_url: str = "",
+    mode: str = "reject",
+) -> None:
+    """Send the same request with a random tag instead of the payload.
+
+    The answer separates the two failures: a request that carries a benign
+    value and still fails is a request problem; one that goes through means the
+    payload is what the application rejects.
+    """
+
+    if notes.get("canary"):
+        return
+    try:
+        request_template = parse_template(template, base_url=str(template.get("url") or ""))
+    except TemplateError as exc:
+        notes["canary"] = {"mode": mode, "says": "unknown", "error": str(exc)}
+        return
+    canary_tag = roll_tag()
+    try:
+        sent = await send_request(
+            kernel,
+            request_template,
+            payload=canary_tag,
+            target=target,
+            case_id=case_id,
+        )
+    except Exception as exc:  # noqa: BLE001 - the canary is evidence, not a gate
+        notes["canary"] = {"mode": mode, "says": "unknown", "error": f"{type(exc).__name__}: {exc}"}
+        return
+    tag = str(sent.get("tag") or canary_tag)
+    response = sent.get("response") or {}
+    status = response.get("status")
+    executed = bool(sent.get("executed"))
+    found_page: bool | None = None
+    if mode == "hidden" and read_url:
+        try:
+            verified = await kernel.call(
+                "verify_tag", {"url": read_url, "tag": tag, "execute": False}
+            )
+        except Exception:  # noqa: BLE001 - missing page proof leaves the answer to I0.5
+            found_page = None
+        else:
+            found_page = bool((verified or {}).get("found"))
+    if mode == "hidden":
+        says = "payload" if found_page else ("prerequisite" if found_page is False else "unknown")
+        target_stage = "I3" if says == "payload" else "I0.5"
+    else:
+        ok = isinstance(status, int) and status < 400 and (executed or bool(sent.get("queries")))
+        says = "payload" if ok else "request"
+        target_stage = "I3" if ok else "I2"
+    notes["canary"] = {
+        "mode": mode,
+        "tag": tag,
+        "status": status,
+        "executed": executed,
+        "found_on_page": found_page,
+        "says": says,
+        "target_stage": target_stage,
+        "request": sent.get("request"),
+    }
 
 
 async def _stage_i5_deliver(
@@ -1999,6 +2044,14 @@ async def _stage_i5_deliver(
             notes["payload"] = marked
             return template_delivery, submitted_info, marked, ""
         stage("I5", False, "the request I2 named did not reach the write point")
+        await _canary_request(
+            kernel=kernel,
+            case_id=case_id,
+            template=template_raw,
+            target={"file": sink_file, "line": sink_line},
+            notes=notes,
+            mode="reject",
+        )
         notes["write_failure_evidence"] = {
             "method": method,
             "url": url,
@@ -3128,9 +3181,6 @@ async def _apply_constraint_via_entry(
             info["error"] = f"I2 {i2_verdict}"
             return {"ok": False, "info": info}
 
-        parameter = column_params.get(column) or (
-            params[0] if len(params) == 1 else column
-        )
         feedback = entry_feedback
         for _attempt in range(1):
             raw_template = notes.get("request_template")
@@ -3158,7 +3208,6 @@ async def _apply_constraint_via_entry(
             info["query"] = dict(query_values)
             info["params"] = dict(body_values)
             info["action"] = plan["url"]
-            info["parameter"] = parameter
             info["fields"] = sorted(info["values"])
             token_account = str(plan.get("account") or "")
             # Read the page with the GET part of the plan only; a POST body is
