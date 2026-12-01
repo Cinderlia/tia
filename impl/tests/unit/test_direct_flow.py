@@ -127,9 +127,10 @@ async def test_direct_probe_executable(runtime: Any) -> None:
         SLICE, base_url="http://127.0.0.1/xvwa/vulnerabilities/cmdi/", client=client
     )
     assert result.verdict == "EXECUTED"
-    assert result.notes["entry"]["param"] == "target"
-    assert result.notes["payload_constraints"]["context_kind"] == "html_text"
-    assert "form_parse" in client.calls and "budget_solve" in client.calls
+    assert result.notes["request_template"]["method"] == "POST"
+    assert result.notes["attempts"][0]["found"] is True
+    assert "form_parse" not in client.calls
+    assert "budget_solve" not in client.calls
 
 
 @pytest.mark.asyncio
@@ -139,8 +140,7 @@ async def test_direct_reflected_but_inert(runtime: Any) -> None:
         SLICE, base_url="http://127.0.0.1/xvwa/vulnerabilities/cmdi/", client=client
     )
     assert result.verdict == "REFLECTED_INERT"
-    assert len(result.notes["attempts"]) <= 8
-    assert len(result.notes["attempts"]) > 1
+    assert len(result.notes["attempts"]) == 2
 
 
 @pytest.mark.asyncio
@@ -162,6 +162,7 @@ async def test_direct_page_error(runtime: Any) -> None:
 
     result = await run_direct(SLICE, base_url="http://127.0.0.1/xvwa/", client=Broken())
     assert result.verdict == "READ_NOT_REFLECTED"
+    assert all(item.get("rejected") for item in result.notes["attempts"])
 
 
 @pytest.mark.asyncio

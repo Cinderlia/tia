@@ -158,7 +158,7 @@ def test_direct_reflection_without_execution_is_a_payload_problem() -> None:
     report = classify_direct(result)
     assert report is not None
     assert report.stage == "D3"
-    assert report.shape_hint == "html_tag"
+    assert report.needs == "payload"
     feedback = report.feedback()
     assert "request: POST http://127.0.0.1/x/" in feedback
     assert "response: 200 <html>" in feedback

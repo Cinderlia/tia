@@ -55,12 +55,12 @@ class ScriptedModel:
             return {
                 "action": "submit",
                 "result": {
+                    "method": "POST",
                     "url": root,
-                    "method": "GET",
-                    "params": {},
+                    "query": {},
+                    "params": {"target": "{{PAYLOAD}}"},
                     "account": "",
-                    "confidence": 80,
-                    "why": "scripted test model",
+                    "why": "scripted test model posts the value to the page",
                 },
             }
         if stage.startswith("D3"):

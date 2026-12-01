@@ -548,32 +548,46 @@ def classify_direct(result: Any) -> FailureReport | None:
             needs="account",
         )
 
-    attempts = notes.get("attempts") or []
-    found_attempts = [item for item in attempts if isinstance(item, dict) and item.get("found")]
+    attempts = [item for item in (notes.get("attempts") or []) if isinstance(item, dict)]
+    found_attempts = [item for item in attempts if item.get("found")]
     executable = any(bool(item.get("executable")) for item in found_attempts)
+    canary = notes.get("canary") if isinstance(notes.get("canary"), dict) else {}
+    last = (found_attempts or attempts or [{}])[-1]
+    if last:
+        request = last.get("request") or request
+        if last.get("status") is not None:
+            response = (
+                f"status {last.get('status')}; rendered in {last.get('context_kind') or 'unknown'}"
+                f"; markup around the value: {str(last.get('chain_html') or '')[:600]}"
+            )
     if found_attempts and not executable:
-        last = found_attempts[-1]
         context_kind = str(last.get("context_kind") or "html_text")
-        shape = shape_for_context(context_kind)
         return FailureReport(
             stage="D3",
             reason=(
-                f"the tag was rendered in {context_kind} but did not execute; this is a "
-                f"payload problem, retry with shape {shape}"
+                f"the value was rendered in {context_kind} but did not execute; this is a "
+                "payload problem, craft the value for that context"
             ),
             detail=_feedback(notes),
-            shape_hint=shape,
             agent="direct",
             request=request,
             response=response,
             error=error,
             verdict=verdict,
+            tri_state=_tri_state(notes),
+            needs="payload",
         )
+    canary_note = (
+        f"a request carrying only a marker on the same route "
+        f"{'did' if canary.get('found_on_page') else 'did not'} reach the page"
+        if canary
+        else ""
+    )
     return FailureReport(
         stage="D2",
         reason=(
-            "the tag never appeared on the page; the entry or the parameter that "
-            "reaches the sink was wrong"
+            "the value never appeared on the page; the request that reaches the sink was "
+            "wrong" + (f" ({canary_note})" if canary_note else "")
         ),
         detail=_feedback(notes),
         agent="direct",
@@ -581,6 +595,8 @@ def classify_direct(result: Any) -> FailureReport | None:
         response=response,
         error=error,
         verdict=verdict,
+        tri_state=_tri_state(notes),
+        needs="request",
     )
 
 
