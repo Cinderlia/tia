@@ -610,6 +610,7 @@ async def verify_tag(arguments: dict[str, Any]) -> ToolOutput:
             method=input_.execute_method,
             fields=input_.execute_fields,
             action=input_.url,
+            tag=input_.tag,
         )
         result.execution = execution.to_dict()
         if execution.error is not None:

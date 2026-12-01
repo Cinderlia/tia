@@ -20,15 +20,87 @@ import os
 import time
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
 from tia.ad.login import LoginResult
 from tia.inf import browser_setup
 from tia.inf.accounts import Account
 
-#: Installed before every document so that payloads can call ``xss("tag")``.
+#: Installed before every document.  ``xss("tag")`` is the beacon a payload can
+#: call on purpose (dbfuzz style); the wrappers below record the JavaScript entry
+#: points a silent payload goes through -- ``<script>fetch(...)</script>`` executes
+#: without a dialog, so the call itself is the evidence.  ``__tia_ready`` is set
+#: after the document loaded, so only calls made afterwards belong to the payload.
 BEACON_SCRIPT = """
 window.__tia_xss = [];
+window.__tia_exec = [];
+window.__tia_ready = 0;
 window.xss = function (value) { window.__tia_xss.push(String(value)); };
+
+(function () {
+  function mark(kind, detail) {
+    try {
+      window.__tia_exec.push({
+        kind: String(kind),
+        detail: String(detail == null ? '' : detail).slice(0, 300),
+        at: Math.round(performance.now())
+      });
+    } catch (e) { /* evidence is best effort */ }
+  }
+  if (window.fetch) {
+    var realFetch = window.fetch;
+    window.fetch = function (input) {
+      mark('fetch', input && input.url ? input.url : input);
+      return realFetch.apply(this, arguments);
+    };
+  }
+  if (window.XMLHttpRequest) {
+    var realOpen = window.XMLHttpRequest.prototype.open;
+    window.XMLHttpRequest.prototype.open = function (method, url) {
+      mark('xhr', String(method) + ' ' + String(url));
+      return realOpen.apply(this, arguments);
+    };
+  }
+  if (navigator.sendBeacon) {
+    var realBeacon = navigator.sendBeacon.bind(navigator);
+    navigator.sendBeacon = function (url) {
+      mark('sendBeacon', url);
+      return realBeacon.apply(this, arguments);
+    };
+  }
+  if (window.WebSocket) {
+    var realWS = window.WebSocket;
+    window.WebSocket = function (url) {
+      mark('websocket', url);
+      return new realWS(url, arguments[1]);
+    };
+    window.WebSocket.prototype = realWS.prototype;
+  }
+  if (window.Worker) {
+    var realWorker = window.Worker;
+    window.Worker = function (url) {
+      mark('worker', url);
+      return new realWorker(url);
+    };
+    window.Worker.prototype = realWorker.prototype;
+  }
+  if (window.open) {
+    var realOpenWindow = window.open;
+    window.open = function (url) {
+      mark('window.open', url);
+      return realOpenWindow.apply(this, arguments);
+    };
+  }
+  var realEval = window.eval;
+  window.eval = function (source) {
+    var text = String(source == null ? '' : source);
+    /* page.evaluate serialises our own probes through eval; they are not payloads */
+    if (text.indexOf('__tia_') < 0) {
+      mark('eval', text);
+    }
+    return realEval(source);
+  };
+})();
 """
 
 #: Builds and submits a POST form on the already loaded page, then navigates.
@@ -51,6 +123,7 @@ _SUBMIT_FORM = """
 
 _MAX_SIGNALS = 20
 _MAX_BEACONS = 50
+_MAX_HOOKS = 50
 
 
 class BrowserUnavailable(RuntimeError):
@@ -61,6 +134,7 @@ class BrowserUnavailable(RuntimeError):
 class ExecutionResult:
     executed: bool
     beacons: list[str] = field(default_factory=list)
+    hooks: list[dict[str, str]] = field(default_factory=list)
     dialogs: list[dict[str, str]] = field(default_factory=list)
     console: list[str] = field(default_factory=list)
     page_errors: list[str] = field(default_factory=list)
@@ -73,6 +147,7 @@ class ExecutionResult:
         return {
             "executed": self.executed,
             "beacons": self.beacons,
+            "hooks": self.hooks,
             "dialogs": self.dialogs,
             "console": self.console,
             "page_errors": self.page_errors,
@@ -81,6 +156,31 @@ class ExecutionResult:
             "screenshot_sha256": self.screenshot_sha256,
             "error": self.error,
         }
+
+
+def _hook_belongs_to_payload(
+    *,
+    kind: str,
+    detail: str,
+    at: int,
+    ready_at: int,
+    page_host: str,
+    tag: str,
+) -> bool:
+    """Tell a payload's JavaScript call apart from the page's own traffic.
+
+    A payload runs while the document loads, so "after load" alone misses it.
+    A call counts when it targets another host (egress), carries the tag, or
+    happens after the load event.
+    """
+    if kind == "eval" and detail.startswith("() =>"):
+        return False
+    if tag and tag in detail:
+        return True
+    if at >= ready_at:
+        return True
+    netloc = urlsplit(detail.split(" ", 1)[-1]).netloc
+    return bool(netloc) and netloc != page_host
 
 
 def _headless() -> bool:
@@ -123,6 +223,7 @@ class BrowserExecutor:
         method: str = "GET",
         fields: dict[str, str] | None = None,
         action: str | None = None,
+        tag: str = "",
     ) -> ExecutionResult:
         started = time.monotonic()
         try:
@@ -137,6 +238,7 @@ class BrowserExecutor:
         except BrowserUnavailable as exc:
             return ExecutionResult(executed=False, error=f"BROWSER_UNAVAILABLE: {exc}")
         beacons: list[str] = []
+        hooks: list[dict[str, str]] = []
         dialogs: list[dict[str, str]] = []
         console: list[str] = []
         page_errors: list[str] = []
@@ -169,6 +271,9 @@ class BrowserExecutor:
                     page.on("pageerror", lambda exc: page_errors.append(str(exc)) if len(page_errors) < _MAX_SIGNALS else None)
 
                     await page.goto(url, wait_until="load", timeout=self.timeout_ms)
+                    await page.evaluate(
+                        "() => { window.__tia_ready = Math.round(performance.now()); }"
+                    )
                     if method.upper() == "POST" and fields:
                         await page.evaluate(
                             _SUBMIT_FORM, {"action": action or url, "fields": fields}
@@ -180,6 +285,27 @@ class BrowserExecutor:
                     raw = await page.evaluate("() => window.__tia_xss || []")
                     if isinstance(raw, list):
                         beacons = [str(item) for item in raw[:_MAX_BEACONS]]
+                    ready_at = await page.evaluate("() => window.__tia_ready || 0")
+                    raw_hooks = await page.evaluate("() => window.__tia_exec || []")
+                    if isinstance(raw_hooks, list):
+                        page_host = urlsplit(final_url).netloc
+                        kept: list[dict[str, str]] = []
+                        for item in raw_hooks:
+                            if not isinstance(item, dict):
+                                continue
+                            kind = str(item.get("kind") or "")
+                            detail = str(item.get("detail") or "")
+                            at = int(item.get("at") or 0)
+                            if _hook_belongs_to_payload(
+                                kind=kind,
+                                detail=detail,
+                                at=at,
+                                ready_at=int(ready_at or 0),
+                                page_host=page_host,
+                                tag=tag,
+                            ):
+                                kept.append({"kind": kind, "detail": detail[:300]})
+                        hooks = kept[:_MAX_HOOKS]
                     try:
                         shot = await page.screenshot(type="png")
                         screenshot_sha256 = hashlib.sha256(shot).hexdigest()
@@ -193,6 +319,7 @@ class BrowserExecutor:
             return ExecutionResult(
                 executed=False,
                 beacons=beacons,
+                hooks=hooks,
                 dialogs=dialogs,
                 console=console,
                 page_errors=page_errors,
@@ -202,8 +329,9 @@ class BrowserExecutor:
             )
 
         return ExecutionResult(
-            executed=bool(beacons or dialogs),
+            executed=bool(beacons or dialogs or hooks),
             beacons=beacons,
+            hooks=hooks,
             dialogs=dialogs,
             console=console,
             page_errors=page_errors,

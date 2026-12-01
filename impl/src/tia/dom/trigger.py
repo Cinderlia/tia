@@ -1202,8 +1202,11 @@ def _p4_accept(reply: dict[str, Any], *, table: str, columns: list[str]) -> tupl
         )
     if not sql:
         return False, "sql is required"
-    if TAG_SLOT not in sql:
-        return False, f"sql must contain the marker {TAG_SLOT}"
+    if sql.count(_PAYLOAD_SLOT) != 1:
+        return False, (
+            "sql must contain the placeholder {{PAYLOAD}} exactly once, at the "
+            "position where the payload value goes; do not write the payload twice"
+        )
     head = sql.split(None, 1)[0].lower() if sql.split() else ""
     if head not in {"update", "insert"}:
         return False, "sql must be a single UPDATE or INSERT statement"
@@ -1274,21 +1277,25 @@ async def _stage_p4_craft(
         stage="P4 payload and write sql" if not error else "P4 repair write sql",
         task=(
             "Write the payload that reaches this sink and the single SQL statement that stores "
-            f"it in {state.table}. Put the marker {TAG_SLOT} where the payload goes; local code "
-            "replaces it with one fresh tag per attempt. Prefer an UPDATE of a row the read path "
-            "returns, and set the column that the sink actually prints. The sink is shown above: "
-            "write the value that should execute there — when the stored value is printed as HTML "
-            "text, that means markup such as <script>alert(1)</script> or "
-            "<img src=x onerror=alert(1)>; append the marker to it. Never send the marker alone. "
-            "Before answering, inspect the sink and the code that prints it, and use "
-            "context_classify/filter_analyze, so the payload fits the real context, the column "
-            "length and any output filter; do not assume a generic payload survives."
+            f"it in {state.table}. Return the payload on its own and leave the placeholder "
+            "{{PAYLOAD}} in the SQL where its value belongs; local code quotes the payload, "
+            f"replaces {TAG_SLOT} inside it with one fresh tag per attempt, and sends the "
+            "statement. The payload's only job is to prove that the code at the sink runs and "
+            "that the tag reaches the page -- not to attack anything. Choose the simplest value "
+            "that executes in the context shown above (for HTML text that is usually "
+            "<script>alert(1)</script> or <img src=x onerror=alert(1)>), and put "
+            f"{TAG_SLOT} at a position that survives the context and any output filter. "
+            f"{TAG_SLOT} is 5 characters and counts against the column length: check the "
+            "column length above and keep the whole value within it, otherwise the write is "
+            "rejected. Never send the marker alone. Before answering, inspect the sink and the "
+            "code that prints it, and use context_classify/filter_analyze only when the context "
+            "is unclear."
         ),
         context=chr(10).join(context_parts),
         tools=["source_read", "source_grep", "context_classify", "filter_analyze", "db_schema", "trace_run"],
         submit_schema=(
-            '{"sql":"UPDATE table SET column = ... with tia-tag-slot inside the payload",'
-            '"payload":"the value to store, containing tia-tag-slot",'
+            '{"sql":"UPDATE comments SET comment = {{PAYLOAD}} WHERE comments_id = 1",'
+            '"payload":"<script>alert(1)</script>zq7wz",'
             '"column":"the column the sink reads","reason":"one sentence"}'
         ),
         validate=validate,
@@ -1659,7 +1666,7 @@ async def _run_trigger(
                 )
                 break
             try:
-                sql = attach_tag(write_sql, tag)
+                sql = _render_write_sql(write_sql, payload)
                 written = await kernel.call("db_write", {"sql": sql})
             except (ToolCallError, ToolError) as exc:
                 await release_lock()
@@ -2204,6 +2211,18 @@ async def _retry_insert_with_state(
     written = await kernel.call("db_write", {"sql": retry_sql})
     notes["state_plan_retry"] = True
     return written, retry_sql
+
+
+_PAYLOAD_SLOT = "{{PAYLOAD}}"
+
+
+def _render_write_sql(template: str, payload: str) -> str:
+    """Place the tag-carrying payload where the statement expects the value.
+
+    P4 submits the payload on its own and leaves ``{{PAYLOAD}}`` in the SQL, so
+    the value exists once and the statement cannot drift from it.
+    """
+    return template.replace(_PAYLOAD_SLOT, _sql_literal(payload), 1)
 
 
 def _sql_literal(value: object) -> str:
