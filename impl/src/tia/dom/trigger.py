@@ -1705,6 +1705,9 @@ async def _run_trigger(
             change = written.get("change") if isinstance(written, dict) else None
             change_id = change.get("change_id") if change else None
             notes["change_id"] = change_id
+            # This write landed; an earlier failed attempt no longer decides
+            # the verdict.
+            db_error = None
             notes["write_sql"] = sql
             notes["insert_sql"] = sql
             payload_attempts.append({"shape": shape, "payload": payload, "written": True})

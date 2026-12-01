@@ -13,7 +13,7 @@ import string
 
 # The placeholder the model writes where the identity marker belongs.  It is
 # deliberately long and boring so a payload template reads like real markup.
-TAG_SLOT = "tia-tag-slot"
+TAG_SLOT = "zq7wz"
 #: ``roll_tag`` always returns one prefix letter plus four drawn chars.
 TAG_CHARS = 5
 
