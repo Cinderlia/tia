@@ -222,7 +222,11 @@ async def send_request(
         for name, value in bucket.items():
             if not has_placeholder(value):
                 continue
-            bucket[name] = fill(value, marked)[0]
+            # The placeholder decides the encoding: a JSON placeholder encodes
+            # the value first, then the tag replaces the slot inside that
+            # escaped text, so the tag never breaks the JSON string.
+            filled, _ = fill(value, marked)
+            bucket[name] = attach_tag(filled, tag)
             if not field_name:
                 field_name = name
     query = {name: attach_tag(value, tag) for name, value in query.items()}

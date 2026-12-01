@@ -57,7 +57,7 @@ from tia.cap.requests import (
     nonces_from,
 )
 from tia.cap.schema import fetch_brief, render_brief
-from tia.cap.send import TemplateError, parse_template, send_request
+from tia.cap.send import RequestTemplate, TemplateError, parse_template, send_request
 from tia.cap.session import looks_like_login, renew_session
 from tia.cap.tags import TAG_CHARS, TAG_SLOT, attach_tag, roll_tag
 from tia.dom.trigger import StageRecord
@@ -1879,6 +1879,143 @@ async def _canary_request(
     }
 
 
+async def _retry_with_a_new_value(
+    *,
+    kernel: Kernel,
+    case_id: str,
+    template_raw: dict[str, Any],
+    template: RequestTemplate,
+    payload: str,
+    evidence: dict[str, Any],
+    submitted: dict[str, Any],
+    target: dict[str, Any],
+    sink_file: str,
+    sink_line: int,
+    text: str,
+    notes: dict[str, Any],
+    stages: list[StageRecord],
+) -> tuple[Delivery | None, dict[str, Any], str]:
+    """I5 fallback: the request reached the app but the write point stayed cold.
+
+    The value may be rejected by the sink's own syntax (a command that needs a
+    flag, a string that must unserialize) before any SQL runs.  Hand the raw
+    facts to I3 once: it sees the request, the response and the sink source, so
+    a bad value is not mistaken for a bad request.
+    """
+    model = LlmClient.from_env()
+    if model is None:
+        return None, {}, ""
+    response = evidence.get("response") or {}
+    accepted: list[str] = []
+
+    def validate(reply: dict[str, Any]) -> tuple[bool, str]:
+        value = str(reply.get("payload") or "")
+        if not value.strip():
+            return False, "payload is required"
+        if TAG_SLOT in value:
+            return False, "do not write a tag; the framework appends its own"
+        accepted.append(value)
+        return True, ""
+
+    context = [
+        "the request was sent and the application answered, but the write point never ran",
+        "request: " + json.dumps(submitted, ensure_ascii=False),
+        "response status: " + str(response.get("status") or ""),
+        "response excerpt: " + str(response.get("body") or "")[:600],
+        "write point error: " + str(evidence.get("error") or "(no statement)"),
+        "value the last round sent: " + payload,
+        "source around the sink:",
+        text[:3000],
+    ]
+    await run_investigation(
+        model,
+        kernel.call,
+        agent="inject",
+        stage="I5 rebuild value",
+        task=(
+            "The request above reached the application but the write point did not "
+            "run. Craft one value for the payload field that the sink accepts, "
+            "using the request, the response excerpt and the source. Answer with "
+            "the value only."
+        ),
+        context=chr(10).join(context),
+        tools=["source_read", "source_grep", "context_classify", "filter_analyze", "http_request"],
+        submit_schema='{"payload": "<value to submit>"}',
+        validate=validate,
+        notes=notes,
+    )
+    if not accepted:
+        stages.append(StageRecord("I5", False, "I3 found no value for the sink"))
+        return None, {}, ""
+    value = accepted[-1]
+    sent = await send_request(
+        kernel,
+        template,
+        payload=value,
+        target={"file": sink_file, "line": sink_line},
+        case_id=case_id,
+        notes=notes,
+    )
+    method = str(sent.get("method") or "POST")
+    url = str(sent.get("url") or "")
+    query = dict(sent.get("values_query") or {})
+    body = dict(sent.get("values_params") or {})
+    if query:
+        url = url + ("&" if "?" in url else "?") + urlencode(query)
+    request: dict[str, Any] = {"method": method, "url": url}
+    if method == "POST" and body:
+        request["body"] = urlencode(body)
+        request["headers"] = {"Content-Type": "application/x-www-form-urlencoded"}
+    account = str(sent.get("account") or "")
+    if account:
+        request["account_label"] = account
+    second = await _run_constraint_action(
+        kernel,
+        case_id=case_id,
+        point={"file": sink_file, "line": sink_line},
+        request=request,
+        notes=notes,
+    )
+    tag = str(sent.get("tag") or "")
+    marked = str(sent.get("payload") or value)
+    notes.setdefault("attempt_tags", []).append(tag)
+    notes["i5_value_rebuild"] = {
+        "sent": value,
+        "status": (second.get("response") or {}).get("status"),
+        "executed": bool(second.get("executed")),
+        "error": second.get("error") or "",
+    }
+    if not second.get("executed"):
+        stages.append(StageRecord("I5", False, "I3 rebuilt the value; the write point still did not run"))
+        return None, {}, ""
+    plan = PlannedRequest(
+        url=url,
+        method=method,
+        values={**query, **body},
+        payload_field=str(sent.get("field") or ""),
+        source="template",
+        reason="I5 rebuilt the value",
+    )
+    attempt = DeliveryAttempt(
+        round=2,
+        method=method,
+        url=url,
+        values={**query, **body},
+        payload=marked,
+        tag=tag,
+        status=(second.get("response") or {}).get("status"),
+        content_type=str((second.get("response") or {}).get("content_type") or ""),
+        html=str((second.get("response") or {}).get("body") or ""),
+        probe_hit=True,
+        plan_source="template",
+        account=account,
+    )
+    stages.append(StageRecord("I5", True, "I3 rebuilt the value and the write point ran"))
+    notes["payload"] = marked
+    submitted.update({"values": {**query, **body}, "method": method, "url": url, "account": account})
+    return Delivery(plan=plan, attempts=[attempt], tag=tag), submitted, marked
+
+
 async def _stage_i5_deliver(
     *,
     kernel: Kernel,
@@ -2043,6 +2180,23 @@ async def _stage_i5_deliver(
             stage("I5", True, f"sent the request I2 named; the write point ran ({field})")
             notes["payload"] = marked
             return template_delivery, submitted_info, marked, ""
+        rebuilt = await _retry_with_a_new_value(
+            kernel=kernel,
+            case_id=case_id,
+            template_raw=template_raw,
+            template=request_template,
+            payload=payload,
+            evidence=evidence,
+            submitted=submitted_info,
+            target={"file": sink_file, "line": sink_line},
+            sink_file=sink_file,
+            sink_line=sink_line,
+            text=text,
+            notes=notes,
+            stages=stages,
+        )
+        if rebuilt[0] is not None:
+            return rebuilt[0], rebuilt[1], rebuilt[2], ""
         stage("I5", False, "the request I2 named did not reach the write point")
         await _canary_request(
             kernel=kernel,

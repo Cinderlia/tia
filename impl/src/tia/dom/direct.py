@@ -151,28 +151,32 @@ async def run_direct(
     final = await _attempt(DEFAULT_DIRECT_PAYLOADS[0], template)
     notes["payload_source"] = "default"
     if not final["found"]:
+        # The value may be wrong for the sink's syntax even though the request is
+        # right, so let D3 shape one value from the raw evidence before blaming
+        # the request.
+        rebuilt = await _stage_d3_payload(
+            kernel,
+            file=file,
+            line=line,
+            sink_code=sink_code,
+            text=text,
+            template=template,
+            previous=final,
+            notes=notes,
+            stages=stages,
+            rebuild=True,
+        )
+        if rebuilt is not None:
+            notes["payload_source"] = "evidence"
+            final = await _attempt(rebuilt, template)
+    if not final["found"]:
         canary = await _attempt("c", template)
         notes["canary"] = {
             "tag": canary.get("tag"),
             "status": canary.get("status"),
             "found_on_page": bool(canary.get("found")),
         }
-        if canary.get("found"):
-            rebuilt = await _stage_d3_payload(
-                kernel,
-                file=file,
-                line=line,
-                sink_code=sink_code,
-                text=text,
-                template=template,
-                previous=final,
-                notes=notes,
-                stages=stages,
-                rebuild=True,
-            )
-            if rebuilt is not None:
-                final = await _attempt(rebuilt, template)
-        else:
+        if not canary.get("found"):
             again = await _stage_d2_entry(
                 kernel,
                 base_url=base_url,
@@ -359,7 +363,9 @@ async def _stage_d2_entry(
             "Name the request a browser sends so that this sink prints the value. The "
             f"request must reach exactly {file}:{line}. Give the method, the base url, "
             "the query values, the body values and the account. Mark exactly one value "
-            "with {{PAYLOAD}} where the payload belongs. Include every field you believe "
+            "with {{PAYLOAD}}, or with {{PAYLOAD_JSON}} when it sits inside a JSON "
+            "string (use {{PAYLOAD_JSON}} only between quotes of a JSON value). "
+            "Include every field you believe "
             "the server requires; extra fields are allowed. Do not assume the page shows "
             "a form: if it does not, send the request the server expects anyway."
         ),
@@ -376,7 +382,8 @@ async def _stage_d2_entry(
         ],
         submit_schema=(
             '{"method": "GET|POST", "url": "http://host/path.php", '
-            '"query": {"<get name>": "<value>"}, "params": {"<post field>": "{{PAYLOAD}}"}, '
+            '"query": {"<get name>": "<value>"}, '
+            '"params": {"<post field>": "{{PAYLOAD}} or {{PAYLOAD_JSON}}"}, '
             '"account": "<label or empty>", "why": "<what in the page reaches the sink>"}'
         ),
         validate=validate,
