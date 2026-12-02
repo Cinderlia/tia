@@ -311,6 +311,10 @@ def seed_queue(
     ids = queue_store.seed_slices(run_id, usable, order_mode=order_mode)
     history = queue_store.verdict_history()
     for index, (slice_id_, raw) in enumerate(zip(ids, usable, strict=False)):
+        existing = queue_store.get_slice(slice_id_)
+        if existing is not None and str(existing.get("scored_by") or ""):
+            # Re-seeding must never wipe a score the main agent already gave.
+            continue
         entry = resolve_entry(raw, index)
         scored = score_slice(
             raw,

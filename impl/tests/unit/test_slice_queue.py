@@ -301,3 +301,42 @@ async def test_slice_next_lease_conflict(configured: Store) -> None:
     with pytest.raises(ToolError) as conflict:
         await slice_next({"slice_id": "missing"})
     assert conflict.value.code == ErrorCode.CONFLICT
+
+
+def test_seed_keeps_the_two_order_modes_apart(store: Store) -> None:
+    """The same sink in a direct chain and in a second-order chain is two items."""
+    second = store.seed_slices("run-1", [SLICE_A], order_mode="second")
+    direct = store.seed_slices("run-1", [SLICE_A], order_mode="direct")
+
+    assert second != direct
+    rows = store.list_slice_rows(run_id="run-1", limit=10)
+    assert {row["order_mode"] for row in rows} == {"second", "direct"}
+
+
+def test_seed_queue_never_resets_a_model_score(store: Store) -> None:
+    """Re-seeding recomputes a local prior only for rows the model has not scored."""
+    from tia.dom.main import seed_queue
+
+    first = seed_queue(store, "run-1", [SLICE_A], order_mode="second")
+    store.set_slice_score(first[0], 88, ["88 (likely): model"], {}, scored_by="llm")
+
+    again = seed_queue(store, "run-1", [SLICE_A], order_mode="second")
+
+    assert again == first
+    row = store.get_slice(first[0])
+    assert row is not None
+    assert row["score"] == 88
+    assert row["scored_by"] == "llm"
+
+
+def test_seed_queue_scores_a_direct_copy_of_a_second_order_sink(store: Store) -> None:
+    """A direct slice must not be swallowed by the second-order row at the same sink."""
+    from tia.dom.main import seed_queue
+
+    second = seed_queue(store, "run-1", [SLICE_A], order_mode="second")
+    direct = seed_queue(store, "run-1", [SLICE_A], order_mode="direct")
+
+    assert direct != second
+    rows = store.list_slice_rows(run_id="run-1", limit=10)
+    assert len(rows) == 2
+    assert all(int(row["score"]) > 0 for row in rows)

@@ -1052,7 +1052,13 @@ class Store:
     def seed_slices(
         self, run_id: str, slices: list[dict[str, Any]], *, order_mode: str = "second"
     ) -> list[str]:
-        """Insert slices, de-duplicating on (sink_file, sink_line); returns the pending ids."""
+        """Insert slices, de-duplicating on (sink_file, sink_line, order_mode).
+
+        The order mode is part of the key: the same sink can appear both in a
+        direct chain and in a second-order chain, and those are different work
+        items with different consumers.  Merging them would silently drop one
+        family and, worse, reset a slice that already carries a model score.
+        """
         seeded: list[str] = []
         ts = now_iso()
         for raw in slices:
@@ -1067,8 +1073,8 @@ class Store:
             with self._conn() as conn:
                 exists = conn.execute(
                     "SELECT id FROM slice WHERE run_id=? AND sink_file=? AND sink_line=?"
-                    " AND status IN ('pending','running')",
-                    (run_id, sink_file, sink_line),
+                    " AND order_mode=? AND status IN ('pending','running')",
+                    (run_id, sink_file, sink_line, order_mode),
                 ).fetchone()
                 if exists is not None:
                     seeded.append(str(exists["id"]))
