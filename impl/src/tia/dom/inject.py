@@ -3997,7 +3997,7 @@ async def _finish(kernel: Kernel, result: InjectResult, cleanup: bool = True) ->
     except ToolCallError:
         report = ""
     result.notes["account"] = os.environ.get("TIA_ACCOUNT") or "anonymous (no login)"
-    result.notes["budget_debug"] = kernel.usage_report()
+    result.notes["usage"] = kernel.usage_report()
     if result.case_id:
         get_runtime().store.merge_case_notes(result.case_id, result.notes)
     result.report = report

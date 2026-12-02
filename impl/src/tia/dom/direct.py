@@ -291,6 +291,7 @@ async def _finish(
     store.set_case_verdict(case_id, verdict, ceiling="EXECUTABLE")
     record_case(store, {"sinkFile": str(notes.get("sink_file") or "")}, verdict, notes)
     notes["account"] = os.environ.get("TIA_ACCOUNT") or "anonymous (no login)"
+    notes["usage"] = kernel.usage_report()
     store.merge_case_notes(case_id, notes)
     report = await kernel.report()
     store.set_case_report(case_id, report)

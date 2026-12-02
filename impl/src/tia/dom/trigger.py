@@ -776,6 +776,7 @@ async def _early(state: _TriggerState, verdict: str) -> TriggerResult:
         if state.release is not None:
             await state.release()
         rt.store.set_case_verdict(state.case_id, verdict, ceiling="EXECUTABLE")
+        notes["usage"] = state.kernel.usage_report()
         rt.store.merge_case_notes(state.case_id, notes)
         report = await state.kernel.report()
         rt.store.set_case_report(state.case_id, report)
@@ -1510,7 +1511,7 @@ async def _run_trigger(
     )
 
     def done(result: TriggerResult) -> TriggerResult:
-        result.notes["budget_debug"] = kernel.usage_report()
+        result.notes["usage"] = kernel.usage_report()
         record_case(rt.store, {"sinkFile": sink_file}, result.verdict, result.notes)
         return result
 
@@ -2194,6 +2195,7 @@ async def _run_trigger(
         await release_lock()
 
     rt.store.set_case_verdict(case_id, str(verdict), ceiling="EXECUTABLE")
+    notes["usage"] = kernel.usage_report()
     rt.store.merge_case_notes(case_id, notes)
     report = await kernel.report()
     rt.store.set_case_report(case_id, report)

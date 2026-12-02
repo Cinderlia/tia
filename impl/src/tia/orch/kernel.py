@@ -91,6 +91,7 @@ class Kernel:
     trace: list[StepRecord] = field(default_factory=list)
     used: int = 0
     usage_by_stage: dict[str, int] = field(default_factory=dict)
+    stage_calls: dict[str, int] = field(default_factory=dict)
     slice_id: str | None = None
     tool_errors: list[str] = field(default_factory=list)
     _recorder: ExperienceRecorder | None = None
@@ -98,12 +99,15 @@ class Kernel:
     def usage_report(self) -> dict[str, Any]:
         """How much of the tool budget this case used, and where it went."""
 
-        by_stage = sorted(self.usage_by_stage.items(), key=lambda item: -item[1])
+        by_stage = sorted(self.stage_calls.items(), key=lambda item: -item[1])
+        phase = sorted(self.usage_by_stage.items(), key=lambda item: -item[1])
         return {
             "used": self.used,
             "budget": self.budget,
             "by_stage": dict(by_stage),
+            "phase_by_stage": dict(phase),
             "top_stage": by_stage[0][0] if by_stage else "",
+            "total": sum(self.stage_calls.values()),
         }
 
     def reset_budget(self) -> None:
@@ -139,6 +143,7 @@ class Kernel:
             self.used += 1
             key = stage or "unknown"
             self.usage_by_stage[key] = self.usage_by_stage.get(key, 0) + 1
+            self.stage_calls[key] = self.stage_calls.get(key, 0) + 1
 
         from tia.inf.calllog import case_scope
 
