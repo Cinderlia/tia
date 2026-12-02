@@ -235,17 +235,14 @@ _STORAGE_POINT = re.compile(r"^[^:\s]+:\d+$")
 _IDENTIFIER = re.compile(r"\[\s*['\"]([A-Za-z_][A-Za-z0-9_]*)")
 
 
-def _storage_accept(reply: dict[str, Any], *, observed: list[str], by_table: dict[str, list[str]], sink_code: str) -> tuple[bool, str]:
+def _storage_accept(reply: dict[str, Any]) -> tuple[bool, str]:
+    """Check the shape of the answer; which table the evidence shows is the model's call."""
     table = str(reply.get("table") or "").strip()
     if not table:
         return False, "table is required"
-    if observed and table not in observed:
-        return False, f"table {table} did not appear in the executed SQL; observed tables: {', '.join(observed)}"
-    columns = [str(column) for column in reply.get("columns") or []]
-    known = set(by_table.get(table) or []) | set(_IDENTIFIER.findall(sink_code))
-    unknown = [column for column in columns if column not in known]
-    if columns and unknown:
-        return False, f"columns not in the executed SQL or the sink code: {', '.join(unknown)}"
+    columns = [str(column).strip() for column in reply.get("columns") or []]
+    if any(not column for column in columns):
+        return False, "column names must be non-empty strings"
     point = str(reply.get("read_point") or "")
     if point and not _STORAGE_POINT.match(point):
         return False, "read_point must look like file:line"
@@ -306,9 +303,7 @@ async def _decide_storage(
             '"read_point":"file:line of the executed read statement, when known",'
             '"why":"one sentence"}'
         ),
-        validate=lambda reply: _storage_accept(
-            reply, observed=observed, by_table=by_table, sink_code=sink_code
-        ),
+        validate=_storage_accept,
         notes=notes,
     )
 

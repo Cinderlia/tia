@@ -121,38 +121,3 @@ def hints_for(store: Any, raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def score_delta(hints: dict[str, Any]) -> tuple[int, list[str]]:
-    """Queue-score adjustment from cross-family evidence; zero without history."""
-    successes = int(hints.get("successes") or 0)
-    failures = int(hints.get("failures") or 0)
-    cases = successes + failures
-    if cases < 2:
-        return 0, []
-    signature = str(hints.get("signature") or "")
-    if successes >= 1 and successes * 2 >= cases:
-        return 10, [f"cross-family prior: {successes}/{cases} earlier cases succeeded at {signature}"]
-    if successes == 0 and cases >= 3:
-        return -10, [f"cross-family prior: {cases} earlier cases failed at {signature}"]
-    return 0, []
-
-
-def order_shapes(shapes: list[str], hints: dict[str, Any] | None) -> list[str]:
-    """Learned shapes first, unknown shapes in code order, known-bad ones last."""
-    if not hints:
-        return list(shapes)
-    preferred = [name for name in hints.get("preferred_shapes") or [] if name in shapes]
-    avoid = {name for name in hints.get("avoid_shapes") or []}
-    rest = [name for name in shapes if name not in preferred and name not in avoid]
-    tail = [name for name in shapes if name in avoid]
-    return [*preferred, *rest, *tail]
-
-
-def preferred_payload_shape(hints: dict[str, Any] | None, context_kind: str | None) -> str | None:
-    """First learned, context-compatible shape, if any."""
-    if not hints:
-        return None
-    from tia.sinks.registry import sink_class_for
-
-    known = sink_class_for("Xss").shapes(context_kind or "html_text")
-    candidates = [name for name in hints.get("preferred_shapes") or [] if name in known]
-    return candidates[0] if candidates else None

@@ -17,7 +17,6 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from tia.cap.entry import infer_read_entry
 from tia.cap.read_evidence import collect_read_sql
 from tia.dom.direct import run_direct
 from tia.dom.inject import run_inject
@@ -289,25 +288,7 @@ class SiteProducer:
 def _read_entry_for(
     reader: Reader | None, raw: dict[str, Any]
 ) -> dict[str, Any] | None:
-    path = str(raw.get("sinkFile") or "")
-    line = int(raw.get("sinkLine") or 0)
-    if reader is None or not path or not line:
-        return None
-    try:
-        lines = reader(path, max(1, line - 80), line + 10)
-    except Exception:  # noqa: BLE001 - entry inference is best effort
-        return None
-    text = "\n".join(str(value) for _, value in lines)
-    method, fields = infer_read_entry(text)
-    if not fields:
-        return None
-    return {
-        "method": method,
-        "fields": [
-            {"name": field.name, "usage": field.usage, "numeric": field.numeric}
-            for field in fields
-        ],
-    }
+    return None
 
 
 def _constraint_candidates(

@@ -23,6 +23,9 @@ MAX_CHARS = 30_000
 MAX_RECORD_CHARS = 6_000
 MAX_STRING = 400
 MAX_LIST = 12
+MAX_NODES = 200
+MAX_EDGES = 200
+NODE_CHARS = 200
 MAX_REASON = 300
 
 BANDS: tuple[tuple[int, str], ...] = (
@@ -120,6 +123,35 @@ def clamp_score(value: Any) -> int | None:
     return max(0, min(CONFIRMED_SCORE, int(round(value))))
 
 
+def _graph(value: dict[str, Any]) -> dict[str, Any]:
+    """Keep the graph as code lines: a path is the only evidence a slice carries."""
+    nodes = [item for item in value.get("nodes") or [] if isinstance(item, dict)]
+    lines = [
+        {
+            "id": str(item.get("id") or ""),
+            "code": str(item.get("code") or "")[:NODE_CHARS],
+        }
+        for item in nodes[:MAX_NODES]
+    ]
+    edges = [
+        f"{item.get('from')}->{item.get('to')} {item.get('kind') or ''}".strip()
+        for item in (value.get("edges") or [])[:MAX_EDGES]
+        if isinstance(item, dict)
+    ]
+    out: dict[str, Any] = {
+        key: compact(item, depth=1)
+        for key, item in value.items()
+        if key not in {"nodes", "edges"}
+    }
+    out["nodes"] = lines
+    if len(nodes) > MAX_NODES:
+        out["nodes"].append(f"… {len(nodes) - MAX_NODES} more")
+    out["edges"] = edges
+    if len(value.get("edges") or []) > MAX_EDGES:
+        out["edges"].append(f"… {len(value.get('edges') or []) - MAX_EDGES} more")
+    return out
+
+
 def compact(value: Any, *, depth: int = 0) -> Any:
     """Shrink a raw slice for the prompt without inventing or dropping context kind."""
     if depth > 6:
@@ -132,10 +164,8 @@ def compact(value: Any, *, depth: int = 0) -> Any:
             head.append(f"… {len(value) - MAX_LIST} more")
         return head
     if isinstance(value, dict):
-        if "nodes" in value and isinstance(value["nodes"], list) and len(value["nodes"]) > MAX_LIST:
-            trimmed = {key: compact(item, depth=depth + 1) for key, item in value.items() if key != "nodes"}
-            trimmed["nodes"] = f"{len(value['nodes'])} nodes (trimmed)"
-            return trimmed
+        if "nodes" in value and "edges" in value:
+            return _graph(value)
         return {str(key): compact(item, depth=depth + 1) for key, item in value.items()}
     return value
 

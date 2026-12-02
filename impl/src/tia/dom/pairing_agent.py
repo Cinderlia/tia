@@ -46,7 +46,6 @@ from tia.orch.pairing import (
     resolve_entry,
     resolve_paths,
 )
-from tia.orch.slicing import score_slice
 
 #: Request parameters that usually identify the row a later hop needs.
 _ID_PARAM = re.compile(
@@ -568,9 +567,6 @@ def build_pairing_queue(
             )
     result.n_pairs = len(pairs)
     grouped = group_by_slice(pairs)
-    for slice_id, raw in zip(seeded_ids, usable, strict=False):
-        scored = score_slice(raw, paired=bool(grouped.get(slice_id)))
-        store.set_slice_score(slice_id, scored.score, scored.reasons, scored.digest)
     result.stages.append(
         PairingStage(
             "R3",

@@ -67,7 +67,7 @@ from tia.inf.reports import write_case_report
 from tia.inf.runtime import get_runtime
 from tia.inf.settings import attempt_limit
 from tia.orch.kernel import Kernel, LocalToolClient, ToolCallError, ToolClient
-from tia.orch.learning import preferred_payload_shape, record_case
+from tia.orch.learning import record_case
 from tia.schemas.envelope import ToolError
 from tia.sinks.base import Observation, inject_verdict
 from tia.sinks.registry import sink_class_for
@@ -176,7 +176,6 @@ async def _cleanup_tagged_rows(kernel: Kernel, state: dict[str, Any]) -> int:
 VERIFY_ATTEMPTS = attempt_limit("verify", 4)
 WRITE_ATTEMPTS = attempt_limit("write", 3)
 _TAG_RE = re.compile(r"<tia-([a-z0-9]{4})>")
-_POST_VAR_RE = re.compile(r"\$_POST\[\s*[\'\"]([A-Za-z_][\w]*)[\'\"]\s*\]")
 
 
 @dataclass
@@ -302,20 +301,16 @@ def _insert_lines(lines: list[dict[str, Any]], limit: int = 4) -> list[int]:
     return found
 
 
-def _infer_target(source_text: str, sink_code: str, params: list[str]) -> dict[str, Any] | None:
-    """Infer INSERT target table and columns from source; return None if unavailable."""
-    insert = _INSERT_RE.search(source_text)
-    if insert is None:
-        return None
-    table = insert.group(2)
-    columns = [c.strip().strip("`\"") for c in insert.group(3).split(",") if c.strip()]
-    bind = re.search(r'bind(?:Param|Value)\(\s*[\'"]:([A-Za-z_][\w]*)[\'"]', sink_code)
-    column = bind.group(1) if bind else (params[0] if params else columns[-1] if columns else "")
-    if column not in columns:
-        # If colon name and column name do not match exactly, retry by parameter name
-        candidate = params[0] if params and params[0] in columns else ""
-        column = candidate or (columns[0] if columns else "")
-    return {"table": table, "columns": columns, "column": column}
+def _i1_target_accept(reply: dict[str, Any]) -> tuple[bool, str]:
+    """Only the answer's shape is checked; which table and column are the model's judgment."""
+    if not str(reply.get("table") or "").strip():
+        return False, "table is required"
+    if not str(reply.get("column") or "").strip():
+        return False, "column is required"
+    columns = reply.get("columns")
+    if columns is not None and not isinstance(columns, list):
+        return False, "columns must be a list"
+    return True, ""
 
 
 def _best_pair_hint(pair_hints: list[dict[str, Any]] | None) -> dict[str, Any] | None:
@@ -570,27 +565,56 @@ async def _stage_i1_write_path(
         return None, params, "PATH_UNREACHABLE", "", {}
     source = source if isinstance(source, dict) else {}
     text = "\n".join(str(item.get("text", "")) for item in source.get("lines") or [])
-    if not params:
-        # The trigger slice carries no source parameters; recover POST fields from the write path itself.
-        params = sorted(set(_POST_VAR_RE.findall(text)))
-        notes["params_from_source"] = params
-    target: dict[str, Any] | None = (
-        {
+    target: dict[str, Any] | None = None
+    if known and known.get("table") and known.get("column"):
+        target = {
             "table": str(known.get("table") or ""),
             "columns": [str(known.get("column") or "")],
             "column": str(known.get("column") or ""),
             "source": "constraint",
         }
-        if known and known.get("table") and known.get("column")
-        else _infer_target(text, str(raw_slice.get("sinkCode") or sink), params)
-    )
-    if target is None and known and known.get("table"):
-        target = {
-            "table": str(known.get("table")),
-            "columns": [str(known.get("column") or "")],
-            "column": str(known.get("column") or ""),
-            "source": "constraint",
-        }
+    if target is None:
+        model = LlmClient.from_env()
+        if model is not None:
+            reply = await run_investigation(
+                model,
+                kernel.call,
+                agent="inject",
+                stage="I1 write path",
+                task=(
+                    "Name the table and the payload column this write path inserts or updates. "
+                    "The slice and the source window are the evidence; ask for more source when unsure."
+                ),
+                context=(
+                    f"sink: {sink_file}:{sink_line}\n"
+                    f"slice params: {params}\n"
+                    f"slice: {json.dumps({key: raw_slice.get(key) for key in ('kind', 'sink', 'params')}, ensure_ascii=False)}\n"
+                    f"source window:\n{text[:6000]}"
+                ),
+                tools=["source_read", "source_grep", "db_schema"],
+                submit_schema=(
+                    '{"table":"database table this write reaches",'
+                    '"column":"the column that carries the payload",'
+                    '"columns":["that column first, then the rest"],'
+                    '"line":0,"why":"one sentence"}'
+                ),
+                validate=_i1_target_accept,
+                notes=notes,
+            )
+            if reply:
+                columns = [str(column) for column in reply.get("columns") or [] if str(column)]
+                column = str(reply.get("column") or "")
+                if column and column not in columns:
+                    columns.insert(0, column)
+                if columns:
+                    target = {
+                        "table": str(reply.get("table") or ""),
+                        "column": column or columns[0],
+                        "columns": columns,
+                        "source": "model",
+                    }
+                    if isinstance(reply.get("line"), int) and reply["line"] > 0:
+                        target["line"] = reply["line"]
     hint = _best_pair_hint(pair_hints)
     inferred_table = str((target or {}).get("table") or "")
     if hint is not None:
@@ -671,7 +695,6 @@ async def _stage_i3_payload(
                 )
     constraints = dict(payload_constraints or {})
     sink_class = sink_class_for(str(raw_slice.get("kind") or "Xss"))
-    learned_shape = preferred_payload_shape(learning, constraints.get("context_kind"))
     budget_value = constraints.get("max_length") if constraints else None
     accepted_payloads: list[tuple[str, str]] = []
 
@@ -697,7 +720,6 @@ async def _stage_i3_payload(
         f"({column_limits.get(str(target.get('column') or ''), '?')})",
         f"context the output sits in: {constraints.get('context_kind') or notes.get('context_kind') or 'unknown'}",
         f"column length budget: {budget_value if budget_value is not None else 'unknown'}",
-        f"shape the site's learning suggests: {learned_shape or '(none)'}",
         "sink source:" + chr(10) + str(notes.get("read_sink_code") or text or ""),
     ]
     if feedback:

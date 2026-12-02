@@ -5,14 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from tia.inf.store import Store
-from tia.orch.learning import (
-    hints_for,
-    order_shapes,
-    preferred_payload_shape,
-    record_case,
-    score_delta,
-    site_keys,
-)
+from tia.orch.learning import hints_for, record_case, site_keys
 
 DIRECT = {
     "kind": "Xss",
@@ -54,44 +47,3 @@ def test_direct_success_is_visible_to_second_order_slice(tmp_path: Path) -> None
     assert hints["contexts"] == ["attr"]
     assert "search" in hints["entry_fields"]
     assert hints["successes"] == 1
-
-
-def test_second_order_failure_depresses_the_same_site(tmp_path: Path) -> None:
-    store = Store(tmp_path / "t.db")
-    for _ in range(3):
-        record_case(store, SECOND, "READ_NOT_REFLECTED", {"entry": {"fields": ["search"]}})
-    hints = hints_for(store, DIRECT)
-    delta, reasons = score_delta(hints)
-    assert delta == -10
-    assert reasons and "cross-family prior" in reasons[0]
-
-
-def test_score_delta_needs_two_observations(tmp_path: Path) -> None:
-    store = Store(tmp_path / "t.db")
-    record_case(store, DIRECT, "EXECUTED", {})
-    assert score_delta(hints_for(store, DIRECT)) == (0, [])
-
-
-def test_shape_order_prefers_learned_and_pushes_avoided_last() -> None:
-    hints = {"preferred_shapes": ["img_onerror"], "avoid_shapes": ["script_tag"]}
-    ordered = order_shapes(["script_tag", "img_onerror", "attr_breakout"], hints)
-    assert ordered == ["img_onerror", "attr_breakout", "script_tag"]
-
-
-def test_preferred_payload_shape_respects_context() -> None:
-    hints = {"preferred_shapes": ["script_tag", "attr_breakout"]}
-    assert preferred_payload_shape(hints, "attr") == "attr_breakout"
-    assert preferred_payload_shape(hints, "html_text") == "script_tag"
-    assert preferred_payload_shape({}, "html_text") is None
-
-
-def test_learning_hint_reaches_the_scoring_prompt(tmp_path: Path) -> None:
-    """Learning data is context for the model, not a local score any more."""
-    store = Store(tmp_path / "t.db")
-    record_case(store, DIRECT, "EXECUTED", {"attempts": [{"shape": "tag", "executable": True}]})
-    record_case(store, DIRECT, "EXECUTED", {"attempts": [{"shape": "tag", "executable": True}]})
-
-    delta, reasons = score_delta(hints_for(store, SECOND))
-
-    assert delta == 10
-    assert "cross-family prior" in " ".join(reasons)

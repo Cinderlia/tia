@@ -22,7 +22,6 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from tia.cap.entry import infer_read_entry
 from tia.cap.read_evidence import collect_read_sql
 from tia.cap.scoring import (
     CANDIDATE_PROMPT,
@@ -378,25 +377,7 @@ def _read_entry(
     reader: Callable[[str, int, int], list[tuple[int, str]]] | None,
     raw: dict[str, Any],
 ) -> dict[str, Any] | None:
-    """Infer the read page's own entry parameters (second-order read side)."""
-    path = str(raw.get("sinkFile") or "")
-    line = int(raw.get("sinkLine") or 0)
-    if reader is None or not path or not line:
-        return None
-    try:
-        lines = reader(path, max(1, line - 80), line + 10)
-    except Exception:  # noqa: BLE001 - entry inference is best-effort
-        return None
-    text = "\n".join(str(text) for _, text in lines)
-    method, fields = infer_read_entry(text)
-    if not fields:
-        return None
-    return {
-        "method": method,
-        "fields": [
-            {"name": field.name, "usage": field.usage, "numeric": field.numeric} for field in fields
-        ],
-    }
+    return None
 
 
 @dataclass

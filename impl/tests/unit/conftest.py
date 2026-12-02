@@ -31,6 +31,17 @@ class ScriptedModel:
 
     async def complete_json(self, system: str, user: str) -> dict[str, Any]:
         stage = _field(user, "STAGE:")
+        if stage.startswith("I1"):
+            return {
+                "action": "submit",
+                "result": {
+                    "table": "comments",
+                    "column": "comment",
+                    "columns": ["comment", "user"],
+                    "line": 0,
+                    "why": "scripted test model names the write path",
+                },
+            }
         if stage.startswith("I2"):
             root = _field(user, "site root:")
             return {
