@@ -28,6 +28,7 @@ _WRITE = {
 async def run_inject(*args: Any, **kwargs: Any) -> Any:
     """Every production call now carries the statement the trigger executed."""
     kwargs.setdefault("trigger_write", _WRITE)
+    kwargs.setdefault("read_payload", "<script>alert(1)</script>")
     return await _run_inject(*args, **kwargs)
 
 

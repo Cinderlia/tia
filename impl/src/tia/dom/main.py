@@ -6,6 +6,7 @@ LLM planner (reasoning for slice selection) can be added later, simply replacing
 
 from __future__ import annotations
 
+import contextlib
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -84,6 +85,7 @@ async def run_main(
                 slice_id=sid,
                 learning=hints_for(get_runtime().store, raw),
                 trigger_write=_trigger_write(trigger),
+                read_payload=_proven_payload(trigger),
             )
             refs = [step.evidence_ref for step in inject.trace if step.evidence_ref]
             outcome = CaseOutcome(
@@ -263,6 +265,16 @@ def _source_reader() -> Reader | None:
         return adapter.read(path, line_from, line_to).lines
 
     return read
+
+
+def _proven_payload(trigger: Any) -> str:
+    """The exact payload trigger wrote, taken from its case notes."""
+
+    notes: dict[str, Any] = {}
+    with contextlib.suppress(Exception):
+        notes.update(get_runtime().store.case_notes(str(trigger.case_id)) or {})
+    notes.update(getattr(trigger, "notes", None) or {})
+    return str(notes.get("payload") or "")
 
 
 def _trigger_write(trigger: Any) -> dict[str, Any]:
