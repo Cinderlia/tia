@@ -973,12 +973,12 @@ async def run_pipeline(
     producer_done = asyncio.Event()
     if scorer is None:
         # No model: enqueue the input order as a debug queue, not a scored one.
-        for index, (raw, order_mode) in enumerate(sources):
+        for position, (raw, order_mode) in enumerate(sources):
             store.enqueue_slice(
                 trigger_run_id,
                 raw,
                 order_mode=order_mode,
-                score=1000 - index,
+                score=1000 - position,
                 reasons=["no model; input order"],
                 digest=slice_digest(raw),
                 scored_by="manual",
