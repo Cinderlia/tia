@@ -1251,6 +1251,11 @@ async def _stage_p4_craft(
         f"returned rows: {json.dumps(rows, ensure_ascii=False, default=str)[:2000]}",
         f"read proven: {bool(reads)}",
     ]
+    page_body = str(state.page.get("body") or "")
+    if page_body:
+        context_parts.append(
+            "read page, first 1200 chars:" + chr(10) + page_body[:1200]
+        )
     if shape_hint:
         context_parts.append(f"the previous read showed this context: {shape_hint}")
     kind = str(notes.get("shape_hint") or (notes.get("best") or {}).get("context_kind") or "")
@@ -1334,7 +1339,7 @@ async def _stage_p4_craft(
             "Submit only the value."
         ),
         context=chr(10).join(context_parts + [f"column: {write.get('column')}", f"budget: {budget}"]),
-        tools=["source_read", "source_grep", "context_classify", "filter_analyze", "http_request"],
+        tools=["source_read", "source_grep", "context_classify", "filter_analyze"],
         submit_schema='{"payload":"<script>alert(1)</script>","reason":"one sentence"}',
         validate=accept_payload,
         notes=notes,

@@ -462,7 +462,6 @@ async def _stage_d3_payload(
             "source_grep",
             "context_classify",
             "filter_analyze",
-            "http_request",
             "trace_run",
         ],
         submit_schema=(

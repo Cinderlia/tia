@@ -61,6 +61,7 @@ from tia.cap.schema import fetch_brief, render_brief
 from tia.cap.send import RequestTemplate, TemplateError, parse_template, send_request
 from tia.cap.session import looks_like_login, renew_session
 from tia.cap.tags import TAG_CHARS, TAG_SLOT, roll_tag
+from tia.cap.trace import trace_targets as build_trace_targets
 from tia.dom.hops import bind_step_ids, build_hops
 from tia.dom.trigger import StageRecord
 from tia.inf.accounts import public_catalog
@@ -1100,20 +1101,36 @@ async def _stage_i2_entry(
     notes["write_url"] = page_url
     if write_location is not None:
         notes["write_location"] = write_location.to_dict()
+    page_template = RequestTemplate(
+        method="GET",
+        url=page_url,
+        params={
+            str(key): str(value)
+            for key, value in (
+                write_location.params if write_location else {}
+            ).items()
+        },
+        account=(
+            (write_location.account if write_location and write_location.account else "")
+            or get_runtime().settings.default_account
+        ),
+    )
     try:
-        page = await call(
-            "http_request",
-            {
-                "method": "GET",
-                "url": page_url,
-                "params": dict(write_location.params) if write_location else {},
-                "account_label": (
-                    (write_location.account if write_location and write_location.account else "")
-                    or get_runtime().settings.default_account
-                ),
-            },
+        sent_page = await send_request(
+            kernel,
+            page_template,
+            case_id=str(kernel.case_id or ""),
+            arm_probe=False,
+            trace_targets=build_trace_targets(
+                sink_file, list(raw_slice.get("nodes") or [])
+            ),
+            notes=notes,
         )
-    except ToolCallError as exc:
+        page = sent_page.get("response") or {}
+        page_trace = sent_page.get("trace") or {}
+        if page_trace.get("entries"):
+            notes["page_trace"] = page_trace
+    except (ToolCallError, ToolError) as exc:
         stage("I2", False, f"GET failed: {exc}")
         return [], [], {}, page_url, "ENV_ERROR"
     page_status = int(page.get("status", 0))
