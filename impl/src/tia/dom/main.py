@@ -83,6 +83,7 @@ async def run_main(
                 client=inject_client,
                 slice_id=sid,
                 learning=hints_for(get_runtime().store, raw),
+                trigger_write=_trigger_write(trigger),
             )
             refs = [step.evidence_ref for step in inject.trace if step.evidence_ref]
             outcome = CaseOutcome(
@@ -197,6 +198,7 @@ async def run_injection_queue(
                 pair_hints=[hint],
                 slice_id=str(item["write_slice_id"]),
                 read_target=_read_target(read_raw, trigger.notes),
+                trigger_write=_trigger_write(trigger),
             )
             inject_verdict = inject.verdict
             case_id = inject.case_id
@@ -261,6 +263,18 @@ def _source_reader() -> Reader | None:
         return adapter.read(path, line_from, line_to).lines
 
     return read
+
+
+def _trigger_write(trigger: Any) -> dict[str, Any]:
+    """The statement the trigger proved, handed to the inject side."""
+    notes = getattr(trigger, "notes", None) or {}
+    craft = notes.get("p4_craft") or {}
+    return {
+        "sql": str(notes.get("write_sql_template") or craft.get("sql") or ""),
+        "table": str(notes.get("write_table") or ""),
+        "column": str(notes.get("payload_column") or craft.get("column") or ""),
+        "max_chars": craft.get("max_chars"),
+    }
 
 
 def _read_target(

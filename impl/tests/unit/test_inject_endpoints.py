@@ -7,10 +7,24 @@ from typing import Any
 
 import pytest
 
-from tia.dom.inject import run_inject
+from tia.dom.inject import run_inject as _run_inject
 from tia.inf.config import Settings
 from tia.inf.runtime import configure, reset_runtime
 from tia.schemas.envelope import Envelope
+
+_WRITE = {
+    "sql": "UPDATE comments SET comment = {{PAYLOAD}} WHERE comments_id = 1",
+    "table": "comments",
+    "column": "comment",
+    "max_chars": 100,
+}
+
+
+async def run_inject(*args: Any, **kwargs: Any) -> Any:
+    """Every production call now carries the statement the trigger executed."""
+    kwargs.setdefault("trigger_write", _WRITE)
+    return await _run_inject(*args, **kwargs)
+
 
 PAGE_GET = (
     '<html><body><form action="" method="get">'

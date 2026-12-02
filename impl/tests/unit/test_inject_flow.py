@@ -11,11 +11,25 @@ from urllib.parse import parse_qs, unquote
 import pytest
 
 from tia.dom import trigger as trigger_module
-from tia.dom.inject import run_inject
+from tia.dom.inject import run_inject as _run_inject
 from tia.dom.main import run_main
 from tia.inf.config import Settings
 from tia.inf.runtime import configure, reset_runtime
 from tia.schemas.envelope import Envelope
+
+_WRITE = {
+    "sql": "UPDATE comments SET comment = {{PAYLOAD}} WHERE comments_id = 1",
+    "table": "comments",
+    "column": "comment",
+    "max_chars": 100,
+}
+
+
+async def run_inject(*args: Any, **kwargs: Any) -> Any:
+    """Every production call now carries the statement the trigger executed."""
+    kwargs.setdefault("trigger_write", _WRITE)
+    return await _run_inject(*args, **kwargs)
+
 
 PAGE_WITH_FORM = (
     '<html><body><form action="" method="post">'
@@ -189,7 +203,20 @@ class FakeTriggerClient(FakeInjectClient):
         return Envelope.success(tool=tool, profile="trigger", data=self._data(tool, args), cost_ms=1)
 
 
-async def test_main_runs_trigger_then_inject(runtime: Any) -> None:
+async def test_main_runs_trigger_then_inject(
+    runtime: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def craft(state: Any, **kwargs: Any) -> dict[str, Any]:
+        """The trigger records the statement it proved; the inject side copies it."""
+        return {
+            "sql": "UPDATE comments SET comment = {{PAYLOAD}} WHERE comments_id = 1",
+            "column": "comment",
+            "max_chars": 100,
+            "payload": "<script>alert(1)</script>zq7wz",
+            "reason": "test",
+        }
+
+    monkeypatch.setattr(trigger_module, "_stage_p4_craft", craft)
     result = await run_main(
         [_slice()],
         base_url="http://127.0.0.1/xvwa/",

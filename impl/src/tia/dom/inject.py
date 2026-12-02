@@ -3515,18 +3515,17 @@ async def _run_inject(
             f"target from trigger write sql: {target['table']}.{target['column']}",
         )
     else:
-        target, params, path_failure, text, source = await _stage_i1_write_path(
-            kernel=kernel,
-            raw_slice=raw_slice,
-            sink=sink,
-            sink_file=sink_file,
-            sink_line=sink_line,
-            params=params,
-            pair_hints=pair_hints or [],
-            stages=stages,
-            notes=notes,
+        # The trigger writes the payload through one statement and then reads it
+        # back.  Without that statement there is nothing to copy: fail here
+        # instead of rebuilding a target from source text.
+        notes["error"] = (
+            "the trigger case did not record the statement it executed"
         )
-        _stage_trace(notes, "I1", "target resolved" if target else "no target", path_failure)
+        _stage_trace(notes, "I1", "no trigger write sql", "ENV_ERROR")
+        stages.append(StageRecord(stage="I1", ok=False, note=str(notes["error"])))
+        result.verdict = "ENV_ERROR"
+        notes["explanation"] = str(notes["error"])
+        return await _finish(kernel, result)
     if path_failure:
         result.verdict = path_failure
         return await _finish(kernel, result)
