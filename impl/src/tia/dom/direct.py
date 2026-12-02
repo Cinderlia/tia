@@ -438,6 +438,7 @@ async def _stage_d3_payload(
         f"request: {json.dumps(template.to_dict(), ensure_ascii=False)}",
         f"value the last round sent: {previous.get('payload')}",
         f"status of that round: {previous.get('status')}",
+        f"why that round did not execute: {previous.get('reason') or '(not recorded)'}",
         f"context the last round rendered in: {previous.get('context_kind') or '(unknown)'}",
     ]
     if previous.get("chain_html"):

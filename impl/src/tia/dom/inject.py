@@ -684,6 +684,7 @@ async def _stage_i3_payload(
         return True, ""
 
     context = [
+        f"value the last round sent: {payload_base}",
         f"target column: {target.get('table')}.{target.get('column')} "
         f"({column_limits.get(str(target.get('column') or ''), '?')})",
         f"context the output sits in: {constraints.get('context_kind') or notes.get('context_kind') or 'unknown'}",

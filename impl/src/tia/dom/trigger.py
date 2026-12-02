@@ -1251,16 +1251,25 @@ async def _stage_p4_craft(
         f"returned rows: {json.dumps(rows, ensure_ascii=False, default=str)[:2000]}",
         f"read proven: {bool(reads)}",
     ]
-    page_body = str(state.page.get("body") or "")
-    if page_body:
+    markup = str((notes.get("best") or {}).get("chain_html") or "")
+    if not markup:
+        snapshots = list(notes.get("read_snapshots") or [])
+        if snapshots:
+            markup = str((snapshots[-1] or {}).get("chain_html") or "")
+    if markup:
         context_parts.append(
-            "read page, first 1200 chars:" + chr(10) + page_body[:1200]
+            "markup the previous payload appeared in:" + chr(10) + markup[:800]
         )
     if shape_hint:
         context_parts.append(f"the previous read showed this context: {shape_hint}")
     kind = str(notes.get("shape_hint") or (notes.get("best") or {}).get("context_kind") or "")
     if kind:
         context_parts.append(f"context the read page rendered the last payload in: {kind}")
+    previous = list(notes.get("payload_attempts") or [])
+    if previous:
+        context_parts.append(
+            f"value the last round sent: {str(previous[-1].get('payload') or '')}"
+        )
     if feedback:
         context_parts.append(f"feedback from the last attempt: {feedback}")
     if error:
