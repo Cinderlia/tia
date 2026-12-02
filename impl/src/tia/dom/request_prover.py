@@ -188,58 +188,36 @@ async def run_request_prover(
     notes.update({"probe_line": probe_line, "params": params})
     stages.append(StageRecord("P1", True, f"watch_line={probe_line}"))
 
-    # P2 the model writes the request that carries the value to this statement ------
-    page = await kernel.call("http_request", {"method": "GET", "url": base_url})
-    status = int(page.get("status", 0))
-    body = str(page.get("body", ""))
-    notes["page_status"] = status
-    if status >= 400:
-        stages.append(StageRecord("P2", False, f"status={status}"))
-        rt.store.set_case_verdict(case_id, "READ_EMPTY", ceiling="EXECUTABLE")
-        report = await kernel.report()
-        if not report.strip():
-            await kernel.call("case_report", {"case_id": case_id, "format": "markdown"})
-            report = await kernel.report()
-        rt.store.set_case_report(case_id, report)
-        write_case_report(rt.store, case_id)
-        return done(
-            TriggerResult(
-                case_id=case_id,
-                verdict="READ_EMPTY",
-                residue=0,
-                report=report,
-                stages=stages,
-                notes=notes,
-                trace=kernel.trace,
-            )
-        )
-    request = await run_investigation(
+    # P2 the model names the page that runs this sink, then the request it takes -----
+    request: dict[str, Any] | None = None
+    reply = await run_investigation(
         _model(),
         kernel.call,
         agent="trigger",
         stage="P2 request",
         task=(
-            "The application executes the statement below when a request reaches this "
-            "page. Write one request that makes it run with your value inside: name the "
+            "The application executes the statement below when a request reaches one "
+            "of its pages. Name the page that runs this sink file, then write one "
+            "request that makes the statement run with your value inside. Name the "
             "request field that carries the value, and every sibling field the "
             "application needs to take this branch. Read the source when the page "
             "does not show the branch."
         ),
         context="\n".join(
             [
-                f"PAGE {status} {base_url}",
-                f"PAGE BODY\n{body[:1200]}",
+                f"SINK FILE: {sink_file}",
                 f"SOURCE WINDOW ({sink_file}:{max(1, sink_line - 20)}-{sink_line + 20})",
                 source_text[:2400],
                 f"SLICE PARAMETERS: {', '.join(params) or '(none)'}",
             ]
         ),
         tools=["source_read", "source_grep", "http_request", "form_parse"],
-        submit_schema='{"method":"POST","action":"<absolute url>","carrier":"<field name>","extras":{"<field>":"<value>"},"statement":"<the executed SQL>","table":"<table the statement writes, or empty>"}',
+        submit_schema='{"method":"POST","action":"<absolute url of the page that runs the sink>","carrier":"<field name>","extras":{"<field>":"<value>"},"statement":"<the executed SQL>","table":"<table the statement writes, or empty>"}',
         validate=_accept_request,
         notes=notes,
     )
-    request = _normalize_request(request) if request is not None else None
+    if reply is not None:
+        request = _normalize_request(reply)
     if request is None:
         stages.append(StageRecord("P2", False, "no request planned"))
         rt.store.set_case_verdict(case_id, "NOT_EXECUTED", ceiling="EXECUTABLE")
