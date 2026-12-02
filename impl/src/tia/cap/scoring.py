@@ -17,7 +17,7 @@ from typing import Any
 
 from tia.inf.pair_cache import fingerprint
 
-RUBRIC_VERSION = "slice-score-v4"
+RUBRIC_VERSION = "slice-score-v5"
 MAX_ITEMS = 25
 MAX_CHARS = 30_000
 MAX_RECORD_CHARS = 6_000
@@ -43,7 +43,7 @@ Anchors (the same meaning for every slice, whatever its class or order mode):
 - 90-100: with the evidence at hand, running this slice is almost certain to confirm it.
 - 75-89: likely; one unproven link remains.
 - 60-74: possible; an obvious unknown, branch, or indirect step remains.
-- 40-59: weak; a filter, encoding, type limit, or long chain is suspected.
+- 40-59: weak; a filter or encoding on the path, or an incomplete data flow.
 - 0-39: unlikely; the sink is unreachable or the data flow is not established.
 
 Rules:
@@ -63,7 +63,7 @@ A first-order slice is confirmed by one request path that reaches the sink with 
 Weigh, from the slice and the context:
 - the request source (GET/POST/COOKIE/header) and whether it survives to the sink;
 - the sink itself (page output, SQL execution, command execution, file write);
-- filters, escaping, casting or type limits on the path;
+- filters, escaping or casts on the path;
 - branches, guards or states that must hold for the sink to run;
 - whether the entry page and its parameters are already known.
 """
@@ -77,6 +77,12 @@ execute that value. Weigh, from the slice and the context:
 - whether the value is rendered or executed without a sanitizer or escaping on that path;
 - whether the read page is reachable (login is not a prerequisite);
 - branches or guards that must hold for the read site to run.
+
+The column's name, type, length or meaning is not read-side evidence. A stored value that reaches
+the output is rendered whatever the column is (a date, an int, a short varchar): do not lower the
+score because of the column. Whether the value can carry a payload belongs to the write side and
+is judged later, never here.
+
 Do not consider how the value was written, whether a write path exists, whether a pairing
 candidate exists, or whether the current request carries parameters; those belong to later stages.
 """
