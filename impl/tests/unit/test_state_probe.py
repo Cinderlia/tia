@@ -2,11 +2,41 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
+
+import pytest
 
 from tia.dom.state_probe import StateProbeRequest, run_state_probe
 from tia.orch.kernel import ToolCallError
 from tia.schemas.envelope import Envelope, ErrorBody, ErrorCode
+
+
+@pytest.fixture(autouse=True)
+def _parent_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tia.dom import state_probe
+
+    monkeypatch.setattr(state_probe, "_model_review", review_all)
+
+
+async def review_all(prompt: str) -> dict[str, Any]:
+    """Answer both questions the probe asks: a foreign key, or a safe constant."""
+
+    if "Satisfy this foreign key" in prompt:
+        return await reuse_first(prompt)
+    return {"values": {}}
+
+
+async def reuse_first(prompt: str) -> dict[str, Any]:
+    """The model decision for a foreign key: reuse the first parent row, or create one."""
+
+    line = next(item for item in prompt.splitlines() if item.startswith("PARENT ROWS:"))
+    rows = json.loads(line.split(":", 1)[1])
+    if rows:
+        return {"reuse": rows[0].get("id"), "value": ""}
+    return {"reuse": None, "value": "101"}
+
+
 
 PARENT_SCHEMA = {
     "tables": [
@@ -127,7 +157,10 @@ async def test_ready_plan_reuses_parent_row_and_fills_constants() -> None:
     plan = await run_state_probe(
         call,
         StateProbeRequest(
-            case_id="case-1", table="child", payload_columns=["body"]
+            case_id="case-1",
+            table="child",
+            payload_columns=["body"],
+            review=reuse_first,
         ),
     )
     assert plan.status == "READY"
@@ -147,6 +180,7 @@ async def test_missing_parent_row_is_unresolved_when_creation_is_off() -> None:
             table="child",
             payload_columns=["body"],
             create_parents=False,
+            review=reuse_first,
         ),
     )
     assert plan.status == "UNRESOLVED"
@@ -159,7 +193,13 @@ async def test_missing_parent_row_is_unresolved_when_creation_is_off() -> None:
 async def test_missing_parent_row_is_created_and_reused() -> None:
     call = FakeCall([])
     plan = await run_state_probe(
-        call, StateProbeRequest(case_id="case-1", table="child", payload_columns=["body"])
+        call,
+        StateProbeRequest(
+            case_id="case-1",
+            table="child",
+            payload_columns=["body"],
+            review=reuse_first,
+        ),
     )
     assert plan.status == "READY"
     assert plan.values == {"parent_id": "101", "kind": "first"}
@@ -258,8 +298,16 @@ async def test_trigger_retry_merges_resolved_values() -> None:
     assert notes["state_plan_retry"] is True
 
 
-async def test_trigger_retry_gives_up_when_the_plan_is_unresolved() -> None:
+async def test_trigger_retry_gives_up_when_the_plan_is_unresolved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tia.dom import state_probe
     from tia.dom.trigger import _retry_insert_with_state
+
+    async def no_model(prompt: str) -> None:
+        return None
+
+    monkeypatch.setattr(state_probe, "_model_review", no_model)
 
     class Kernel:
         case_id = "case-1"

@@ -57,6 +57,7 @@ class StateProbeRequest:
     create_parents: bool = True
     register_targets: Any = None
     review: Any = None
+    parent_review: Any = None
 
 
 @dataclass(slots=True)
@@ -171,21 +172,116 @@ class _Unresolved(Exception):
         self.detail = detail
 
 
-async def _pick_parent_row(
-    call: Call, parent_table: str, parent_column: str, *, limit: int
-) -> dict[str, Any] | None:
+async def _model_review(prompt: str) -> dict[str, Any] | None:
+    """Ask the bound model how to satisfy one foreign key (None without a model)."""
+
+    from tia.ad.llm import LlmClient
+
+    model = LlmClient.from_env()
+    if model is None:
+        return None
+    try:
+        reply = await model.complete_json(
+            "Decide how to satisfy a foreign key. Answer only with JSON: "
+            '{"reuse": <existing key or null>, "value": "<new parent value>"}. '
+            "Reuse an existing row when one fits; otherwise propose a value for the parent column.",
+            prompt,
+        )
+    except Exception:
+        return None
+    return reply if isinstance(reply, dict) else None
+
+
+async def _choose_parent_value(
+    call: Call,
+    request: StateProbeRequest,
+    *,
+    parent_table: str,
+    parent_column: str,
+    table: str,
+    column: str,
+    allow_create: bool = True,
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Ask the model how to satisfy one foreign key, then execute its answer.
+
+    The model sees the parent schema, the rows that exist, the failed INSERT and
+    the database error; the local side only runs the ``db_read``/``db_write`` it
+    names.  Returns ``(reused_value, created_step)``.
+    """
+
+    rows: list[dict[str, Any]] = []
     try:
         result = await call(
-            "db_read",
-            {"sql": f"SELECT * FROM `{parent_table}` LIMIT {int(limit)}"},
+            "db_read", {"sql": f"SELECT * FROM `{parent_table}` LIMIT 20"}
         )
-    except Exception:  # tool failures are expected for an unreadable parent
-        return None
-    rows = result.get("rows") if isinstance(result, dict) else None
-    for row in rows or []:
-        if isinstance(row, dict) and row.get(parent_column) is not None:
-            return row
-    return None
+        rows = [row for row in (result.get("rows") or []) if isinstance(row, dict)]
+    except Exception as exc:  # noqa: BLE001 - an unreadable parent is a fact
+        rows = []
+        rows_error = str(exc)
+    else:
+        rows_error = ""
+    try:
+        brief = await fetch_brief(call, parent_table, payload_columns=[parent_column])
+        schema = {
+            "table": brief.table,
+            "required": brief.required,
+            "parents": [
+                {"column": item.column, "parent_table": item.parent_table,
+                 "parent_column": item.parent_column}
+                for item in brief.parents
+            ],
+        }
+    except Exception:  # noqa: BLE001 - the schema is optional evidence
+        schema = {"table": parent_table}
+    review = request.parent_review or _model_review
+    if review is None:
+        raise _Unresolved(
+            "STATE_NO_MODEL",
+            f"{table}.{column}: a foreign key needs a model decision and none is available",
+        )
+    prompt = "\n".join(
+        [
+            "A PHP application INSERT failed. Satisfy this foreign key so the INSERT "
+            "becomes legal: either reuse the key of an existing parent row, or name the "
+            "value a new parent row should carry.",
+            f"INSERTING INTO: {table}.{column} -> {parent_table}.{parent_column}",
+            f"FAILED SQL: {request.failed_sql[:800]}",
+            f"ERROR: {request.error_text[:400]}",
+            f"PARENT SCHEMA: {json.dumps(schema, ensure_ascii=False)[:1200]}",
+            f"PARENT ROWS: {json.dumps(rows[:10], ensure_ascii=False)[:2000]}",
+            *( [f"PARENT READ ERROR: {rows_error[:300]}"] if rows_error else [] ),
+            'Reply as JSON: {"reuse": <key value from the rows, or null>, '
+            '"value": "<value for the parent column, or empty>"} and nothing else.',
+        ]
+    )
+    try:
+        answer = await review(prompt)
+    except Exception as exc:  # noqa: BLE001 - report the failure, do not guess
+        raise _Unresolved(
+            "STATE_NO_MODEL", f"{table}.{column}: parent decision failed: {str(exc)[:200]}"
+        ) from exc
+    if not isinstance(answer, dict):
+        raise _Unresolved(
+            "STATE_NO_MODEL", f"{table}.{column}: parent decision returned no object"
+        )
+    reuse = answer.get("reuse")
+    if reuse is not None and str(reuse) != "":
+        return str(reuse), None
+    proposed = str(answer.get("value") or "").strip()
+    if not proposed:
+        raise _Unresolved(
+            "STATE_PARENT_MISSING",
+            f"{table}.{column}: no {parent_table}.{parent_column} value proposed",
+        )
+    if not allow_create:
+        raise _Unresolved(
+            "STATE_PARENT_MISSING",
+            f"{table}.{column}: no {parent_table}.{parent_column} row and creation is off",
+        )
+    created = await _insert_row(
+        call, parent_table, {parent_column: proposed}, ref=f"parent:{parent_table}"
+    )
+    return proposed, created
 
 
 def _literal(value: str) -> str:
@@ -224,20 +320,15 @@ async def _resolve_table(
     payload_columns: list[str],
     plan: StatePlan,
     *,
-    depth: int,
-    visited: tuple[str, ...],
     tables: set[str],
     budget: StateProbeBudget,
     create_rows: bool,
     context: dict[str, str],
     register: Any = None,
+    request: StateProbeRequest | None = None,
 ) -> dict[str, str]:
-    """Return the values this table's INSERT needs, creating parent rows if allowed."""
+    """Return the values this table's INSERT needs; the model satisfies foreign keys."""
 
-    if table in visited:
-        raise _Unresolved("STATE_BUDGET", f"cycle: {' -> '.join([*visited, table])}")
-    if depth < 0:
-        raise _Unresolved("STATE_BUDGET", f"parent depth exceeded at {table}")
     if table not in tables and len(tables) >= budget.tables:
         raise _Unresolved("STATE_BUDGET", f"table budget {budget.tables} exhausted")
     tables.add(table)
@@ -253,61 +344,54 @@ async def _resolve_table(
                 raise _Unresolved(
                     "STATE_PARENT_MISSING", f"{table}.{column}: foreign key metadata missing"
                 )
-            row = await _pick_parent_row(
-                call, parent.parent_table, parent.parent_column, limit=budget.candidates
+            if request is None:
+                raise _Unresolved(
+                    "STATE_NO_MODEL", f"{table}.{column}: a foreign key needs a model decision"
+                )
+            value, created = await _choose_parent_value(
+                call,
+                request,
+                parent_table=parent.parent_table,
+                parent_column=parent.parent_column,
+                table=table,
+                column=column,
+                allow_create=create_rows,
             )
-            if row is not None:
-                value = str(row[parent.parent_column])
-                plan.prerequisites.append(
-                    Prerequisite(
-                        "row", parent.parent_table, parent.parent_column, value, "existing", 90
-                    )
+            if value is None:
+                raise _Unresolved(
+                    "STATE_PARENT_MISSING",
+                    f"{table}.{column}: the model named no {parent.parent_table} key",
                 )
-                plan.evidence.append(
-                    StateEvidence(
-                        "row",
-                        {
-                            "table": parent.parent_table,
-                            "column": parent.parent_column,
-                            "value": value,
-                            "reused": True,
-                        },
-                    )
-                )
-            elif not create_rows:
+            if created is not None and not create_rows:
                 raise _Unresolved(
                     "STATE_PARENT_MISSING",
                     f"{table}.{column}: no {parent.parent_table}.{parent.parent_column} row",
                 )
-            else:
-                parent_values = await _resolve_table(
-                    call,
+            plan.prerequisites.append(
+                Prerequisite(
+                    "row",
                     parent.parent_table,
-                    [],
-                    plan,
-                    depth=depth - 1,
-                    visited=(*visited, table),
-                    tables=tables,
-                    budget=budget,
-                    create_rows=create_rows,
-                    context=context,
-                    register=register,
+                    parent.parent_column,
+                    value,
+                    "existing" if created is None else "inserted",
+                    90 if created is None else 50,
                 )
+            )
+            plan.evidence.append(
+                StateEvidence(
+                    "row",
+                    {
+                        "table": parent.parent_table,
+                        "column": parent.parent_column,
+                        "value": value,
+                        "reused": created is None,
+                    },
+                )
+            )
+            values[column] = value
+            if created is not None:
                 if register is not None:
-                    targets = [
-                        {"table": parent.parent_table, "column": column_name, "mode": "insert"}
-                        for column_name in parent_values
-                    ] or [{"table": parent.parent_table, "mode": "insert"}]
-                    register(targets)
-                created = await _insert_row(
-                    call, parent.parent_table, parent_values, ref=f"parent:{parent.parent_table}"
-                )
-                created_value = _created_value(created["row"], parent.parent_column)
-                if created_value is None:
-                    raise _Unresolved(
-                        "STATE_WRITE_DENIED",
-                        f"{parent.parent_table}: inserted row has no {parent.parent_column}",
-                    )
+                    register([{"table": parent.parent_table, "mode": "insert"}])
                 step = StateStep(
                     action="db_write",
                     ref=f"parent:{parent.parent_table}",
@@ -315,31 +399,13 @@ async def _resolve_table(
                     sql=str(created["sql"]),
                     undo_ref=str(created["change_id"]) or None,
                     verified=True,
-                    created={"column": parent.parent_column, "value": created_value},
+                    created={"column": parent.parent_column, "value": value},
                 )
                 plan.steps.append(step)
                 plan.evidence.append(
-                    StateEvidence(
-                        "db_after",
-                        {
-                            "table": parent.parent_table,
-                            "insert": created["sql"][:400],
-                            "value": created_value,
-                        },
-                    )
+                    StateEvidence("db_after", {"table": parent.parent_table, "insert": created["sql"][:400]})
                 )
-                plan.prerequisites.append(
-                    Prerequisite(
-                        "row",
-                        parent.parent_table,
-                        parent.parent_column,
-                        created_value,
-                        "inserted",
-                        50,
-                    )
-                )
-                value = created_value
-            values[column] = value
+            continue
         elif kind == "context":
             context_value = context.get(f"{table}.{column}") or context.get(column)
             if context_value is None:
@@ -487,13 +553,12 @@ async def run_state_probe(call: Call, request: StateProbeRequest) -> StatePlan:
             request.table,
             list(request.payload_columns),
             plan,
-            depth=request.budget.depth,
-            visited=(),
             tables=tables,
             budget=request.budget,
             create_rows=request.create_parents,
             context=request.context_values,
             register=request.register_targets,
+            request=request,
         )
     except _Unresolved as exc:
         plan.status = "UNRESOLVED"
