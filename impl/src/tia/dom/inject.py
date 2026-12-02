@@ -13,6 +13,7 @@ import os
 import re
 import secrets
 import string
+import sys
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from html import unescape
@@ -3579,10 +3580,18 @@ async def _run_inject(
         stage("I3", True, "reused the payload that already ran in the trigger")
         notes["payload_reused"] = True
     elif not feedback and not shape_hint:
-        result.verdict = "ENV_ERROR"
-        notes["error"] = "the trigger payload was not passed to inject"
-        _stage_trace(notes, "I3", "no trigger payload", "ENV_ERROR")
-        return await _finish(kernel, result)
+        print(
+            "[warn] inject: the trigger payload was not passed; using the default payload",
+            file=sys.stderr,
+            flush=True,
+        )
+        payload = _reuse_payload(DEFAULT_PAYLOAD)
+        widths: dict[str, int | None] = {}
+        column_limits: dict[str, str] = {}
+        sink_class = sink_class_for(str(raw_slice.get("kind") or "Xss"))
+        constraints: dict[str, Any] = dict(payload_constraints or {})
+        notes["payload_default"] = True
+        _stage_trace(notes, "I3", "no trigger payload; default payload used")
     else:
         payload, widths, column_limits, sink_class, constraints = await _stage_i3_payload(
             kernel=kernel,
