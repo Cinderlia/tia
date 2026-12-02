@@ -261,6 +261,15 @@ class _RequestModel:
     async def complete_json(self, system: str, user: str) -> dict[str, object]:
         import re
 
+        if "STATEMENT " in user:
+            return {
+                "payload": "1 AND 1=1 -- __TIA_MARKER__",
+                "blind_pairs": [
+                    {"kind": "boolean", "true": "1 AND 1=1 -- __TIA_MARKER__", "false": "1 AND 1=2 -- __TIA_MARKER__"},
+                    {"kind": "time", "true": "1 AND SLEEP(2) -- __TIA_MARKER__", "false": "1 AND SLEEP(0) -- __TIA_MARKER__"},
+                ],
+                "why": "the value closes the numeric comparison",
+            }
         page = re.search(r"PAGE \d+ (\S+)", user)
         action = page.group(1) if page else "http://target/home.php"
         found = re.search(r"SLICE PARAMETERS: ([^(\n]+)", user)

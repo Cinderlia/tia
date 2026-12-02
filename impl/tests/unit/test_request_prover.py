@@ -110,7 +110,7 @@ async def test_marker_in_executed_sql_is_executed(runtime: None) -> None:
     client = FakeSqliClient(hit=True)
     result = await run_request_prover(SLICE, base_url="http://target/home.php", client=client)
     assert result.verdict == "EXECUTED"
-    assert result.notes["payload_shape"] == "numeric_or"
+    assert result.notes["payload_shape"] == "model"
     assert result.notes["attempts"][0]["marker_seen"] is True
 
 

@@ -131,5 +131,5 @@ async def test_stored_payload_is_judged_by_the_probe(runtime: None) -> None:
         flow={"sink_class": "sqli", "writer_slice_ids": ["w1"]},
     )
     assert result.verdict == "EXECUTED"
-    assert result.notes["payload_shape"] in {"quote_and", "quote_or"}
+    assert result.notes["payload_shape"] == "model"
     assert "verify_tag" not in client.calls

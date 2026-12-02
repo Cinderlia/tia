@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from tia.cap.payloads import render, shapes_for
 from tia.sinks.base import Observation, Outcome
 
 #: Context hints we understand today; unknown contexts fall back to html_text.
@@ -33,40 +32,6 @@ class XssSinkClass:
 
     def channels(self) -> frozenset[str]:
         return frozenset({"page", "browser"})
-
-    def context(self, site: dict[str, Any], code: str) -> str:
-        # The model reads the sink code and the returned markup; the framework
-        # does not label the context from a regular expression.
-        return ""
-
-    def shapes(self, context: str) -> list[str]:
-        return shapes_for(context)
-
-    def render(self, shape: str, tag: str) -> str:
-        return render(shape, tag)
-
-    def seed(
-        self,
-        site: dict[str, Any],
-        context: str,
-        tag: str,
-        payload_base: str = "",
-    ) -> list[tuple[str, str]]:
-        """Ordered ``(shape, payload)`` candidates for this sink context."""
-        out: list[tuple[str, str]] = []
-        seen: set[str] = set()
-        custom = f"{payload_base}{tag}" if payload_base else ""
-        if custom:
-            out.append(("custom", custom))
-            seen.add(custom)
-        for shape in shapes_for(context):
-            payload = render(shape, tag)
-            if payload and payload not in seen:
-                out.append((shape, payload))
-                seen.add(payload)
-        if not out:
-            out.append(("script_tag", f"<script>alert(1)</script>{tag}"))
-        return out
 
     def accept(self, observation: Observation, context: str) -> Outcome:
         """Turn one observation into a class verdict.

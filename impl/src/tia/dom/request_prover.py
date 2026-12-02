@@ -30,6 +30,8 @@ from tia.sinks.registry import sink_class_for
 
 #: How many (payload, request) pairs one slice may send.
 REQUEST_ATTEMPTS = attempt_limit("request", 6)
+MARKER_SLOT = "__TIA_MARKER__"
+
 
 
 def _model() -> LlmClient | None:
@@ -53,6 +55,17 @@ def _target_line(raw: dict[str, Any], sink_line: int) -> int:
             if line > 0:
                 return line
     return int(sink_line or 0)
+
+
+def _accept_value(reply: dict[str, Any]) -> tuple[bool, str]:
+    """A value is usable when it carries the marker the probe will look for."""
+
+    payload = str(reply.get("payload") or "")
+    if not payload.strip():
+        return False, "payload is empty"
+    if MARKER_SLOT not in payload:
+        return False, f"put {MARKER_SLOT} where the database should see the marker"
+    return True, ""
 
 
 def _accept_request(reply: dict[str, Any]) -> tuple[bool, str]:
@@ -259,12 +272,10 @@ async def run_request_prover(
     )
     stages.append(StageRecord("P2", True, f"request={method} {action} carrier={param}"))
 
-    # P3 payload candidates come from the class ------------------------------------
     tag = _tag()
-    context = sink_class.context(slice_doc, str(sink.get("code") or ""))
-    payloads = sink_class.seed(slice_doc, context, tag, payload_base)
-    notes.update({"tag": tag, "context": context, "candidates": payloads})
-    stages.append(StageRecord("P3", True, f"context={context} payloads={len(payloads)}"))
+    marker = f"tia{tag}"
+    notes["tag"] = tag
+    stages.append(StageRecord("P3", True, "the model writes the value"))
 
     # The model named the table the request writes; register it for the sweep guard.
     table = request["table"]
@@ -283,21 +294,76 @@ async def run_request_prover(
                 "tag": tag,
             }
 
-    # P4 send bounded shapes; the class decides whether the observation proves it -----
+    # P4 the model writes one value; the probe says whether the engine saw it ----
     outcome_level = "NO_DB_OBSERVATION"
     last_outcome: Any = None
     chosen: dict[str, Any] | None = None
     attempts: list[dict[str, Any]] = []
-    sent = 0
+    blind_pairs: list[tuple[str, str, str]] = []
+    feedback = ""
     try:
         await kernel.call(
             "probe_arm", {"case_id": case_id, "file": sink_file, "line": probe_line}
         )
-        for shape, payload in payloads:
-            if sent >= REQUEST_ATTEMPTS:
+        for _round in range(REQUEST_ATTEMPTS):
+            reply = await run_investigation(
+                _model(),
+                kernel.call,
+                agent="trigger",
+                stage="P4 value",
+                task=(
+                    "The statement below runs when this request reaches the page. Write "
+                    "one value that makes the database execute it with your text inside. "
+                    f"Put the literal token {MARKER_SLOT} where the database should see "
+                    "the marker; the framework replaces that token with a random string. "
+                    "If you also want a blind fallback, give blind_true and blind_false "
+                    "values that differ only in whether the predicate is true."
+                ),
+                context="\n".join(
+                    [
+                        f"REQUEST {method} {action}",
+                        f"CARRIER {param}",
+                        f"STATEMENT {request['statement']}",
+                        f"SINK ({sink_file}:{sink_line})",
+                        str(sink.get("code") or ""),
+                        f"SOURCE WINDOW\n{source_text[:2400]}",
+                        feedback,
+                    ]
+                ).strip(),
+                tools=["source_read", "source_grep", "http_request"],
+                submit_schema='{"payload":"<value carrying __TIA_MARKER__>","blind_pairs":[{"kind":"boolean|time","true":"<value carrying __TIA_MARKER__>","false":"<…>"}],"why":"<why this should run>"}',
+                validate=_accept_value,
+                notes=notes,
+            )
+            if reply is None:
                 break
+            pairs_reply = reply.get("blind_pairs")
+            if isinstance(pairs_reply, list):
+                for item in pairs_reply:
+                    if not isinstance(item, dict):
+                        continue
+                    true_value = str(item.get("true") or "").strip()
+                    false_value = str(item.get("false") or "").strip()
+                    if true_value and false_value:
+                        blind_pairs.append(
+                            (
+                                str(item.get("kind") or "boolean"),
+                                true_value.replace(MARKER_SLOT, marker),
+                                false_value.replace(MARKER_SLOT, marker),
+                            )
+                        )
+            true_value = str(reply.get("blind_true") or "").strip()
+            false_value = str(reply.get("blind_false") or "").strip()
+            if true_value and false_value:
+                blind_pairs = [
+                    (
+                        "boolean",
+                        true_value.replace(MARKER_SLOT, marker),
+                        false_value.replace(MARKER_SLOT, marker),
+                    )
+                ]
+            payload = str(reply["payload"]).replace(MARKER_SLOT, marker)
             values = {**extras, param: payload}
-            sent += 1
             arguments: dict[str, Any] = {
                 "case_id": case_id,
                 "url": action,
@@ -309,33 +375,32 @@ async def run_request_prover(
             else:
                 arguments["params"] = values
             try:
-                    run = await kernel.call("probe_run", arguments)
+                run = await kernel.call("probe_run", arguments)
             except ToolCallError as exc:
-                attempts.append({"shape": shape, "payload": payload, "error": exc.code.value})
+                attempts.append({"payload": payload, "error": exc.code.value})
+                feedback = f"THE LAST REQUEST FAILED: {exc.code.value}"
                 continue
             queries = run.get("queries") or []
             sql_texts = [str(q.get("sql") or "") for q in queries if isinstance(q, dict)]
-            marker_seen = any(tag in sql for sql in sql_texts)
+            marker_seen = any(marker in sql for sql in sql_texts)
             error = str(run.get("error") or "")
-            facts = {
+            observation = Observation(
+                channel="sql_probe",
+                request={"url": action, "method": method, "values": values},
+                payload=payload,
+                marker_seen=marker_seen,
+                facts={
                     "sql_probe": {
                         "executed": bool(queries),
                         "error": error,
                         "statements": sql_texts[:3],
                     }
-                }
-            observation = Observation(
-                channel="sql_probe",
-                    request={"url": action, "method": method, "values": values},
-                    payload=payload,
-                    marker_seen=marker_seen,
-                    facts=facts,
-                )
-            outcome = sink_class.accept(observation, context)
+                },
+            )
+            outcome = sink_class.accept(observation, "")
             last_outcome = outcome
             attempts.append(
                 {
-                    "shape": shape,
                     "payload": payload,
                     "fields": sorted(values),
                     "status": (run.get("http") or {}).get("status"),
@@ -348,8 +413,15 @@ async def run_request_prover(
             )
             outcome_level = outcome.level
             if outcome.confirmed:
-                chosen = {"shape": shape, "payload": payload, "reason": outcome.reason}
+                chosen = {"payload": payload, "reason": outcome.reason}
                 break
+            feedback = "\n".join(
+                [
+                    "THE LAST VALUE DID NOT REACH AN EXECUTED STATEMENT.",
+                    f"executed={bool(queries)} error={error[:200]}",
+                    "statements\n" + "\n".join(sql_texts[:3]),
+                ]
+            )
     finally:
         with contextlib.suppress(ToolCallError):
             await kernel.call("probe_disarm", {"case_id": case_id})
@@ -359,8 +431,8 @@ async def run_request_prover(
     # needs both the probe diagnosis and a behavioural differential, so it is only
     # accepted after the diagnosis gate, never on its own.
     blind: dict[str, Any] | None = None
-    if hasattr(sink_class, "blind_pairs"):
-        pairs = sink_class.blind_pairs(context, tag)
+    if blind_pairs:
+        pairs = blind_pairs
         blind_result = await blind_check(
             kernel,
             case_id=case_id,
@@ -388,7 +460,7 @@ async def run_request_prover(
                 marker_seen=True,
                 facts={"blind": blind},
             )
-            outcome = sink_class.accept(observation, context)
+            outcome = sink_class.accept(observation, "")
             last_outcome = outcome
             outcome_level = outcome.level
             if chosen is None:
@@ -399,7 +471,7 @@ async def run_request_prover(
                 }
             attempts.append(
                 {
-                    "shape": chosen["shape"],
+                    "shape": chosen.get("shape") or f"blind:{blind_result.kind}",
                     "payload": true_payload,
                     "level": outcome.level,
                     "blind": blind_result.detail,
@@ -417,9 +489,9 @@ async def run_request_prover(
     notes["attempts"] = attempts
     if chosen:
         notes["payload"] = chosen["payload"]
-        notes["payload_shape"] = chosen["shape"]
+        notes["payload_shape"] = "model"
         notes["payload_constraints"] = {
-            "context_kind": context,
+            "context_kind": "",
             "payload": chosen["payload"],
             "parameter": param,
             "watch_line": probe_line,

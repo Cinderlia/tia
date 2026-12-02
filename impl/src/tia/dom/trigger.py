@@ -391,25 +391,6 @@ def _column_value(column: str, *, payload: str, tag: str, column_type: str = "")
     return payload
 
 
-def _payload_candidates(
-    payload_base: str,
-    tag: str,
-    context_kind: str,
-    limit: int,
-    *,
-    sink_class: Any = None,
-    site: dict[str, Any] | None = None,
-) -> list[tuple[str, str]]:
-    """Ordered payload candidates, seeded by the sink class for this kind."""
-    if sink_class is None:
-        sink_class = sink_class_for(str((site or {}).get("kind") or "Xss"))
-    candidates: list[tuple[str, str]] = sink_class.seed(
-        site or {}, context_kind, tag, payload_base=payload_base
-    )
-    return candidates[:limit]
-
-
-
 _LITERAL_EQ_RE = re.compile(
     r"(?:where|and|or)\s+`?(\w+)`?\s*=\s*'([^']{1,40})'", re.IGNORECASE
 )
@@ -1560,7 +1541,7 @@ async def _run_trigger(
     # P4 Craft payload candidates from the sink context and write them --------
     tag = _tag()
     sink_class = sink_class_for(str(slice_doc.get("kind") or "Xss"))
-    context_hint = sink_class.context(sink, str(sink.get("code") or ""))
+    context_hint = ""
     channel = sink_class.observation_channel()
     if shape_hint:
         notes["rollback_shape"] = shape_hint
