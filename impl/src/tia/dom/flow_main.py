@@ -431,6 +431,7 @@ async def run_flow_queue(
             store.archive_flow(str(flow["flow_id"]), "failed", "ERROR", notes={"error": str(exc)})
             continue
         store.set_flow_probe(str(flow["flow_id"]), probe.to_dict())
+        read_url = str((probe.notes or {}).get("read_url") or base_url)
         store.archive_slice(
             str(flow["target_slice_id"]), trigger.verdict, case_id=trigger.case_id
         )
