@@ -16,8 +16,8 @@ from tia.dom.trigger import normalize_slice, run_trigger
 from tia.inf.runtime import get_runtime
 from tia.orch.kernel import ToolClient
 from tia.orch.learning import hints_for
-from tia.orch.pairing import Reader, resolve_entry
-from tia.orch.slicing import score_slice
+from tia.orch.pairing import Reader
+from tia.orch.slicing import slice_digest
 from tia.schemas.objects import CaseOutcome
 
 
@@ -309,21 +309,15 @@ def seed_queue(
     """
     usable = [raw for raw in slices if _sink_file(raw)]
     ids = queue_store.seed_slices(run_id, usable, order_mode=order_mode)
-    history = queue_store.verdict_history()
     for index, (slice_id_, raw) in enumerate(zip(ids, usable, strict=False)):
         existing = queue_store.get_slice(slice_id_)
-        if existing is not None and str(existing.get("scored_by") or ""):
+        if existing is not None and str(existing.get("scored_by") or "") not in {"", "seed"}:
             # Re-seeding must never wipe a score the main agent already gave.
             continue
-        entry = resolve_entry(raw, index)
-        scored = score_slice(
-            raw,
-            paired=False,
-            history=history.get(f"{entry.file}:{entry.line}", []),
-            order_mode=order_mode,
-            learning=hints_for(queue_store, raw),
+        # Debug path only: the caller fixed the order, so the score encodes it.
+        queue_store.set_slice_score(
+            slice_id_, 1000 - index, ["manual order"], slice_digest(raw), scored_by="manual"
         )
-        queue_store.set_slice_score(slice_id_, scored.score, scored.reasons, scored.digest)
     return [str(item) for item in ids]
 
 

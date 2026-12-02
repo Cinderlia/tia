@@ -85,18 +85,13 @@ def test_preferred_payload_shape_respects_context() -> None:
     assert preferred_payload_shape({}, "html_text") is None
 
 
-def test_seed_queue_uses_cross_family_prior(tmp_path: Path) -> None:
+def test_learning_hint_reaches_the_scoring_prompt(tmp_path: Path) -> None:
+    """Learning data is context for the model, not a local score any more."""
     store = Store(tmp_path / "t.db")
     record_case(store, DIRECT, "EXECUTED", {"attempts": [{"shape": "tag", "executable": True}]})
     record_case(store, DIRECT, "EXECUTED", {"attempts": [{"shape": "tag", "executable": True}]})
 
-    from tia.dom.main import seed_queue
+    delta, reasons = score_delta(hints_for(store, SECOND))
 
-    seed_queue(store, "run-a", [DIRECT], order_mode="direct")
-    ids = seed_queue(store, "run-b", [SECOND], order_mode="second")
-    rows = store.list_slice_rows(run_id="run-b", limit=10)
-    assert ids and rows
-    row = rows[0]
-    reasons = row["reasons"]
-    text = reasons if isinstance(reasons, str) else " ".join(reasons)
-    assert "cross-family prior" in text
+    assert delta == 10
+    assert "cross-family prior" in " ".join(reasons)

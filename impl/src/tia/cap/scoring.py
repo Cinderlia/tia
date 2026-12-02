@@ -151,9 +151,10 @@ async def score_records(
 ) -> dict[str, dict[str, Any]]:
     """Ask the model for a score per record; validated, clamped, cached.
 
-    ``records`` entries carry ``id``, ``prompt`` (the payload shown to the model)
-    and ``fallback`` (local prior used when the model is silent). Returns a map
-    ``id -> {score, band, reason, source}``; missing ids fall back locally.
+    ``records`` entries carry ``id`` and ``prompt`` (the payload shown to the
+    model). A record without a ``fallback`` stays missing when the model is
+    silent, so the caller can retry it instead of freezing a local guess.
+    Returns a map ``id -> {score, band, reason, source}``.
     """
     results: dict[str, dict[str, Any]] = {}
     pending: list[dict[str, Any]] = []
@@ -200,7 +201,9 @@ async def score_records(
             record_id = str(record.get("id") or "")
             value = by_id.get(record_id)
             if value is None:
-                fallback = record.get("fallback") or {}
+                fallback = record.get("fallback")
+                if not isinstance(fallback, dict):
+                    continue
                 score = clamp_score(fallback.get("score")) or 0
                 value = {
                     "score": score,

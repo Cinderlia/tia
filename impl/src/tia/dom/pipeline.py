@@ -33,7 +33,6 @@ from tia.cap.scoring import (
 from tia.dom.direct import run_direct
 from tia.dom.inject import run_inject
 from tia.dom.lanes import publish_pairing, start_workers
-from tia.dom.main import seed_queue
 from tia.dom.pairing_agent import PairingConfig, build_pairing_queue, respond
 from tia.dom.rollback import classify_direct, classify_trigger, escalate
 from tia.dom.trigger import normalize_slice, run_trigger
@@ -43,7 +42,7 @@ from tia.inf.reports import RunReports
 from tia.inf.runtime import get_runtime
 from tia.orch.kernel import ToolCallError, ToolClient
 from tia.orch.learning import hints_for
-from tia.orch.slicing import score_slice, slice_digest
+from tia.orch.slicing import slice_digest
 from tia.schemas.envelope import ToolError
 from tia.schemas.objects import CaseOutcome
 from tia.sinks.registry import sink_class_for
@@ -86,7 +85,7 @@ def _settle_slice(
 
 
 def _default_scorer() -> Any | None:
-    """The LLM that turns slice facts into a prior; disabled with TIA_SLICE_SCORING=0."""
+    """The LLM that scores slices before they enter the queue; off with TIA_SLICE_SCORING=0."""
     if os.environ.get("TIA_SLICE_SCORING", "1").strip().lower() in {"0", "off", "false", "no"}:
         return None
     try:
@@ -107,135 +106,166 @@ def _already_ran(history: list[str]) -> bool:
     return any(verdict in {"EXECUTED", "EXECUTABLE"} for verdict in history)
 
 
-async def _score_seeded_slices(
-    store: Any, run_id: str, *, scorer: Any | None = None, limit: int = 25
-) -> int:
-    """Score one batch of pending, unscored slices.
+def _slice_kind(raw: dict[str, Any]) -> str:
+    """The vulnerability family a slice belongs to, for batch composition."""
+    sink = raw.get("kind") or raw.get("sinkClass") or ""
+    if sink:
+        return str(sink)
+    return str(slice_digest(raw).get("kind") or "unknown")
 
-    Scoring is a producer too: the consumers lease whatever is already in the
-    queue and this loop keeps feeding scores for the rest. A site that already
-    executed is pinned at 100 without a model call; the model never sees those,
-    so it cannot overrule a fact.
+
+def _take_one_per_kind(
+    pending: list[tuple[dict[str, Any], str]], *, limit: int = 25
+) -> tuple[list[tuple[dict[str, Any], str]], list[tuple[dict[str, Any], str]]]:
+    """Take one slice per kind (in input order), leaving the rest for later.
+
+    Scoring a batch with every kind represented keeps the model's scores on one
+    common baseline instead of comparing an XSS slice with a SQL slice in
+    separate calls.
     """
-    if scorer is None:
-        return 0
-    if hasattr(store, "list_unscored_slices"):
-        rows = store.list_unscored_slices(run_id, limit=max(1, limit))
-    else:
-        rows = [
-            row
-            for row in store.list_slice_rows(run_id=run_id, limit=max(limit * 4, 100))
-            if row.get("status") == "pending" and not row.get("scored_by")
-        ][: max(1, limit)]
-    if not rows:
-        return 0
+    batch: list[tuple[dict[str, Any], str]] = []
+    rest: list[tuple[dict[str, Any], str]] = []
+    seen: set[str] = set()
+    for item in pending:
+        kind = _slice_kind(item[0])
+        if kind in seen or len(batch) >= limit:
+            rest.append(item)
+            continue
+        seen.add(kind)
+        batch.append(item)
+    return batch, rest
+
+
+async def _produce_batch(
+    store: Any,
+    run_id: str,
+    batch: list[tuple[dict[str, Any], str]],
+    *,
+    scorer: Any,
+) -> tuple[int, list[tuple[dict[str, Any], str]]]:
+    """Score one batch and enqueue only the slices the model actually scored."""
     history = store.verdict_history()
     records: list[dict[str, Any]] = []
     digests: dict[str, dict[str, Any]] = {}
-    for row in rows:
-        raw = dict(row.get("slice") or {})
-        slice_id = str(row.get("id") or "")
+    enqueued = 0
+    for index, (raw, order_mode) in enumerate(batch):
         digest = slice_digest(raw)
         past = _history_for(history, raw)
         if _already_ran(past):
-            store.set_slice_score(
-                slice_id,
-                CONFIRMED_SCORE,
-                ["100 confirmed: this site already executed in an earlier run"],
-                digest,
+            store.enqueue_slice(
+                run_id,
+                raw,
+                order_mode=order_mode,
+                score=CONFIRMED_SCORE,
+                reasons=["100 confirmed: this site already executed in an earlier run"],
+                digest=digest,
                 scored_by="history",
             )
+            enqueued += 1
             continue
-        prior = score_slice(
-            raw,
-            history=past,
-            order_mode=str(row.get("order_mode") or "second"),
-            learning=hints_for(store, raw),
-        )
+        slice_id = f"pending-{index}-{digest['sink']['file'].replace('/', '_')}-{digest['sink']['line']}"
         records.append(
             {
                 "id": slice_id,
+                "raw": raw,
+                "order_mode": order_mode,
                 "prompt": {
                     "slice_id": slice_id,
-                    "order_mode": row.get("order_mode"),
+                    "order_mode": order_mode,
                     "kind": digest["kind"],
                     "slice": compact(raw),
                     "history": past,
                     "learning": hints_for(store, raw),
-                    "local_prior": {"score": prior.score, "reasons": prior.reasons[:8]},
                 },
-                "fallback": {"score": prior.score, "reason": "model silent; local prior kept"},
             }
         )
         digests[slice_id] = digest
     if not records:
-        return 0
+        return enqueued, []
     results = await score_records(scorer, records)
+    retry: list[tuple[dict[str, Any], str]] = []
     for record in records:
         slice_id = str(record["id"])
-        digest_value = digests.get(slice_id)
-        if digest_value is None:
-            continue
         value = results.get(slice_id)
-        if value is not None:
-            store.set_slice_score(
-                slice_id,
-                int(value["score"]),
-                [f"{value['score']} ({value['band']}): {value['reason']}"],
-                digest_value,
-                scored_by="llm",
-            )
+        if value is None:
+            retry.append((record["raw"], record["order_mode"]))
             continue
-        fallback = record.get("fallback") or {}
-        store.set_slice_score(
-            slice_id,
-            int(fallback.get("score") or 0),
-            [f"{fallback.get('score')} (local prior): {fallback.get('reason')}"],
-            digest_value,
-            scored_by="local",
+        store.enqueue_slice(
+            run_id,
+            record["raw"],
+            order_mode=str(record["order_mode"]),
+            score=int(value["score"]),
+            reasons=[f"{value['score']} ({value['band']}): {value['reason']}"],
+            digest=digests[slice_id],
+            scored_by="llm",
         )
-    return len(records)
+        enqueued += 1
+    return enqueued, retry
 
 
-async def _score_loop(
+async def _produce_loop(
     store: Any,
     run_id: str,
+    sources: list[tuple[dict[str, Any], str]],
+    *,
     scorer: Any | None,
     stop: asyncio.Event,
-    *,
-    batch: int = 25,
+    deadline: float,
     window: int = 25,
-) -> None:
-    """Keep just enough scored slices ahead of the consumers.
+    done: asyncio.Event | None = None,
+) -> int:
+    """Score batches ahead of the consumers and enqueue only finished slices.
 
-    Scoring used to sprint through the whole queue before consumers got a turn,
-    competing with them for the same model. It now holds a bounded look-ahead:
-    it scores only while fewer than ``window`` pending slices carry a model
-    score and pauses while the consumers drain that head.
+    The queue starts empty. Each batch (one slice per kind) is scored first and
+    only then enqueued, so a consumer never leases an unscored row.
     """
+    pending = list(sources)
+    attempts: dict[int, int] = {}
+    enqueued = 0
     if scorer is None:
-        return
-    window = max(batch, window)
-    while not stop.is_set():
+        if done is not None:
+            done.set()
+        return 0
+    while pending and not stop.is_set() and time.monotonic() < deadline:
+        # Backpressure: keep the ready queue bounded.
+        while store.count_pending(run_id) >= window and not stop.is_set():
+            if time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(0.5)
+        if stop.is_set() or time.monotonic() >= deadline:
+            break
+        batch, pending = _take_one_per_kind(pending)
+        if not batch:
+            break
         try:
-            scored_ahead, unscored = store.count_pending_scores(run_id)
-        except Exception:  # noqa: BLE001 - scoring never breaks the campaign
-            scored_ahead, unscored = 0, 0
-        if unscored <= 0:
-            await asyncio.sleep(0.5)
+            count, retry = await _produce_batch(store, run_id, batch, scorer=scorer)
+        except Exception as exc:  # noqa: BLE001 - production retries, never feeds a guess
+            print(f"[score] batch failed: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+            count, retry = 0, list(batch)
+        enqueued += count
+        if count:
+            print(f"[score] enqueued {count} ({enqueued} total)", file=sys.stderr, flush=True)
+        if not retry:
             continue
-        room = window - scored_ahead
-        if room <= 0:
-            await asyncio.sleep(0.5)
-            continue
-        try:
-            scored = await _score_seeded_slices(
-                store, run_id, scorer=scorer, limit=min(batch, room)
-            )
-        except Exception:  # noqa: BLE001 - scoring never breaks the campaign
-            scored = 0
-        if scored == 0:
-            await asyncio.sleep(0.5)
+        keep: list[tuple[dict[str, Any], str]] = []
+        for raw, order_mode in retry:
+            key = id(raw)
+            tries = attempts.get(key, 0) + 1
+            attempts[key] = tries
+            if tries < 3:
+                keep.append((raw, order_mode))
+            else:
+                print(
+                    f"[score] drop {raw.get('sinkFile')}:{raw.get('sinkLine')} "
+                    "(model returned no score three times)",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        pending = keep + pending
+        await asyncio.sleep(0.5)
+    if done is not None:
+        done.set()
+    return enqueued
 
 
 async def _score_pairing_candidates(
@@ -755,6 +785,7 @@ async def _consume_rounds(
     once: bool = False,
     pool: _BorrowPool | None = None,
     borrowed: bool = False,
+    producer_done: asyncio.Event | None = None,
 ) -> None:
     """Consume the slice queues until the budget or the slices run out."""
 
@@ -772,6 +803,12 @@ async def _consume_rounds(
         # goes to direct/prover, a second-order slice goes to trigger+pairing.
         leased = store.next_slice(run_id=trigger_run_id)
         if leased is None:
+            if once:
+                return
+            if producer_done is not None and not producer_done.is_set():
+                # The producer is still scoring ahead; an empty queue is not the end.
+                await asyncio.sleep(0.5)
+                continue
             result.stop_reason = "EXHAUSTED" if result.rounds else "NO_TRIGGER_SLICE"
             break
         try:
@@ -926,11 +963,27 @@ async def run_pipeline(
         raise ValueError(f"unknown mode: {mode!r} (expected one of {MODES})")
     result = PipelineResult()
     reports = RunReports(store, trigger_run_id)
+    sources: list[tuple[dict[str, Any], str]] = []
     if mode != "direct":
-        seed_queue(store, trigger_run_id, trigger_slices, order_mode="second")
+        sources.extend((raw, "second") for raw in trigger_slices)
     if mode != "second" and direct_slices:
-        seed_queue(store, trigger_run_id, direct_slices, order_mode="direct")
+        sources.extend((raw, "direct") for raw in direct_slices)
     scorer = scorer if scorer is not None else _default_scorer()
+    # The queue starts empty; the producer enqueues a batch only after scoring it.
+    producer_done = asyncio.Event()
+    if scorer is None:
+        # No model: enqueue the input order as a debug queue, not a scored one.
+        for index, (raw, order_mode) in enumerate(sources):
+            store.enqueue_slice(
+                trigger_run_id,
+                raw,
+                order_mode=order_mode,
+                score=1000 - index,
+                reasons=["no model; input order"],
+                digest=slice_digest(raw),
+                scored_by="manual",
+            )
+        producer_done.set()
     deadline = time.monotonic() + max(timeout_sec, 0.0)
     reader = _reader()
     published: dict[str, str] = {}
@@ -955,6 +1008,7 @@ async def run_pipeline(
             reader=reader,
             scorer=scorer,
             pool=pool,
+            producer_done=producer_done,
             once=True,
         )
 
@@ -1008,6 +1062,7 @@ async def run_pipeline(
                 reader=reader,
                 scorer=scorer,
                 pool=pool,
+                producer_done=producer_done,
             )
         )
         for _ in range(worker_count)
@@ -1016,12 +1071,15 @@ async def run_pipeline(
     pool_task = asyncio.create_task(pool.run(pool_stop))
     score_stop = asyncio.Event()
     score_task = asyncio.create_task(
-        _score_loop(
+        _produce_loop(
             store,
             trigger_run_id,
-            scorer,
-            score_stop,
+            sources,
+            scorer=scorer,
+            stop=score_stop,
+            deadline=deadline,
             window=max(25, 8 * max(1, trigger_workers)),
+            done=producer_done,
         )
     )
     for outcome in await asyncio.gather(*consumers, return_exceptions=True):

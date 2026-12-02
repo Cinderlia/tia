@@ -271,8 +271,8 @@ def test_score_penalises_guards() -> None:
 def test_queue_orders_by_score_and_leases_choice(store: Store) -> None:
 
     ids = store.seed_slices("run-s", [SLICE_A, SLICE_B])
-    store.set_slice_score(ids[0], 20, ["low"], {"sink": "a"})
-    store.set_slice_score(ids[1], 80, ["high"], {"sink": "b"})
+    store.set_slice_score(ids[0], 20, ["low"], {"sink": "a"}, scored_by="llm")
+    store.set_slice_score(ids[1], 80, ["high"], {"sink": "b"}, scored_by="llm")
     candidates = store.peek_slices(limit=5, run_id="run-s")
     assert [row["slice_id"] for row in candidates] == [ids[1], ids[0]]
     leased = store.lease_slice(ids[0])

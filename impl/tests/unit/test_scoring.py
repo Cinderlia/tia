@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from tia.cap.scoring import CONFIRMED_SCORE, band_of, batches, score_records
-from tia.dom.pipeline import _score_loop, _score_seeded_slices
+from tia.dom.pipeline import _produce_loop, _take_one_per_kind
 
 
 class FakeModel:
@@ -129,108 +129,137 @@ def test_batches_respect_item_and_char_limits() -> None:
 
 
 @pytest.mark.asyncio
-async def test_score_is_clamped_and_missing_ids_fall_back() -> None:
+async def test_score_is_clamped_and_a_silent_model_leaves_the_id_out() -> None:
     model = FakeModel({"a": 140, "b": "not-a-number", "ghost": 50})
     records = [_record(1), _record(2), _record(3)]
     for record, key in zip(records, ["a", "b", "c"], strict=True):
         record["id"] = key
         record["prompt"]["slice_id"] = key
+        record.pop("fallback", None)
     results = await score_records(model, records)
     assert results["a"]["score"] == CONFIRMED_SCORE
-    assert results["b"]["source"] == "local_prior"
-    assert results["b"]["score"] == 40
-    assert results["c"]["source"] == "local_prior"
+    # No local fallback: an id the model never scored stays missing.
+    assert "b" not in results
+    assert "c" not in results
     assert "ghost" not in results
 
 
+class FakeProducerStore:
+    """The slice queue as the producer sees it: enqueue is the only write."""
+
+    def __init__(self) -> None:
+        self.rows: list[dict[str, Any]] = []
+        self.history: dict[str, list[str]] = {}
+
+    def verdict_history(self) -> dict[str, list[str]]:
+        return dict(self.history)
+
+    def learning_rows(self, key: str) -> list[dict[str, Any]]:
+        return []
+
+    def count_pending(self, run_id: str) -> int:
+        return len(self.rows)
+
+    def enqueue_slice(
+        self,
+        run_id: str,
+        raw: dict[str, Any],
+        *,
+        order_mode: str,
+        score: int,
+        reasons: list[str],
+        digest: dict[str, Any],
+        scored_by: str = "llm",
+    ) -> str:
+        slice_id = f"enq-{len(self.rows)}"
+        self.rows.append(
+            {
+                "id": slice_id,
+                "slice": raw,
+                "order_mode": order_mode,
+                "score": score,
+                "reasons": reasons,
+                "scored_by": scored_by,
+                "status": "pending",
+            }
+        )
+        return slice_id
+
+
+def _source(kind: str, line: int) -> tuple[dict[str, Any], str]:
+    raw = _raw(line=line)
+    raw["kind"] = kind
+    return raw, "second"
+
+
 @pytest.mark.asyncio
-async def test_confirmed_site_is_pinned_without_a_model_call() -> None:
-    store = FakeStore(
-        [{"id": "s1", "slice": _raw("vulnerabilities/stored_xss/home.php", 61), "status": "pending", "order_mode": "second"}],
-        {"vulnerabilities/stored_xss/home.php:61": ["EXECUTABLE"]},
-    )
+async def test_a_confirmed_site_is_enqueued_without_a_model_call() -> None:
+    store = FakeProducerStore()
+    store.history["a.php:1"] = ["EXECUTABLE"]
     model = FakeModel()
-    scored = await _score_seeded_slices(store, "run-1", scorer=model)
-    assert scored == 0
+
+    enqueued = await _produce_loop(
+        store,
+        "run-1",
+        [_source("Xss", 1)],
+        scorer=model,
+        stop=asyncio.Event(),
+        deadline=float("inf"),
+    )
+
+    assert enqueued == 1
     assert model.calls == 0
-    assert store.scores["s1"][0] == CONFIRMED_SCORE
+    assert store.rows[0]["score"] == CONFIRMED_SCORE
+    assert store.rows[0]["scored_by"] == "history"
 
 
 @pytest.mark.asyncio
-async def test_pending_slice_takes_the_model_score() -> None:
-    store = FakeStore(
-        [{"id": "s1", "slice": _raw(), "status": "pending", "order_mode": "second"}],
+async def test_an_unscored_slice_never_enters_the_queue() -> None:
+    store = FakeProducerStore()
+    model = FakeModel()  # returns no scores at all
+
+    enqueued = await _produce_loop(
+        store,
+        "run-1",
+        [_source("Xss", 1)],
+        scorer=model,
+        stop=asyncio.Event(),
+        deadline=float("inf"),
     )
-    model = FakeModel({"s1": 77})
-    scored = await _score_seeded_slices(store, "run-1", scorer=model)
-    assert scored == 1
-    assert model.calls == 1
-    assert store.scores["s1"][0] == 77
-    assert "77 (likely)" in store.scores["s1"][1][0]
+
+    assert enqueued == 0
+    assert store.rows == []
+    assert model.calls == 3  # retried, then dropped
 
 
 @pytest.mark.asyncio
-async def test_scoring_is_a_producer_not_a_prepass() -> None:
-    rows = [
-        {
-            "id": f"s{index}",
-            "slice": _raw(line=index + 1),
-            "status": "pending",
-            "order_mode": "second",
-            "scored_by": "",
-            "score": 50,
-        }
-        for index in range(3)
-    ]
-    store = FakeStore(rows)
-    model = FakeModel({"s0": 70, "s1": 60, "s2": 50})
-    first = await _score_seeded_slices(store, "run-1", scorer=model, limit=1)
-    assert first == 1
-    assert len(store.scores) == 1
-    # unscored slices are still pending, so a consumer can lease them meanwhile
-    assert all(row["status"] == "pending" for row in rows)
-    second = await _score_seeded_slices(store, "run-1", scorer=model, limit=1)
-    assert second == 1
-    assert len(store.scores) == 2
+async def test_a_scored_slice_is_enqueued_with_the_model_score() -> None:
+    store = FakeProducerStore()
+    model = FakeModel({"pending-0-a.php-1": 77})
 
-
-async def test_scoring_loop_stops_at_its_lookahead_window() -> None:
-    rows = [
-        {
-            "id": f"s{index}",
-            "slice": _raw(line=index + 1),
-            "status": "pending",
-            "order_mode": "second",
-            "scored_by": "",
-            "score": 50,
-        }
-        for index in range(8)
-    ]
-    store = FakeQueueStore(rows)
-    model = FakeModel({f"s{index}": 70 for index in range(8)})
-    stop = asyncio.Event()
-    task = asyncio.create_task(
-        _score_loop(store, "run-1", model, stop, batch=2, window=2)
+    enqueued = await _produce_loop(
+        store,
+        "run-1",
+        [_source("Xss", 1)],
+        scorer=model,
+        stop=asyncio.Event(),
+        deadline=float("inf"),
     )
-    await asyncio.sleep(0.15)
-    stop.set()
-    await asyncio.wait_for(task, timeout=2)
-    # One batch fills the window; the loop must not sprint through the queue.
-    assert model.calls == 1
-    assert len(store.scores) == 2
-    scored, unscored = store.count_pending_scores("run-1")
-    assert (scored, unscored) == (2, 6)
 
-    # A consumer drains the head, which opens room for exactly one more batch.
-    for row in rows[:2]:
-        row["status"] = "executed"
-    stop = asyncio.Event()
-    task = asyncio.create_task(
-        _score_loop(store, "run-1", model, stop, batch=2, window=2)
-    )
-    await asyncio.sleep(0.15)
-    stop.set()
-    await asyncio.wait_for(task, timeout=2)
-    assert model.calls == 2
-    assert len(store.scores) == 4
+    assert enqueued == 1
+    assert store.rows[0]["score"] == 77
+    assert store.rows[0]["scored_by"] == "llm"
 
+
+def test_a_batch_takes_one_slice_per_kind() -> None:
+    pending = [
+        _source("Xss", 1),
+        _source("SqlInjection", 2),
+        _source("Xss", 3),
+        _source("SqlRead", 4),
+    ]
+
+    batch, rest = _take_one_per_kind(pending)
+
+    assert [raw["sinkLine"] for raw, _ in batch] == [1, 2, 4]
+    assert [raw["sinkLine"] for raw, _ in rest] == [3]

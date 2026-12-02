@@ -1050,7 +1050,12 @@ class Store:
     # -- slice queue -------------------------------------------------------
 
     def seed_slices(
-        self, run_id: str, slices: list[dict[str, Any]], *, order_mode: str = "second"
+        self,
+        run_id: str,
+        slices: list[dict[str, Any]],
+        *,
+        order_mode: str = "second",
+        scored_by: str = "seed",
     ) -> list[str]:
         """Insert slices, de-duplicating on (sink_file, sink_line, order_mode).
 
@@ -1087,8 +1092,8 @@ class Store:
                 duplicate_of = str(canonical["id"]) if canonical is not None else None
                 conn.execute(
                     "INSERT INTO slice (id, run_id, kind, sink_file, sink_line, slice_json,"
-                    " order_mode, identity, duplicate_of, created_at, updated_at)"
-                    " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    " order_mode, identity, duplicate_of, scored_by, created_at, updated_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         slice_id,
                         run_id,
@@ -1099,6 +1104,7 @@ class Store:
                         order_mode,
                         identity,
                         duplicate_of,
+                        scored_by,
                         ts,
                         ts,
                     ),
@@ -1114,7 +1120,7 @@ class Store:
     ) -> dict[str, Any] | None:
         """Lease the next pending slice; running slices older than the TTL return to pending."""
         self.requeue_expired(ttl_minutes)
-        sql = "SELECT id FROM slice WHERE status='pending'"
+        sql = "SELECT id FROM slice WHERE status='pending' AND scored_by!=''"
         args: list[Any] = []
         if run_id:
             sql += " AND run_id=?"
@@ -1666,7 +1672,7 @@ class Store:
         return loaded
 
     def list_unscored_slices(self, run_id: str, *, limit: int = 25) -> list[dict[str, Any]]:
-        """Pending slices that still carry only their local prior score."""
+        """Pending slices the model has not scored yet."""
         sql = (
             "SELECT * FROM slice WHERE run_id=? AND status='pending' AND scored_by=''"
             " ORDER BY score DESC, created_at LIMIT ?"
@@ -1727,6 +1733,7 @@ class Store:
         score: int = 0,
         reasons: list[str] | None = None,
         digest: dict[str, Any] | None = None,
+        scored_by: str = "",
     ) -> str | None:
         """Insert one static site; de-duplicates on (file, line, role) inside a run.
 
@@ -1752,8 +1759,8 @@ class Store:
                 return str(exists["id"])
             conn.execute(
                 "INSERT INTO slice (id, run_id, kind, sink_file, sink_line, slice_json, order_mode,"
-                " identity, role, chain, score, reasons, digest, created_at, updated_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " identity, role, chain, score, reasons, digest, scored_by, created_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     slice_id,
                     run_id,
@@ -1768,11 +1775,34 @@ class Store:
                     score,
                     json.dumps(reasons or [], ensure_ascii=False),
                     json.dumps(digest or {}, ensure_ascii=False),
+                    scored_by,
                     ts,
                     ts,
                 ),
             )
         return slice_id
+
+    def enqueue_slice(
+        self,
+        run_id: str,
+        raw: dict[str, Any],
+        *,
+        order_mode: str,
+        score: int,
+        reasons: list[str],
+        digest: dict[str, Any],
+        scored_by: str = "llm",
+    ) -> str | None:
+        """Insert a finished (already scored) slice; this is enqueueing, not seeding.
+
+        A row only appears in the queue once the producer scored it, so the
+        consumer never sees an unscored item.
+        """
+        ids = self.seed_slices(run_id, [raw], order_mode=order_mode)
+        if not ids:
+            return None
+        self.set_slice_score(ids[0], score, reasons, digest, scored_by=scored_by)
+        return ids[0]
 
     def seed_flows(self, run_id: str, flows: list[dict[str, Any]]) -> int:
         ts = now_iso()

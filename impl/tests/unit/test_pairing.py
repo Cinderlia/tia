@@ -174,7 +174,9 @@ async def test_run_queue_switches_to_paired_slice(
         pair["pair_id"] = "pair-switch"
     store.replace_pairs("run-s", pairs)
     for slice_id in ids:
-        store.set_slice_score(slice_id, 90 if slice_id == ids[0] else 50, [], {})
+        store.set_slice_score(
+            slice_id, 90 if slice_id == ids[0] else 50, [], {}, scored_by="llm"
+        )
     result = await main_module.run_queue(store, base_url="http://127.0.0.1/xvwa/", run_id="run-s", limit=3)
     verdicts = [item.verdict for item in result.outcomes]
     assert verdicts[0] == "WRITE_NOT_REACHED"

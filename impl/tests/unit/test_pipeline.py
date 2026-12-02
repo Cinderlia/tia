@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +12,29 @@ from tia.dom import pipeline as pipeline_mod
 from tia.dom.pipeline import run_pipeline
 from tia.inf.store import Store
 from tia.orch.kernel import ToolCallError
+
+
+class _StubScorer:
+    """Scores every candidate so the producer has something to enqueue."""
+
+    async def complete_json(self, system: str, user: str) -> dict[str, Any]:
+        payload = json.loads(user)
+        return {
+            "scores": [
+                {
+                    "slice_id": candidate.get("slice_id"),
+                    "score": 80,
+                    "band": "likely",
+                    "reason": "stub",
+                }
+                for candidate in payload.get("candidates", [])
+            ]
+        }
+
+
+@pytest.fixture(autouse=True)
+def _stub_scorer(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pipeline_mod, "_default_scorer", lambda: _StubScorer())
 
 
 class _Result:

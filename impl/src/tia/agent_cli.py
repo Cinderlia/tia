@@ -578,41 +578,45 @@ def _run_direct(args: argparse.Namespace) -> int:
 
 
 def _run_score_slices(args: argparse.Namespace) -> int:
-    """Debug backdoor: run only the main agent's rubric over every slice."""
+    """Debug backdoor: run only the main agent's rubric over every slice.
+
+    Uses the same producer as a real run: score a batch first, enqueue it after,
+    and keep the queue sorted by score.
+    """
     import time as _time
 
-    from tia.dom.main import seed_queue
-    from tia.dom.pipeline import _default_scorer, _score_seeded_slices
+    from tia.dom.pipeline import _default_scorer, _produce_loop
 
     _configure(args, "main")
     store = get_runtime().store
     run_id = args.run_id or f"score-{int(_time.time())}"
-    total = 0
+    scorer = _default_scorer()
+    if scorer is None:
+        print("error: no model profile; nothing scored", file=sys.stderr)
+        return 2
+
     families = ["second", "direct"] if args.family == "all" else [args.family]
     for family in families:
         slices = _load_slices(args.slices, family=family)
         if not slices:
             continue
         order_mode = "direct" if family == "direct" else "second"
-        seeded = seed_queue(store, run_id, slices, order_mode=order_mode)
-        scorer = _default_scorer()
-        if scorer is None:
-            print("error: no model profile; nothing scored", file=sys.stderr)
-            return 2
+        sources = [(raw, order_mode) for raw in slices]
+        print(f"[score] {family}: {len(sources)} slices", file=sys.stderr, flush=True)
 
-        async def run(current_family: str = family, current_scorer: Any = scorer) -> None:
-            nonlocal total
-            while True:
-                scored = await _score_seeded_slices(
-                    store, run_id, scorer=current_scorer, limit=25
-                )
-                if scored == 0:
-                    break
-                total += scored
-                print(f"[score] {current_family}: {total} scored", file=sys.stderr, flush=True)
+        async def run(batch: list[tuple[dict[str, Any], str]] = sources) -> int:
+            stop = asyncio.Event()
+            return await _produce_loop(
+                store,
+                run_id,
+                batch,
+                scorer=scorer,
+                stop=stop,
+                deadline=float("inf"),
+                window=10**9,
+            )
 
-        print(f"[score] {family}: {len(seeded)} slices", file=sys.stderr)
-        asyncio.run(run())
+        print(f"[score] {family}: {asyncio.run(run())} enqueued", file=sys.stderr, flush=True)
 
     rows = store.list_slice_rows(run_id=run_id, limit=5000)
     rows.sort(key=lambda row: (-int(row.get("score") or 0), str(row.get("created_at") or "")))

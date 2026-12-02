@@ -33,7 +33,7 @@ from tia.orch.identity import direct_identity, identity_of
 from tia.orch.kernel import LocalToolClient, ToolClient
 from tia.orch.learning import hints_for
 from tia.orch.pairing import Reader, resolve_entry
-from tia.orch.slicing import score_slice, slice_digest
+from tia.orch.slicing import slice_digest
 from tia.schemas.objects import CaseOutcome
 from tia.sinks.registry import sink_class_for
 
@@ -163,24 +163,11 @@ def _score_sites(
         identity = (
             direct_identity(raw) if site_family == "direct" else identity_of(raw, site_family)
         )
-        history = store.verdict_history().get(
-            f"{raw.get('sinkFile') or ''}:{raw.get('sinkLine') or 0}", []
-        )
-        if manual:
-            score_value = 1000 - index
-            reasons = ["manual order"]
-            digest = slice_digest(raw)
-        else:
-            scored = score_slice(
-                raw,
-                paired=role == READ,
-                history=history,
-                order_mode="direct" if site_family == "direct" else "second",
-                learning=hints_for(store, raw),
-            )
-            score_value = scored.score
-            reasons = scored.reasons
-            digest = scored.digest
+        # This queue is the debug path: the caller fixed the input order, so the
+        # score only encodes position. There is no local reachability prior.
+        score_value = 1000 - index
+        reasons = ["manual order"]
+        digest = slice_digest(raw)
         table, columns = _table_columns(raw, index, role, reader)
         site_id = store.insert_site(
             run_id,
@@ -192,6 +179,7 @@ def _score_sites(
             score=score_value,
             reasons=reasons,
             digest=digest,
+            scored_by="manual",
         )
         if site_id is None:
             continue
