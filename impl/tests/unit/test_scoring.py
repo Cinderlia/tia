@@ -8,8 +8,16 @@ from typing import Any
 
 import pytest
 
-from tia.cap.scoring import CONFIRMED_SCORE, band_of, batches, score_records
-from tia.dom.pipeline import _produce_loop, _take_one_per_kind
+from tia.cap.scoring import (
+    CONFIRMED_SCORE,
+    DIRECT_PROMPT,
+    SECOND_PROMPT,
+    band_of,
+    batches,
+    prompt_for,
+    score_records,
+)
+from tia.dom.pipeline import _produce_loop, _take_batch
 
 
 class FakeModel:
@@ -251,15 +259,33 @@ async def test_a_scored_slice_is_enqueued_with_the_model_score() -> None:
     assert store.rows[0]["scored_by"] == "llm"
 
 
-def test_a_batch_takes_one_slice_per_kind() -> None:
+def test_a_batch_cycles_the_kinds_and_fills_the_count_limit() -> None:
     pending = [
         _source("Xss", 1),
         _source("SqlInjection", 2),
         _source("Xss", 3),
         _source("SqlRead", 4),
+        _source("Xss", 5),
     ]
 
-    batch, rest = _take_one_per_kind(pending)
+    batch, rest = _take_batch(pending, limit=5)
 
-    assert [raw["sinkLine"] for raw, _ in batch] == [1, 2, 4]
-    assert [raw["sinkLine"] for raw, _ in rest] == [3]
+    assert [raw["sinkLine"] for raw, _ in batch] == [1, 2, 4, 3, 5]
+    assert rest == []
+
+
+def test_a_batch_stops_at_the_count_limit() -> None:
+    pending = [_source("Xss", index) for index in range(40)]
+
+    batch, rest = _take_batch(pending, limit=25)
+
+    assert len(batch) == 25
+    assert len(rest) == 15
+
+
+def test_the_order_mode_selects_the_evidence_list_only() -> None:
+    assert prompt_for({"order_mode": "second"}) is SECOND_PROMPT
+    assert prompt_for({"order_mode": "direct"}) is DIRECT_PROMPT
+    assert prompt_for({"order_mode": "second", "kind": "SqlRead"}) is SECOND_PROMPT
+    assert prompt_for({"order_mode": "direct", "kind": "Xss"}) is DIRECT_PROMPT
+    assert DIRECT_PROMPT != SECOND_PROMPT

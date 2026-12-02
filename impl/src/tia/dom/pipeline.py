@@ -114,25 +114,34 @@ def _slice_kind(raw: dict[str, Any]) -> str:
     return str(slice_digest(raw).get("kind") or "unknown")
 
 
-def _take_one_per_kind(
+def _take_batch(
     pending: list[tuple[dict[str, Any], str]], *, limit: int = 25
 ) -> tuple[list[tuple[dict[str, Any], str]], list[tuple[dict[str, Any], str]]]:
-    """Take one slice per kind (in input order), leaving the rest for later.
+    """Take a batch up to the count limit, cycling through the kinds.
 
-    Scoring a batch with every kind represented keeps the model's scores on one
-    common baseline instead of comparing an XSS slice with a SQL slice in
-    separate calls.
+    The count limit (and the character limit enforced by scoring.batches) decides
+    how many slices one batch holds. Walking the kinds round-robin is only the
+    in-batch selection preference: every kind gets represented early, so the
+    model compares them on one baseline, but a single kind still fills the batch
+    once the others run out.
     """
-    batch: list[tuple[dict[str, Any], str]] = []
-    rest: list[tuple[dict[str, Any], str]] = []
-    seen: set[str] = set()
+    groups: dict[str, list[tuple[dict[str, Any], str]]] = {}
     for item in pending:
-        kind = _slice_kind(item[0])
-        if kind in seen or len(batch) >= limit:
-            rest.append(item)
-            continue
-        seen.add(kind)
-        batch.append(item)
+        groups.setdefault(_slice_kind(item[0]), []).append(item)
+    batch: list[tuple[dict[str, Any], str]] = []
+    while len(batch) < limit:
+        took = False
+        for kind in list(groups):
+            if len(batch) >= limit:
+                break
+            items = groups[kind]
+            if items:
+                batch.append(items.pop(0))
+                took = True
+        if not took:
+            break
+    chosen = {id(raw) for raw, _ in batch}
+    rest = [item for item in pending if id(item[0]) not in chosen]
     return batch, rest
 
 
@@ -216,7 +225,7 @@ async def _produce_loop(
 ) -> int:
     """Score batches ahead of the consumers and enqueue only finished slices.
 
-    The queue starts empty. Each batch (one slice per kind) is scored first and
+    The queue starts empty. Each batch (the kinds cycling inside it) is scored first and
     only then enqueued, so a consumer never leases an unscored row.
     """
     pending = list(sources)
@@ -234,7 +243,7 @@ async def _produce_loop(
             await asyncio.sleep(0.5)
         if stop.is_set() or time.monotonic() >= deadline:
             break
-        batch, pending = _take_one_per_kind(pending)
+        batch, pending = _take_batch(pending)
         if not batch:
             break
         try:
