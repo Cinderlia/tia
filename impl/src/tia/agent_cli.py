@@ -152,6 +152,23 @@ def _parser() -> argparse.ArgumentParser:
     )
     browser_check.add_argument("--json", action="store_true")
 
+    score = sub.add_parser(
+        "score-slices",
+        help="Debug: score every slice with the main agent only",
+    )
+    score.add_argument("--slices", required=True)
+    score.add_argument(
+        "--family",
+        default="all",
+        choices=["all", "second", "direct"],
+        help="Which chain family to score (all = second + direct)",
+    )
+    score.add_argument("--run-id", default="")
+    score.add_argument("--store", default=None)
+    score.add_argument("--db-name", default=None)
+    score.add_argument("--db-user", default=None)
+    score.add_argument("--db-password", default=None)
+    score.add_argument("--gt", default="", help="Comma separated sink substrings to mark")
     pipeline = sub.add_parser(
         "pipeline",
         help="Main → trigger proof → pairing → injection queue (one stage failure stops downstream)",
@@ -560,6 +577,58 @@ def _run_direct(args: argparse.Namespace) -> int:
     return 0 if result.verdict == "EXECUTED" else 1
 
 
+def _run_score_slices(args: argparse.Namespace) -> int:
+    """Debug backdoor: run only the main agent's rubric over every slice."""
+    import time as _time
+
+    from tia.dom.main import seed_queue
+    from tia.dom.pipeline import _default_scorer, _score_seeded_slices
+
+    _configure(args, "main")
+    store = get_runtime().store
+    run_id = args.run_id or f"score-{int(_time.time())}"
+    total = 0
+    families = ["second", "direct"] if args.family == "all" else [args.family]
+    for family in families:
+        slices = _load_slices(args.slices, family=family)
+        if not slices:
+            continue
+        order_mode = "direct" if family == "direct" else "second"
+        seeded = seed_queue(store, run_id, slices, order_mode=order_mode)
+        scorer = _default_scorer()
+        if scorer is None:
+            print("error: no model profile; nothing scored", file=sys.stderr)
+            return 2
+
+        async def run(current_family: str = family, current_scorer: Any = scorer) -> None:
+            nonlocal total
+            while True:
+                scored = await _score_seeded_slices(
+                    store, run_id, scorer=current_scorer, limit=25
+                )
+                if scored == 0:
+                    break
+                total += scored
+                print(f"[score] {current_family}: {total} scored", file=sys.stderr, flush=True)
+
+        print(f"[score] {family}: {len(seeded)} slices", file=sys.stderr)
+        asyncio.run(run())
+
+    rows = store.list_slice_rows(run_id=run_id, limit=5000)
+    rows.sort(key=lambda row: (-int(row.get("score") or 0), str(row.get("created_at") or "")))
+    ground_truth = [item for item in (args.gt or "").split(",") if item]
+    for rank, row in enumerate(rows, start=1):
+        raw = row.get("slice") or {}
+        sink = raw.get("sink") or {}
+        location = f"{sink.get('file') or ''}:{sink.get('line') or ''}"
+        mark = "  <== GT" if any(item in location for item in ground_truth) else ""
+        print(
+            f"{rank}\t{row.get('score')}\t{row.get('scored_by') or 'local'}\t"
+            f"{row.get('order_mode') or ''}\t{location}{mark}"
+        )
+    return 0
+
+
 def _run_pipeline(args: argparse.Namespace) -> int:
     from tia.dom.pipeline import run_pipeline
 
@@ -598,6 +667,7 @@ def _run_pipeline(args: argparse.Namespace) -> int:
             family=family,
             reader=reader,
             batch_size=args.batch_size,
+            manual=True,
         )
         snapshot_path = Path(args.db_snapshot) if args.db_snapshot else None
         if snapshot_path is not None:
@@ -800,6 +870,7 @@ def main(argv: list[str] | None = None) -> int:
         "browser-check": _run_browser_check,
         "llm": _run_llm,
         "db-restore": _run_db_restore,
+        "score-slices": _run_score_slices,
     }
     return handlers[args.command](args)
 

@@ -33,7 +33,7 @@ from tia.orch.identity import direct_identity, identity_of
 from tia.orch.kernel import LocalToolClient, ToolClient
 from tia.orch.learning import hints_for
 from tia.orch.pairing import Reader, resolve_entry
-from tia.orch.slicing import score_slice
+from tia.orch.slicing import score_slice, slice_digest
 from tia.schemas.objects import CaseOutcome
 from tia.sinks.registry import sink_class_for
 
@@ -145,8 +145,14 @@ def _score_sites(
     *,
     family: str = "second",
     reader: Reader | None = None,
+    manual: bool = False,
 ) -> tuple[FlowSeedResult, list[Site]]:
-    """Insert one batch of sites and return them as flow-building inputs."""
+    """Insert one batch of sites and return them as flow-building inputs.
+
+    ``manual`` is the debug mode: the caller already fixed the order, so the
+    local prior is not computed at all and the score only encodes the input
+    position (first site scores highest).
+    """
     result = FlowSeedResult()
     built: list[Site] = []
     for index, item in enumerate(sites):
@@ -160,13 +166,21 @@ def _score_sites(
         history = store.verdict_history().get(
             f"{raw.get('sinkFile') or ''}:{raw.get('sinkLine') or 0}", []
         )
-        scored = score_slice(
-            raw,
-            paired=role == READ,
-            history=history,
-            order_mode="direct" if site_family == "direct" else "second",
-            learning=hints_for(store, raw),
-        )
+        if manual:
+            score_value = 1000 - index
+            reasons = ["manual order"]
+            digest = slice_digest(raw)
+        else:
+            scored = score_slice(
+                raw,
+                paired=role == READ,
+                history=history,
+                order_mode="direct" if site_family == "direct" else "second",
+                learning=hints_for(store, raw),
+            )
+            score_value = scored.score
+            reasons = scored.reasons
+            digest = scored.digest
         table, columns = _table_columns(raw, index, role, reader)
         site_id = store.insert_site(
             run_id,
@@ -175,9 +189,9 @@ def _score_sites(
             chain=chain,
             role=role,
             identity=identity,
-            score=scored.score,
-            reasons=scored.reasons,
-            digest=scored.digest,
+            score=score_value,
+            reasons=reasons,
+            digest=digest,
         )
         if site_id is None:
             continue
@@ -197,8 +211,8 @@ def _score_sites(
                 line=int(sink.get("line") or raw.get("sinkLine") or 0),
                 table=table,
                 columns=columns,
-                score=scored.score,
-                reasons=list(scored.reasons),
+                score=score_value,
+                reasons=list(reasons),
             )
         )
     return result, built
@@ -211,9 +225,12 @@ def seed_flow_queue(
     *,
     family: str = "second",
     reader: Reader | None = None,
+    manual: bool = False,
 ) -> FlowSeedResult:
     """Insert sites and build the flows the main agent will lease."""
-    result, built = _score_sites(store, run_id, sites, family=family, reader=reader)
+    result, built = _score_sites(
+        store, run_id, sites, family=family, reader=reader, manual=manual
+    )
     flows = build_flows(built)
     store.seed_flows(run_id, [flow.to_row() for flow in flows])
     result.flows = len(flows)
@@ -239,6 +256,7 @@ class SiteProducer:
         family: str = "second",
         reader: Reader | None = None,
         batch_size: int = 25,
+        manual: bool = False,
     ) -> None:
         self._store = store
         self._run_id = run_id
@@ -246,6 +264,7 @@ class SiteProducer:
         self._family = family
         self._reader = reader
         self._batch_size = max(1, batch_size)
+        self._manual = manual
         self._cursor = 0
         self._scored: list[Site] = []
         self.done = False
@@ -267,6 +286,7 @@ class SiteProducer:
             block,
             family=self._family,
             reader=self._reader,
+            manual=self._manual,
         )
         self._scored.extend(built)
         flows = build_flows(self._scored)
