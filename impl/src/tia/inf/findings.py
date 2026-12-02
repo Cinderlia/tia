@@ -45,7 +45,7 @@ def _account(notes: dict[str, Any]) -> str:
 def _sink(notes: dict[str, Any]) -> str:
     if str(notes.get("sink_class") or "") == "sqli":
         file = str(notes.get("sink_file") or "").strip()
-        line = notes.get("probe_line") or notes.get("statement_origin")
+        line = notes.get("probe_line")
         if file and line:
             return f"{file}:{line}"
     read_sink = str(notes.get("read_sink") or "").strip()

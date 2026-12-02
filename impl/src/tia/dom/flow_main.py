@@ -38,15 +38,13 @@ from tia.sinks.registry import sink_class_for
 
 
 def _read_payload(notes: dict[str, Any]) -> str:
-    """The payload template trigger proved, whatever shape name it stored."""
+    """The payload template trigger proved for exactly the shape it recorded."""
+
     templates = notes.get("payload_templates") or {}
     if not isinstance(templates, dict) or not templates:
         return ""
     shape = str(notes.get("payload_shape") or "")
-    value = templates.get(shape)
-    if not value:
-        value = next(iter(templates.values()))
-    return str(value or "")
+    return str(templates.get(shape) or "")
 
 
 def _proven_payload(store: Any, probe: Any) -> str:

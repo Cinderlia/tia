@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from tia.dom.constraint_steps import build_steps, replay
+from tia.dom.constraint_steps import replay
 
 pytestmark = pytest.mark.asyncio
 
@@ -60,44 +60,27 @@ class FakeCall:
         return {}
 
 
-FLOW = {"table_name": "testimonials", "table": "testimonials"}
-WRITERS = [
-    (
-        "w1",
-        {"sinkFile": "admin/includes/actions/testimonials/set_flag.php", "sinkLine": 13},
-    )
-]
-
-
-async def test_build_steps_pairs_the_read_condition_with_the_writer() -> None:
-    plan = await build_steps(
-        FakeCall(),
-        FLOW,
-        WRITERS,
-        "http://app.test/PhoenixCart/testimonials.php",
-        [{"label": "admin", "roles": ["administrator"], "description": "can approve"}],
-    )
-    assert len(plan["constraints"]) == 1
-    step = plan["constraints"][0]
-    assert step["column"] == "testimonials_status"
-    assert step["value"] == "1"
-    assert step["write_slice_id"] == "w1"
-    assert step["account"] == "admin"
-    assert step["value_params"] == ["flag"]
-    assert step["key_params"] == ["tID"]
-    assert plan["steps"][0] == {"kind": "constraint", "ref": step["constraint_id"]}
+STEP = {
+    "constraint_id": 1,
+    "table": "testimonials",
+    "column": "testimonials_status",
+    "value": "1",
+    "replay_url": "http://app.test/PhoenixCart/admin/includes/actions/testimonials/set_flag.php",
+    "method": "GET",
+    "value_params": ["flag"],
+    "key_params": ["tID"],
+    "write_file": "admin/includes/actions/testimonials/set_flag.php",
+    "write_line": 13,
+    "account": "",
+}
 
 
 async def test_replay_sets_the_value_through_the_action() -> None:
     call = FakeCall()
-    plan = await build_steps(
-        call, FLOW, WRITERS, "http://app.test/PhoenixCart/testimonials.php", []
-    )
-    step = plan["constraints"][0]
     result = await replay(
         call,
         case_id="case-1",
-        step=step,
+        step=STEP,
         payload_column="testimonials_text",
         tag="ab12",
     )

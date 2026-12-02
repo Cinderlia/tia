@@ -253,3 +253,33 @@ def _no_live_model(monkeypatch: pytest.MonkeyPatch) -> None:
     """Agents are driven by the scripted model, never by a real one."""
     model = ScriptedModel()
     monkeypatch.setattr(LlmClient, "from_env", classmethod(lambda cls: model))
+
+
+class _RequestModel:
+    """A model that answers the request-prover's one question from its own context."""
+
+    async def complete_json(self, system: str, user: str) -> dict[str, object]:
+        import re
+
+        page = re.search(r"PAGE \d+ (\S+)", user)
+        action = page.group(1) if page else "http://target/home.php"
+        found = re.search(r"SLICE PARAMETERS: ([^(\n]+)", user)
+        params = [item.strip() for item in (found.group(1).split(",") if found else []) if item.strip()]
+        table = ""
+        if "INSERT INTO blog" in user or "UPDATE blog" in user:
+            table = "blog"
+        return {
+            "method": "POST",
+            "action": action,
+            "carrier": params[0] if params else "item",
+            "extras": {},
+            "statement": "",
+            "table": table,
+        }
+
+
+@pytest.fixture(autouse=True)
+def _request_prover_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tia.dom import request_prover
+
+    monkeypatch.setattr(request_prover, "_model", lambda: _RequestModel())

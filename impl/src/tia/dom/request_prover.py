@@ -12,43 +12,30 @@ sink was reached.
 from __future__ import annotations
 
 import contextlib
-import re
 import secrets
 from typing import Any
 from urllib.parse import urlencode
 
+from tia.ad.llm import LlmClient
 from tia.cap.blind import blind_check
-from tia.cap.domscan import parse
-from tia.cap.forms import FormField, PageForm, find_form, forms_from_document
-from tia.cap.sqlparse import parse_write
-from tia.cap.statement import request_carriers, statement_origin
+from tia.cap.investigate import run_investigation
 from tia.dom.trigger import StageRecord, TriggerResult, normalize_slice
 from tia.inf.reports import write_case_report
 from tia.inf.runtime import get_runtime
 from tia.inf.settings import attempt_limit
 from tia.orch.kernel import Kernel, LocalToolClient, ToolCallError, ToolClient
 from tia.orch.learning import record_case
-from tia.schemas.envelope import ToolError
 from tia.sinks.base import Observation, trigger_verdict
 from tia.sinks.registry import sink_class_for
 
-#: How many (payload, request-shape) pairs one slice may send.
+#: How many (payload, request) pairs one slice may send.
 REQUEST_ATTEMPTS = attempt_limit("request", 6)
 
-_POST_VAR_RE = re.compile(r"\$_(?:POST|GET|REQUEST)\[\s*['\"]([A-Za-z_]\w*)['\"]\s*\]")
-_ASSIGN_PREFIX = re.compile(r"^\s*\$[A-Za-z_]\w*\s*\.?=\s*")
 
+def _model() -> LlmClient | None:
+    """The model that decides which request reaches the statement."""
 
-def _sql_body(text: str) -> str:
-    """Reduce a source assignment snippet to the SQL statement it builds.
-
-    ``statement_origin`` returns the source line(s) that build the statement
-    (``$sql = "INSERT ..."``); parsing wants the quoted statement itself.
-    """
-    body = _ASSIGN_PREFIX.sub("", text.strip()).rstrip().rstrip(";").rstrip()
-    if len(body) >= 2 and body[0] == body[-1] and body[0] in {'"', "'"}:
-        body = body[1:-1]
-    return body
+    return LlmClient.from_env()
 
 
 def _tag() -> str:
@@ -68,31 +55,35 @@ def _target_line(raw: dict[str, Any], sink_line: int) -> int:
     return int(sink_line or 0)
 
 
-def _request_shapes(form: PageForm, param: str, payload: str) -> list[dict[str, str]]:
-    """Generic request shapes, from the narrowest to the widest.
+def _accept_request(reply: dict[str, Any]) -> tuple[bool, str]:
+    """A request is well formed when the local executor could send it."""
 
-    Narrow first: a page may have mutually exclusive fields (sending all of them
-    can route into an error branch).  Wide second: some pages require their other
-    fields to be present.  No field is special-cased.
-    """
-    shapes: list[dict[str, str]] = [{param: payload}]
-    wide: dict[str, str] = {}
-    pressed: FormField | None = None
-    for field in form.fields:
-        kind = (field.type or "text").lower()
-        if kind in {"submit", "button", "reset", "image", "file"}:
-            # A browser presses exactly one submit control; that control is part
-            # of the request (pages often branch on ``isset($_POST['action'])``).
-            if pressed is None and kind in {"submit", "button"}:
-                pressed = field
-            continue
-        wide[field.name] = "1" if kind in {"number", "range"} else "tia"
-    wide[param] = payload
-    if pressed is not None:
-        wide[pressed.name] = pressed.value or "1"
-    if wide != {param: payload}:
-        shapes.append(wide)
-    return shapes
+    method = str(reply.get("method") or "").upper()
+    if method not in {"GET", "POST"}:
+        return False, "method must be GET or POST"
+    action = str(reply.get("action") or reply.get("url") or "").strip()
+    if not action.startswith(("http://", "https://")):
+        return False, "action must be an absolute http(s) URL"
+    if not str(reply.get("carrier") or "").strip():
+        return False, "name the request field that carries the value"
+    extras = reply.get("extras") or {}
+    if not isinstance(extras, dict):
+        return False, "extras must be an object of field/value pairs"
+    return True, ""
+
+
+def _normalize_request(reply: dict[str, Any]) -> dict[str, Any]:
+    """The validated submission, with the field values the executor needs."""
+
+    extras = reply.get("extras") or {}
+    return {
+        "method": str(reply.get("method") or "").upper(),
+        "action": str(reply.get("action") or reply.get("url") or "").strip(),
+        "carrier": str(reply.get("carrier") or "").strip(),
+        "extras": {str(name): str(value) for name, value in extras.items()},
+        "statement": str(reply.get("statement") or ""),
+        "table": str(reply.get("table") or ""),
+    }
 
 
 async def run_request_prover(
@@ -161,15 +152,11 @@ async def run_request_prover(
             )
         )
 
-    # P1 the probe target is the statement line the slice points at ----------------
+    # P1 read the sink window; the model will name the statement and its carrier ----
     source = await kernel.call(
         "source_read", {"file": sink_file, "around": {"line": sink_line, "n": 40}}
     )
     source_text = "\n".join(str(line["text"]) for line in source["lines"])
-    source_lines = [
-        (int(line.get("n") or line.get("line") or 0), str(line["text"]))
-        for line in source["lines"]
-    ]
     notes["source_sha256"] = source["sha256"]
     probe_line = _target_line(raw_slice, sink_line)
     if probe_line <= 0:
@@ -185,33 +172,16 @@ async def run_request_prover(
                 trace=kernel.trace,
             )
         )
-    vars_in_source = sorted(set(_POST_VAR_RE.findall(source_text)))
-    param = params[0] if params else (vars_in_source[0] if vars_in_source else "")
-    origin_text, origin_line = statement_origin(
-        source_lines, probe_line, str(sink.get("code") or "")
-    )
-    notes.update(
-        {
-            "probe_line": probe_line,
-            "params": params,
-            "param": param,
-            "statement_origin": origin_line,
-            "statement_resolved": origin_line != probe_line,
-        }
-    )
-    stages.append(
-        StageRecord("P1", True, f"watch_line={probe_line} param={param or '(unknown)'}")
-    )
+    notes.update({"probe_line": probe_line, "params": params})
+    stages.append(StageRecord("P1", True, f"watch_line={probe_line}"))
 
-    # P2 find a page + form that carries the parameter -----------------------------
+    # P2 the model writes the request that carries the value to this statement ------
     page = await kernel.call("http_request", {"method": "GET", "url": base_url})
     status = int(page.get("status", 0))
     body = str(page.get("body", ""))
     notes["page_status"] = status
-    forms = forms_from_document(parse(body), str(page.get("final_url") or base_url))
-    form = find_form(forms, param) if param else (forms[0] if forms else None)
-    if status >= 400 or form is None:
-        stages.append(StageRecord("P2", False, f"status={status} forms={len(forms)}"))
+    if status >= 400:
+        stages.append(StageRecord("P2", False, f"status={status}"))
         rt.store.set_case_verdict(case_id, "READ_EMPTY", ceiling="EXECUTABLE")
         report = await kernel.report()
         if not report.strip():
@@ -230,41 +200,76 @@ async def run_request_prover(
                 trace=kernel.trace,
             )
         )
-    if not param:
-        param = form.fields[0].name if form.fields else ""
-    carriers = request_carriers(source_text, origin_text, [f.name for f in form.fields])
-    if carriers and param not in carriers:
-        # The slice's taint parameter is not necessarily the carrier of this
-        # statement (a second-order chain may name the login parameter).  Prefer
-        # the form field that the statement itself consumes.
-        param = carriers[0]
-        refound = find_form(forms, param)
-        if refound is not None:
-            form = refound
-    method = (form.method or "POST").upper()
-    action = form.action or base_url
+    request = await run_investigation(
+        _model(),
+        kernel.call,
+        agent="trigger",
+        stage="P2 request",
+        task=(
+            "The application executes the statement below when a request reaches this "
+            "page. Write one request that makes it run with your value inside: name the "
+            "request field that carries the value, and every sibling field the "
+            "application needs to take this branch. Read the source when the page "
+            "does not show the branch."
+        ),
+        context="\n".join(
+            [
+                f"PAGE {status} {base_url}",
+                f"PAGE BODY\n{body[:1200]}",
+                f"SOURCE WINDOW ({sink_file}:{max(1, sink_line - 20)}-{sink_line + 20})",
+                source_text[:2400],
+                f"SLICE PARAMETERS: {', '.join(params) or '(none)'}",
+            ]
+        ),
+        tools=["source_read", "source_grep", "http_request", "form_parse"],
+        submit_schema='{"method":"POST","action":"<absolute url>","carrier":"<field name>","extras":{"<field>":"<value>"},"statement":"<the executed SQL>","table":"<table the statement writes, or empty>"}',
+        validate=_accept_request,
+        notes=notes,
+    )
+    request = _normalize_request(request) if request is not None else None
+    if request is None:
+        stages.append(StageRecord("P2", False, "no request planned"))
+        rt.store.set_case_verdict(case_id, "NOT_EXECUTED", ceiling="EXECUTABLE")
+        report = await kernel.report()
+        if not report.strip():
+            await kernel.call("case_report", {"case_id": case_id, "format": "markdown"})
+            report = await kernel.report()
+        rt.store.set_case_report(case_id, report)
+        write_case_report(rt.store, case_id)
+        return done(
+            TriggerResult(
+                case_id=case_id,
+                verdict="NOT_EXECUTED",
+                residue=None,
+                report=report,
+                stages=stages,
+                notes=notes,
+                trace=kernel.trace,
+            )
+        )
+    method = request["method"]
+    action = request["action"]
+    param = request["carrier"]
+    extras = request["extras"]
     notes.update(
         {
-            "form": {"action": action, "method": method, "fields": [f.name for f in form.fields]},
-            "param": param,
-            "carriers": carriers,
+            "request": {"action": action, "method": method, "carrier": param, "extras": extras},
+            "statement": request["statement"],
         }
     )
-    stages.append(StageRecord("P2", True, f"form={action} method={method} param={param}"))
+    stages.append(StageRecord("P2", True, f"request={method} {action} carrier={param}"))
 
     # P3 payload candidates come from the class ------------------------------------
     tag = _tag()
-    context = sink_class.context(slice_doc, origin_text)
+    context = sink_class.context(slice_doc, str(sink.get("code") or ""))
     payloads = sink_class.seed(slice_doc, context, tag, payload_base)
     notes.update({"tag": tag, "context": context, "candidates": payloads})
     stages.append(StageRecord("P3", True, f"context={context} payloads={len(payloads)}"))
 
-    # A write statement creates a row even though this prover writes nothing
-    # itself: the request carrying the payload is what the application stores.
-    # Register the sweep target so the outer guard can remove those rows.
-    with contextlib.suppress(ToolError):
-        write_stmt = parse_write(_sql_body(origin_text))
-        targets = [{"table": write_stmt.table, "mode": "delete"}]
+    # The model named the table the request writes; register it for the sweep guard.
+    table = request["table"]
+    if table:
+        targets = [{"table": table, "mode": "delete"}]
         kernel.set_write_targets(targets)
         await kernel.call(
             "case_note", {"case_id": case_id, "key": "write_targets", "value": targets}
@@ -273,8 +278,8 @@ async def run_request_prover(
             case["cleanup"] = {
                 "kernel": kernel,
                 "case_id": case_id,
-                "table": write_stmt.table,
-                "columns": list(write_stmt.columns),
+                "table": table,
+                "columns": [],
                 "tag": tag,
             }
 
@@ -289,67 +294,61 @@ async def run_request_prover(
             "probe_arm", {"case_id": case_id, "file": sink_file, "line": probe_line}
         )
         for shape, payload in payloads:
-            for values in _request_shapes(form, param, payload):
-                if sent >= REQUEST_ATTEMPTS:
-                    break
-                sent += 1
-                arguments: dict[str, Any] = {
-                    "case_id": case_id,
-                    "url": action,
-                    "method": method,
-                }
-                if method == "POST":
-                    arguments["body"] = urlencode(values)
-                    arguments["headers"] = {
-                        "Content-Type": "application/x-www-form-urlencoded"
-                    }
-                else:
-                    arguments["params"] = values
-                try:
+            if sent >= REQUEST_ATTEMPTS:
+                break
+            values = {**extras, param: payload}
+            sent += 1
+            arguments: dict[str, Any] = {
+                "case_id": case_id,
+                "url": action,
+                "method": method,
+            }
+            if method == "POST":
+                arguments["body"] = urlencode(values)
+                arguments["headers"] = {"Content-Type": "application/x-www-form-urlencoded"}
+            else:
+                arguments["params"] = values
+            try:
                     run = await kernel.call("probe_run", arguments)
-                except ToolCallError as exc:
-                    attempts.append(
-                        {"shape": shape, "payload": payload, "error": exc.code.value}
-                    )
-                    continue
-                queries = run.get("queries") or []
-                sql_texts = [str(q.get("sql") or "") for q in queries if isinstance(q, dict)]
-                marker_seen = any(tag in sql for sql in sql_texts)
-                error = str(run.get("error") or "")
-                facts = {
+            except ToolCallError as exc:
+                attempts.append({"shape": shape, "payload": payload, "error": exc.code.value})
+                continue
+            queries = run.get("queries") or []
+            sql_texts = [str(q.get("sql") or "") for q in queries if isinstance(q, dict)]
+            marker_seen = any(tag in sql for sql in sql_texts)
+            error = str(run.get("error") or "")
+            facts = {
                     "sql_probe": {
                         "executed": bool(queries),
                         "error": error,
                         "statements": sql_texts[:3],
                     }
                 }
-                observation = Observation(
-                    channel="sql_probe",
+            observation = Observation(
+                channel="sql_probe",
                     request={"url": action, "method": method, "values": values},
                     payload=payload,
                     marker_seen=marker_seen,
                     facts=facts,
                 )
-                outcome = sink_class.accept(observation, context)
-                last_outcome = outcome
-                attempts.append(
-                    {
-                        "shape": shape,
-                        "payload": payload,
-                        "fields": sorted(values),
-                        "status": (run.get("http") or {}).get("status"),
-                        "marker_seen": marker_seen,
-                        "executed": bool(queries),
-                        "error": error[:200],
-                        "level": outcome.level,
-                        "statements": sql_texts[:2],
-                    }
-                )
-                outcome_level = outcome.level
-                if outcome.confirmed:
-                    chosen = {"shape": shape, "payload": payload, "reason": outcome.reason}
-                    break
-            if chosen:
+            outcome = sink_class.accept(observation, context)
+            last_outcome = outcome
+            attempts.append(
+                {
+                    "shape": shape,
+                    "payload": payload,
+                    "fields": sorted(values),
+                    "status": (run.get("http") or {}).get("status"),
+                    "marker_seen": marker_seen,
+                    "executed": bool(queries),
+                    "error": error[:200],
+                    "level": outcome.level,
+                    "statements": sql_texts[:2],
+                }
+            )
+            outcome_level = outcome.level
+            if outcome.confirmed:
+                chosen = {"shape": shape, "payload": payload, "reason": outcome.reason}
                 break
     finally:
         with contextlib.suppress(ToolCallError):
@@ -370,7 +369,7 @@ async def run_request_prover(
             url=action,
             method=method,
             field=param,
-            base_values={},
+            base_values=extras,
             pairs=pairs,
             tag=tag,
         )

@@ -122,13 +122,6 @@ async def test_no_probe_output_is_not_executed(runtime: None) -> None:
     assert result.notes["attempts"][0]["marker_seen"] is False
 
 
-def test_sql_body_reduces_a_source_assignment_to_its_statement() -> None:
-    from tia.dom.request_prover import _sql_body
-
-    raw = '$sql = "INSERT INTO blog (date, entry) VALUES (now(), 1)";'
-    assert _sql_body(raw) == "INSERT INTO blog (date, entry) VALUES (now(), 1)"
-
-
 @pytest.mark.asyncio
 async def test_write_statement_registers_a_cleanup_target(runtime: None) -> None:
     case: dict[str, Any] = {}
@@ -140,5 +133,5 @@ async def test_write_statement_registers_a_cleanup_target(runtime: None) -> None
 
     cleanup = case.get("cleanup") or {}
     assert cleanup.get("table") == "blog"
-    assert "entry" in (cleanup.get("columns") or [])
+    assert cleanup.get("columns") == []
     assert cleanup.get("tag")

@@ -22,7 +22,6 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from tia.cap.read_evidence import collect_read_sql
 from tia.cap.scoring import (
     CANDIDATE_PROMPT,
     CONFIRMED_SCORE,
@@ -436,86 +435,6 @@ def _reader() -> Callable[[str, int, int], list[tuple[int, str]]] | None:
 
     return read
 
-
-
-async def _constraint_plan_for(
-    store: Any,
-    client: ToolClient,
-    raw: dict[str, Any],
-    *,
-    trigger: Any,
-    pair_run_id: str,
-    pairing: Any,
-    base_url: str,
-) -> dict[str, Any]:
-    """Translate the predicate the read page proved into inject replay steps."""
-
-    sink = sink_class_for(str(raw.get("kind") or "Xss"))
-    first = pairing.queue[0] if pairing.queue else {}
-    table = str(first.get("table") or "")
-    columns = [str(column) for column in (first.get("columns") or [])]
-    if not sink.writes_database() or not table or not columns:
-        return {}
-    writers: list[tuple[str, dict[str, Any]]] = []
-    for row in store.list_slice_rows(run_id=pair_run_id, limit=2000):
-        if str(row.get("role") or "") != "write":
-            continue
-        candidate = row.get("slice")
-        if isinstance(candidate, dict):
-            writers.append((str(row.get("id")), dict(candidate)))
-    if not writers:
-        return {}
-    page_url = base_url
-
-    async def calling(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        envelope = await client.call(name, arguments)
-        data = getattr(envelope, "data", envelope)
-        return dict(data or {})
-
-    read_sql = ""
-    read_trace: dict[str, Any] = {}
-    try:
-        evidence = await collect_read_sql(
-            calling,
-            case_id=str(trigger.case_id),
-            url=page_url,
-            sink_file=str(raw.get("sinkFile") or ""),
-            sink_line=int(raw.get("sinkLine") or 0),
-        )
-        read_trace = evidence.get("trace") or {}
-        statements = evidence.get("statements") or []
-        if statements:
-            read_sql = str(statements[0])
-    except Exception:  # noqa: BLE001 - evidence is best effort
-        read_sql = ""
-    flow = {
-        "flow_id": pair_run_id,
-        "table_name": table,
-        "columns": columns,
-        "writer_slice_ids": [writer_id for writer_id, _ in writers],
-    }
-    from tia.dom.constraint_steps import build_steps
-    from tia.inf.accounts import public_catalog
-
-    planner = None
-    try:
-        from tia.ad.llm import LlmClient
-
-        planner = LlmClient.from_env()
-    except Exception:  # noqa: BLE001 - the planner is optional
-        planner = None
-    plan = await build_steps(
-        calling,
-        flow,
-        writers,
-        base_url,
-        public_catalog(get_runtime().settings.accounts_path),
-        read_raw=raw,
-        read_sql=read_sql,
-        read_trace=read_trace,
-        planner=planner,
-    )
-    return plan if isinstance(plan, dict) else {}
 
 
 async def _run_second_order_round(
