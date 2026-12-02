@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from tia.cap.payloads import infer_sink_context, render, shapes_for
+from tia.cap.payloads import render, shapes_for
 from tia.sinks.base import Observation, Outcome
 
 #: Context hints we understand today; unknown contexts fall back to html_text.
@@ -35,9 +35,9 @@ class XssSinkClass:
         return frozenset({"page", "browser"})
 
     def context(self, site: dict[str, Any], code: str) -> str:
-        text = code or str(site.get("sink") or "")
-        hint = infer_sink_context(text)
-        return _CONTEXT_ALIASES.get(hint, hint)
+        # The model reads the sink code and the returned markup; the framework
+        # does not label the context from a regular expression.
+        return ""
 
     def shapes(self, context: str) -> list[str]:
         return shapes_for(context)
@@ -179,5 +179,4 @@ class XssSinkClass:
         return hints
 
     def priority(self, site: dict[str, Any]) -> int:
-        code = str(site.get("sink") or site.get("sinkCode") or "")
-        return 8 if infer_sink_context(code) in {"attr", "script_string", "script_block"} else 4
+        return 4

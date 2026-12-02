@@ -175,14 +175,6 @@ class FailureReport:
         }
 
 
-def escape_shape(context_kind: str | None) -> str:
-    return _ESCAPE_SHAPES.get(str(context_kind or ""), "")
-
-
-def shape_for_context(context_kind: str | None) -> str:
-    return _SHAPE_FOR_CONTEXT.get(str(context_kind or ""), "html_tag")
-
-
 def _clip(value: object, limit: int = _RAW_CHARS) -> str:
     text = " ".join(str(value or "").split())
     return text[:limit]
@@ -481,14 +473,12 @@ def classify_inject(result: Any) -> FailureReport | None:
     if in_db and on_page and not executable:
         # Doc §6.1: rendered but not executable -> context/encoding (I3) or value
         # (I4).  The payload shape is the first thing to redo.
-        shape = shape_for_context(tri["context_kind"])
         return FailureReport(
             stage="I3",
             reason=(
                 f"the tag was rendered in {tri['context_kind'] or 'unknown'} but did not "
-                f"execute; redo the payload for that context (shape {shape})"
+                "execute; redo the payload from the markup the page rendered"
             ),
-            shape_hint=shape,
             agent="inject",
             **base,
         )
@@ -693,13 +683,9 @@ def classify_trigger(result: Any) -> FailureReport | None:
             **base,
         )
     stage = TRIGGER_TARGETS.get(verdict, "P4")
-    shape = ""
-    if verdict.startswith("REFLECTED"):
-        shape = shape_for_context(notes.get("context_kind"))
     return FailureReport(
         stage=stage,
         reason=f"verdict {verdict} points at {stage} (trigger agent doc §5.2)",
-        shape_hint=shape,
         agent="trigger",
         **base,
     )
