@@ -31,7 +31,6 @@ from tia.cap.investigate import prior_facts, run_investigation
 from tia.cap.locks import TableLocks
 from tia.cap.navigation import accept_location, locate_page, page_feedback
 from tia.cap.read_evidence import collect_read_sql
-from tia.cap.read_path import resolve_session_read_path, session_names
 from tia.cap.schema import fetch_brief, render_brief
 from tia.cap.send import RequestTemplate, TemplateError, parse_template, send_request
 from tia.cap.session import renew_session
@@ -682,28 +681,6 @@ async def _renew_page_session(account: str) -> bool:
     return True
 
 
-async def _resolve_session_rows(
-    kernel: Kernel, *, sink_code: str, account: str, table: str, notes: dict[str, Any]
-) -> bool:
-    """Fill ``notes['read_rows']`` from the session's login query when possible."""
-    if not session_names(sink_code):
-        return False
-    resolved = await resolve_session_read_path(
-        kernel,
-        sink_code=sink_code,
-        account_username=_account_username(account),
-        table=table,
-    )
-    notes["read_path"] = {key: value for key, value in resolved.items() if key != "rows"}
-    rows = [dict(row) for row in resolved.get("rows") or []]
-    if not rows:
-        return False
-    notes["read_rows"] = rows[:8]
-    notes["read_sql"] = [str(resolved.get("read_sql") or "")]
-    notes["read_path_source"] = resolved.get("source")
-    return True
-
-
 async def run_trigger(
     raw_slice: dict[str, Any],
     *,
@@ -1004,7 +981,11 @@ async def _stage_p2_page(state: _TriggerState) -> TriggerResult | None:
                         state.read_location.params if state.read_location else {}
                     ).items()
                 },
-                account=(state.read_location.account if state.read_location else ""),
+                account=(
+                    state.read_location.account
+                    if state.read_location and state.read_location.account
+                    else get_runtime().settings.default_account
+                ),
             )
             sent_page = await send_request(
                 kernel, page_template, arm_probe=False, notes=state.notes
@@ -1628,23 +1609,8 @@ async def _run_trigger(
     if read_evidence.get("error"):
         notes["read_sql_error"] = read_evidence["error"]
     # A captured read proves the path even when the table is empty (an INSERT is
-    # then the right write). Without one, follow a session value back to the login
-    # query; if that fails too, writing would only touch rows the sink never reads.
-    read_proven = bool(read_evidence.get("reads"))
-    if not read_proven and sink_class.writes_database() and table:
-        try:
-            read_proven = await _resolve_session_rows(
-                kernel,
-                sink_code=str(sink.get("code") or ""),
-                account=str(notes.get("account") or ""),
-                table=table,
-                notes=notes,
-            )
-        except ToolError as exc:
-            notes["read_path"] = {"found": False, "reason": f"{exc.code.value}: {exc.message}"}
-        if not read_proven and session_names(str(sink.get("code") or "")):
-            notes["read_path_error"] = "READ_PATH_NOT_PROVEN"
-
+    # then the right write).  Every request runs under the bound account, so the
+    # framework does not trace PHP session variables back to their query.
     schema_text = ""
 
     async def read_schema_text() -> str:

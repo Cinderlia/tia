@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 from tia.cap.placeholders import PAYLOAD, PAYLOAD_JSON, fill, has_placeholder
 from tia.cap.tags import attach_tag, roll_tag
+from tia.inf.runtime import get_runtime
 from tia.orch.kernel import Kernel, ToolCallError
 from tia.schemas.envelope import ToolError
 
@@ -246,7 +247,7 @@ async def send_request(
             request["headers"] = {
                 "Content-Type": "application/x-www-form-urlencoded"
             }
-    account = template.account
+    account = template.account or get_runtime().settings.default_account
     if account:
         request["account_label"] = account
     evidence: dict[str, Any] = {

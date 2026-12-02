@@ -1141,7 +1141,10 @@ async def _stage_i2_entry(
                 "method": "GET",
                 "url": page_url,
                 "params": dict(write_location.params) if write_location else {},
-                "account_label": (write_location.account if write_location else ""),
+                "account_label": (
+                    (write_location.account if write_location and write_location.account else "")
+                    or get_runtime().settings.default_account
+                ),
             },
         )
     except ToolCallError as exc:
