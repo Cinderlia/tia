@@ -29,12 +29,13 @@ from tia.cap.entry import (
 )
 from tia.cap.investigate import prior_facts, run_investigation
 from tia.cap.locks import TableLocks
-from tia.cap.navigation import accept_location, locate_page, page_feedback
+from tia.cap.navigation import accept_location, executed_lines, locate_page, page_feedback
 from tia.cap.read_evidence import collect_read_sql
 from tia.cap.schema import fetch_brief, render_brief
 from tia.cap.send import RequestTemplate, TemplateError, parse_template, send_request
 from tia.cap.session import renew_session
 from tia.cap.tags import TAG_CHARS, TAG_SLOT, attach_tag, roll_tag
+from tia.cap.trace import trace_targets as build_trace_targets
 from tia.dom.state_probe import StateProbeRequest, constant_review, run_state_probe
 from tia.inf.accounts import load_accounts, public_catalog
 from tia.inf.reports import write_case_report
@@ -942,9 +943,20 @@ async def _stage_p2_page(state: _TriggerState) -> TriggerResult | None:
                 ),
             )
             sent_page = await send_request(
-                kernel, page_template, arm_probe=False, notes=state.notes
+                kernel,
+                page_template,
+                case_id=state.case_id,
+                arm_probe=False,
+                trace_targets=build_trace_targets(
+                    state.sink_file, list(state.slice_doc.get("nodes") or [])
+                ),
+                notes=state.notes,
             )
             state.page = sent_page.get("response") or {}
+            trace = sent_page.get("trace") or {}
+            if trace.get("entries"):
+                state.notes["page_trace"] = trace
+                state.notes["read_trace_slice"] = trace
         except (ToolCallError, ToolError) as exc:
             state.page = {"status": 599, "body": "", "error": f"{exc.code.value}: {exc.message}"}
         status = int(state.page.get("status", 0))
@@ -960,6 +972,7 @@ async def _stage_p2_page(state: _TriggerState) -> TriggerResult | None:
             body=body,
             sink_file=state.sink_file,
             problem=str(state.page.get("error") or "The page did not load."),
+            trace=executed_lines(state.notes.get("page_trace") or {}),
         )
         relocated = await locate_page(
             LlmClient.from_env(),

@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 from tia.cap.placeholders import PAYLOAD, PAYLOAD_JSON, fill, has_placeholder
 from tia.cap.tags import attach_tag, roll_tag
+from tia.cap.trace import TraceProbe
 from tia.inf.runtime import get_runtime
 from tia.orch.kernel import Kernel, ToolCallError
 from tia.schemas.envelope import ToolError
@@ -187,6 +188,7 @@ async def send_request(
     case_id: str = "",
     fill_tokens: bool = True,
     arm_probe: bool = True,
+    trace_targets: list[dict[str, Any]] | None = None,
     notes: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Send the template once; arm the write point around it when known."""
@@ -274,6 +276,10 @@ async def send_request(
             key: evidence[key]
             for key in ("method", "url", "account", "values_query", "values_params", "tag")
         }
+    probe: TraceProbe | None = None
+    if trace_targets and case_id:
+        probe = TraceProbe(case_id=case_id, targets=list(trace_targets))
+        await probe.arm()
     armed = False
     if arm_probe and target:
         try:
@@ -322,3 +328,7 @@ async def send_request(
         if armed:
             with contextlib.suppress(ToolCallError, ToolError):
                 await kernel.call("probe_disarm", {"case_id": case_id})
+        if probe is not None:
+            with contextlib.suppress(Exception):
+                evidence["trace"] = await probe.finish()
+            probe.disarm()

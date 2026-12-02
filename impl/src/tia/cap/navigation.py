@@ -119,6 +119,24 @@ def accept_location(
     )
 
 
+
+def executed_lines(trace: dict[str, Any], *, limit: int = 40) -> str:
+    """The code points a request actually reached, one per line."""
+
+    lines: list[str] = []
+    for item in list(trace.get("entries") or [])[:limit]:
+        file_name = str(item.get("file") or "")
+        if not file_name:
+            continue
+        line = item.get("line")
+        op = str(item.get("op") or "")
+        func = str(item.get("func") or "")
+        suffix = f" [{op}]" if op else ""
+        if func:
+            suffix += f" in {func}"
+        lines.append(f"{file_name}:{line}{suffix}")
+    return "\n".join(dict.fromkeys(lines))
+
 async def locate_page(
     model: LlmClient | None,
     *,

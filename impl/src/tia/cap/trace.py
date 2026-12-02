@@ -13,6 +13,7 @@ This module writes its config, issues the request and reads the produced file
 
 from __future__ import annotations
 
+import contextlib
 import difflib
 import hashlib
 import json
@@ -428,6 +429,123 @@ async def trace_run(arguments: dict[str, Any]) -> ToolOutput:
     }
     return ToolOutput(data=data, warnings=warnings)
 
+
+
+class TraceProbe:
+    """A directed tracer armed around one request the caller already sends."""
+
+    def __init__(self, *, case_id: str, targets: list[dict[str, Any]], max_lines: int = 2000) -> None:
+        self.case_id = case_id
+        self.targets = targets
+        self.max_lines = max_lines
+        self.output = ""
+        self._adapter: OpcodeTraceAdapter | None = None
+        self._entries: list[TraceEntry] = []
+
+    async def arm(self) -> bool:
+        try:
+            require_case(get_runtime().store, self.case_id)
+        except (ToolError, ValueError):
+            return False
+        try:
+            self._adapter = OpcodeTraceAdapter()
+            resolved = [
+                TraceTarget(
+                    file=str(item.get("file") or ""),
+                    line_from=int(item.get("line_from") or 0),
+                    line_to=int(item.get("line_to") or 0),
+                    function=str(item.get("function") or ""),
+                )
+                for item in self.targets
+            ]
+            canonical = self._adapter.normalize_name(
+                f"probe-{int(time.time() * 1000)}-{self.case_id[-6:]}.log"
+            )
+            self._adapter.arm(
+                TraceRequest(
+                    output=canonical,
+                    targets=tuple(resolved),
+                    max_lines=self.max_lines,
+                )
+            )
+            self.output = canonical
+            return True
+        except (TraceConfigError, OSError, ValueError):
+            self._adapter = None
+            return False
+
+    async def finish(self) -> dict[str, Any]:
+        if self._adapter is None or not self.output:
+            return {}
+        try:
+            text = self._adapter.read_output(self.output)
+        except (TraceConfigError, OSError):
+            text = None
+        if not text:
+            return {}
+        entries, markers = parse_trace(text)
+        entries = dedupe_adjacent(entries)
+        observed_at = now_iso()
+        trace_id = "tr-" + hashlib.sha1(
+            f"{self.case_id}|{self.output}|{observed_at}".encode()
+        ).hexdigest()[:12]
+        directory = _trace_dir(self.case_id)
+        directory.mkdir(parents=True, exist_ok=True)
+        raw_path = directory / f"{trace_id}.jsonl"
+        raw_path.write_text(
+            "\n".join(json.dumps(entry.to_dict(), ensure_ascii=False) for entry in entries)
+            + ("\n" if entries else ""),
+            encoding="utf-8",
+        )
+        first = self.targets[0] if self.targets else {}
+        with contextlib.suppress(OSError, ValueError):
+            get_runtime().store.add_trace(
+                trace_id=trace_id,
+                case_id=self.case_id,
+                file=str(first.get("file") or ""),
+                line_from=int(first.get("line_from") or 0),
+                line_to=int(first.get("line_to") or 0),
+                function=str(first.get("function") or ""),
+                method="",
+                url="",
+                output=self.output,
+                raw_path=str(raw_path),
+                sha256=hashlib.sha256(text.encode()).hexdigest(),
+                total_lines=len(entries),
+                unique_lines=len(entries),
+                truncated=bool(markers),
+                summary=summarize(entries, markers),
+                observed_at=observed_at,
+            )
+        self._entries = entries
+        return {
+            "trace_id": trace_id,
+            "entries": [entry.to_dict() for entry in entries[:MAX_ENTRIES]],
+            "total_lines": len(entries),
+            "truncated": bool(markers) or len(entries) > MAX_ENTRIES,
+            "summary": summarize(entries, markers),
+            "targets": self.targets,
+        }
+
+    def disarm(self) -> None:
+        if self._adapter is not None:
+            with contextlib.suppress(TraceConfigError, OSError):
+                self._adapter.disarm()
+            self._adapter = None
+
+
+def trace_targets(sink_file: str, nodes: list[Any], *, window: int = 60, max_files: int = 5) -> list[dict[str, Any]]:
+    """Sink file plus the files the slice repeats most often."""
+    counts: dict[str, int] = {}
+    for node in nodes:
+        file_name = str((node or {}).get("file") or "") if isinstance(node, dict) else ""
+        if file_name and file_name != sink_file:
+            counts[file_name] = counts.get(file_name, 0) + 1
+    ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+    targets = [{"file": sink_file, "line_from": 0, "line_to": 0}] if sink_file else []
+    for file_name, _count in ranked[: max(0, max_files - len(targets))]:
+        targets.append({"file": file_name, "line_from": 0, "line_to": 0})
+    return targets
 
 def _load_trace_entries(trace_id: str) -> tuple[dict[str, Any], list[TraceEntry]]:
     rt = get_runtime()

@@ -20,6 +20,7 @@ from typing import Any
 from tia.ad.llm import LlmClient
 from tia.cap.investigate import prior_facts, run_investigation
 from tia.cap.send import RequestTemplate, TemplateError, parse_template, send_request
+from tia.cap.trace import trace_targets as build_trace_targets
 from tia.dom.trigger import StageRecord, TriggerResult, normalize_slice
 from tia.inf.accounts import public_catalog
 from tia.inf.reports import write_case_report
@@ -107,7 +108,12 @@ async def run_direct(
 
     async def _attempt(value: str, request: RequestTemplate) -> dict[str, Any]:
         sent = await send_request(
-            kernel, request, payload=value, case_id=case_id, notes=notes
+            kernel,
+            request,
+            payload=value,
+            case_id=case_id,
+            trace_targets=build_trace_targets(file, list(raw.get("nodes") or [])),
+            notes=notes,
         )
         tag = str(sent.get("tag") or "")
         marked = str(sent.get("payload") or "")
