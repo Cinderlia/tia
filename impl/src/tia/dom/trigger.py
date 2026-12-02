@@ -830,17 +830,42 @@ class _TriggerState:
     columns: list[str] = field(default_factory=list)
     observed: list[str] = field(default_factory=list)
     table_meta: dict[str, Any] = field(default_factory=dict)
+    release: Any = None
 
 
 async def _early(state: _TriggerState, verdict: str) -> TriggerResult:
-    """Stop the case at the current stage with a factual verdict."""
+    """Stop the case at the current stage through the same tail as a normal end.
+
+    A stage that cannot go on still has to leave a closed case: undo what this
+    case wrote, record the verdict and the notes, and write the report.  Skipping
+    that tail used to leave the case open with empty notes, so its evidence and
+    the reason for the verdict never reached the store or the reports.
+    """
+    notes = state.notes
+    notes.setdefault("explanation", f"stopped at {verdict}")
+    rt = get_runtime()
+    if state.case_id:
+        residue = await _stage_p6_cleanup(state)
+        if state.release is not None:
+            await state.release()
+        rt.store.set_case_verdict(state.case_id, verdict, ceiling="EXECUTABLE")
+        rt.store.merge_case_notes(state.case_id, notes)
+        report = await state.kernel.report()
+        rt.store.set_case_report(state.case_id, report)
+        write_case_report(rt.store, state.case_id)
+        notes["account"] = os.environ.get("TIA_ACCOUNT") or "anonymous (no login)"
+        notes["observed_at"] = now_iso()
+        record_case(rt.store, {"sinkFile": state.sink_file}, verdict, notes)
+    else:
+        residue = None
+        report = await state.kernel.report()
     return TriggerResult(
         case_id=state.case_id,
         verdict=verdict,
-        residue=None,
-        report=await state.kernel.report(),
+        residue=residue,
+        report=report,
         stages=state.stages,
-        notes=state.notes,
+        notes=notes,
         trace=state.kernel.trace,
     )
 
@@ -1709,6 +1734,7 @@ async def _run_trigger(
         with contextlib.suppress(Exception):
             locks.release()
         lock_held = False
+    state.release = release_lock
     change: dict[str, Any] | None = None
     change_id: str | None = None
     db_error: str | None = None
