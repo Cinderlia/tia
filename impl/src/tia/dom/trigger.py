@@ -901,7 +901,6 @@ async def _stage_p1_locate(state: _TriggerState) -> TriggerResult | None:
             "form_parse",
             "flow_lookup",
             "trace_run",
-            "http_request",
         ],
         submit_schema=(
             '{"url": "<absolute page url>", "method": "GET|POST", '

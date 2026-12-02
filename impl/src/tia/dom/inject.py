@@ -1065,7 +1065,6 @@ async def _stage_i2_entry(
             "endpoint_search",
             "form_parse",
             "flow_lookup",
-            "http_request",
         ],
         submit_schema=(
             '{"method": "GET|POST", "url": "<absolute page url>", '

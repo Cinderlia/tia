@@ -383,7 +383,6 @@ async def _stage_d2_entry(
             "includer_trace",
             "form_parse",
             "flow_lookup",
-            "http_request",
             "trace_run",
         ],
         submit_schema=(
