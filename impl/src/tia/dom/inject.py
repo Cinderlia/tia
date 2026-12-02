@@ -2208,12 +2208,7 @@ async def _stage_i5_deliver(
         return data if isinstance(data, dict) else {}
 
     template_raw = notes.get("request_template")
-    if (
-        isinstance(template_raw, dict)
-        and not feedback
-        and not copy_only
-        and not chain_only
-    ):
+    if isinstance(template_raw, dict):
         try:
             request_template = parse_template(template_raw, base_url=base_url)
         except TemplateError as exc:
@@ -2363,80 +2358,34 @@ async def _stage_i5_deliver(
         return None, submitted_info, marked, "WRITE_NOT_REACHED"
 
     hops = build_hops(copy_paths=copy_paths, chain_steps=chain_steps)
-    copy_delivery: dict[str, Any] | None = None
-    chain_delivery: dict[str, Any] | None = None
-    skip_delivery = bool(hops)
-    if hops:
-        hop_walk = await _walk_hops(
-            kernel=kernel,
-            case_id=case_id,
-            base_url=base_url,
-            hops=hops,
-            payload=payload,
-            tag=tag,
-            verify_url=verify_url,
-            notes=notes,
-            stages=stages,
-        )
-        if hop_walk.get("failure"):
-            stage("I5", False, str(hop_walk.get("summary") or "a hop did not reach its write point"))
-            return None, dict(hop_walk.get("submitted") or {}), payload, str(hop_walk["failure"])
-        if copy_paths:
-            copy_delivery = hop_walk
-        if chain_steps:
-            chain_delivery = hop_walk
-
-    # I5 only sends the request I2 named.  Without a template there is nothing
-    # to send; the model-driven delivery loop is gone with the local path.
-    if not skip_delivery:
+    if not hops:
+        # I5 only sends the request I2 named, one hop at a time.
         stage("I5", False, "I2 named no request template")
         return None, {}, payload, "ENV_ERROR"
+    hop_walk = await _walk_hops(
+        kernel=kernel,
+        case_id=case_id,
+        base_url=base_url,
+        hops=hops,
+        payload=payload,
+        tag=tag,
+        verify_url=verify_url,
+        notes=notes,
+        stages=stages,
+    )
+    if hop_walk.get("failure"):
+        stage("I5", False, str(hop_walk.get("summary") or "a hop did not reach its write point"))
+        return None, dict(hop_walk.get("submitted") or {}), payload, str(hop_walk["failure"])
 
-    delivery: Delivery | None = None
+    delivery: Delivery | None = hop_walk.get("delivery")
     armed = False
-    submitted: dict[str, Any] = {}
-    accepted = False
-    probed = False
-    stored = 0
-    walked_delivery = copy_delivery if copy_delivery is not None else chain_delivery
-    if walked_delivery is not None:
-        delivery = walked_delivery.get("delivery")
-        probed = True
-        stored = int(walked_delivery["stored"] or 0)
-        submitted = dict(walked_delivery["submitted"] or {})
-        accepted = True
-    else:
-        probed = armed and delivery is not None and delivery.last is not None and bool(
-            delivery.last.probe_hit
-        )
-        stored = 0
-        if (
-            delivery is not None
-            and delivery.last is not None
-            and int(delivery.last.status or 0) < 400
-            and not probed
-        ):
-            # The application may write a different statement than the modelled
-            # one (or a new row); look for the tag in the stored data instead.
-            try:
-                stored = await _count_tagged_rows(kernel, str(target["table"]), tag)
-            except ToolCallError:
-                stored = 0
-        accepted = (
-            delivery is not None
-            and delivery.last is not None
-            and int(delivery.last.status or 0) < 400
-            and (not armed or probed or stored > 0)
-        )
+    submitted = dict(hop_walk.get("submitted") or {})
+    accepted = True
+    probed = True
+    stored = int(hop_walk["stored"] or 0)
     notes["write_signal"] = (
         "probe" if probed else ("db_read" if stored > 0 else ("status" if not armed else "none"))
     )
-    if copy_delivery is not None:
-        notes["write_signal"] = "copy_path"
-    elif chain_delivery is not None:
-        notes["write_signal"] = "chain"
-    if copy_delivery is None and delivery is not None:
-        submitted = dict((delivery.last.extra.get("raw") if delivery.last else {}) or {})
     if delivery is not None and delivery.last is not None and not submitted:
         submitted = {"http": {"status": delivery.last.status, "html": delivery.last.html}}
     if not accepted:
@@ -2466,7 +2415,7 @@ async def _stage_i5_deliver(
     state["extra_tables"] = extra_tables
     state["extra_rows"] = extra_rows
     status = submitted.get("http", {}).get("status") if armed else submitted.get("status")
-    stage("I5", True, f"POST {form.action} → {status} probe={armed}")
+    stage("I5", True, f"sent the hop that reached its write point → {status}")
     if armed and (submitted.get("queries") or []):
         query = (submitted.get("queries") or [{}])[0]
         notes["probe"] = {
