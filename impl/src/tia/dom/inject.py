@@ -3435,9 +3435,9 @@ async def _run_inject(
         notes["read_target"] = {"file": read_file, "line": read_line}
     params = [str(p) for p in raw_slice.get("params") or []]
     if not params:
-        for source in raw_slice.get("sources") or []:
-            if source.get("param"):
-                params.append(str(source["param"]))
+        for source_item in raw_slice.get("sources") or []:
+            if source_item.get("param"):
+                params.append(str(source_item["param"]))
     tag = _tag()
     notes.update({"tag": tag, "sink": f"{sink_file}:{sink_line}"})
 
@@ -3471,7 +3471,7 @@ async def _run_inject(
     target: dict[str, Any] | None = None
     path_failure = ""
     text = ""
-    window_data: dict[str, Any] = {}
+    source: dict[str, Any] = {}
     if write_facts.get("table") and write_facts.get("column"):
         try:
             window = await kernel.call(
@@ -3485,8 +3485,8 @@ async def _run_inject(
         except ToolCallError as exc:
             window = {}
             notes["i1_source_error"] = str(exc)
-        window_data = window if isinstance(window, dict) else {}
-        text = "\n".join(str(item.get("text", "")) for item in window_data.get("lines") or [])
+        source = window if isinstance(window, dict) else {}
+        text = "\n".join(str(item.get("text", "")) for item in source.get("lines") or [])
         target = {
             "table": str(write_facts["table"]),
             "column": str(write_facts["column"]),
