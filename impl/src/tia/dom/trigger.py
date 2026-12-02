@@ -159,27 +159,6 @@ def _observed_from_evidence(
     return order, columns
 
 
-def _pick_storage(
-    observed: list[str],
-    columns: dict[str, list[str]],
-    sink_code: str,
-    flow: dict[str, Any] | None,
-) -> tuple[str, list[str], str]:
-    """Choose the table the sink prints, preferring the evidence that names it."""
-    if flow:
-        table = str(flow.get("table") or flow.get("table_name") or "")
-        if table:
-            return table, [str(column) for column in flow.get("columns") or []], "flow"
-    for column in _SINK_COLUMN.findall(sink_code or ""):
-        for table, names in columns.items():
-            if column in names:
-                return table, [column], "read_metadata"
-    if observed:
-        table = observed[0]
-        return table, list(columns.get(table) or []), "read_metadata"
-    return "", [], ""
-
-
 async def _resolve_storage(
     kernel: Kernel,
     *,
@@ -427,31 +406,6 @@ def _payload_candidates(
         site or {}, context_kind, tag, payload_base=payload_base
     )
     return candidates[:limit]
-
-
-def _entry_variants(candidates: list[EntryCandidate], limit: int) -> list[EntryCandidate]:
-    """Add single-field variants: exclusive filters often accept only one key."""
-    out: list[EntryCandidate] = []
-    seen: set[tuple[str, tuple[tuple[str, str], ...]]] = set()
-    for candidate in candidates:
-        variants = [candidate]
-        if len(candidate.values) > 1:
-            for key, value in candidate.values.items():
-                variants.append(
-                    EntryCandidate(
-                        candidate.method,
-                        {key: value},
-                        max(10, candidate.confidence - 5),
-                        {key: "single-field"},
-                    )
-                )
-        for variant in variants:
-            marker = (variant.method, tuple(sorted(variant.values.items())))
-            if marker in seen:
-                continue
-            seen.add(marker)
-            out.append(variant)
-    return out[:limit]
 
 
 

@@ -199,40 +199,6 @@ class _Form:
     types: dict[str, str] = field(default_factory=dict)
 
 
-def _default_field_value(name: str, kind: str, value: str) -> str:
-    """A value the page is likely to accept when the planner leaves a field empty.
-
-    Mirrors what a browser would do with a form the user only partly fills: the
-    field's own type decides a plausible value instead of one constant string.
-    """
-    if value:
-        return value
-    lowered = (kind or "text").lower()
-    if lowered in {"hidden", "submit", "button", "image", "reset"}:
-        return value or "1"
-    if lowered in {"number", "range"}:
-        return "1"
-    if lowered == "email":
-        return "tia@example.test"
-    if lowered == "url":
-        return "http://localhost/"
-    if lowered == "tel":
-        return "10000000000"
-    if lowered == "date":
-        return "2020-01-01"
-    if lowered == "checkbox":
-        return "on"
-    if lowered == "radio":
-        return "on"
-    if lowered == "password":
-        return "tia-dev-pass"
-    if lowered in {"file"}:
-        return ""
-    if name.lower() in {"quantity", "qty", "amount", "price"}:
-        return "1"
-    return "tia"
-
-
 def _tag() -> str:
     """4-char lowercase alphanumeric: serves as evidence and passes common length limits."""
     alphabet = string.ascii_lowercase + string.digits
@@ -3571,12 +3537,12 @@ async def _run_inject(
         notes["payload_target"] = dict(target)
 
     # ---- I3 Length budget: pick the widest writable column that fits the payload ----
+    widths: dict[str, int | None] = {}
+    column_limits: dict[str, str] = {}
+    sink_class = sink_class_for(str(raw_slice.get("kind") or "Xss"))
+    constraints: dict[str, Any] = dict(payload_constraints or {})
     if read_payload and not feedback and not shape_hint:
         payload = _reuse_payload(read_payload)
-        widths: dict[str, int | None] = {}
-        column_limits: dict[str, str] = {}
-        sink_class = sink_class_for(str(raw_slice.get("kind") or "Xss"))
-        constraints: dict[str, Any] = dict(payload_constraints or {})
         stage("I3", True, "reused the payload that already ran in the trigger")
         notes["payload_reused"] = True
     elif not feedback and not shape_hint:
@@ -3586,10 +3552,6 @@ async def _run_inject(
             flush=True,
         )
         payload = _reuse_payload(DEFAULT_PAYLOAD)
-        widths: dict[str, int | None] = {}
-        column_limits: dict[str, str] = {}
-        sink_class = sink_class_for(str(raw_slice.get("kind") or "Xss"))
-        constraints: dict[str, Any] = dict(payload_constraints or {})
         notes["payload_default"] = True
         _stage_trace(notes, "I3", "no trigger payload; default payload used")
     else:
