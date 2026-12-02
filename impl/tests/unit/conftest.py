@@ -270,8 +270,9 @@ class _RequestModel:
                 ],
                 "why": "the value closes the numeric comparison",
             }
+        base = re.search(r"BASE URL: (\S+)", user)
         page = re.search(r"PAGE \d+ (\S+)", user)
-        action = page.group(1) if page else "http://target/home.php"
+        action = base.group(1) if base else (page.group(1) if page else "http://target/home.php")
         found = re.search(r"SLICE PARAMETERS: ([^(\n]+)", user)
         params = [item.strip() for item in (found.group(1).split(",") if found else []) if item.strip()]
         table = ""

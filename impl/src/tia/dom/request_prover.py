@@ -14,7 +14,7 @@ from __future__ import annotations
 import contextlib
 import secrets
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 from tia.ad.llm import LlmClient
 from tia.cap.blind import blind_check
@@ -68,7 +68,7 @@ def _accept_value(reply: dict[str, Any]) -> tuple[bool, str]:
     return True, ""
 
 
-def _accept_request(reply: dict[str, Any]) -> tuple[bool, str]:
+def _accept_request(reply: dict[str, Any], base_url: str = "") -> tuple[bool, str]:
     """A request is well formed when the local executor could send it."""
 
     method = str(reply.get("method") or "").upper()
@@ -77,6 +77,21 @@ def _accept_request(reply: dict[str, Any]) -> tuple[bool, str]:
     action = str(reply.get("action") or reply.get("url") or "").strip()
     if not action.startswith(("http://", "https://")):
         return False, "action must be an absolute http(s) URL"
+    if base_url:
+        base = urlparse(base_url)
+        target = urlparse(action)
+        loopback = {"localhost", "127.0.0.1", "::1"}
+        host_ok = target.hostname == base.hostname or (
+            base.hostname in loopback and target.hostname in loopback
+        )
+        if not host_ok:
+            return False, f"action must stay on {base.hostname}"
+        base_path = base.path.rstrip("/")
+        if base_path and target.path != base_path and not target.path.startswith(
+            base_path + "/"
+        ):
+            return False, f"action must stay under {base_path}/"
+
     if not str(reply.get("carrier") or "").strip():
         return False, "name the request field that carries the value"
     extras = reply.get("extras") or {}
@@ -209,11 +224,12 @@ async def run_request_prover(
                 f"SOURCE WINDOW ({sink_file}:{max(1, sink_line - 20)}-{sink_line + 20})",
                 source_text[:2400],
                 f"SLICE PARAMETERS: {', '.join(params) or '(none)'}",
+                f"BASE URL: {base_url}",
             ]
         ),
         tools=["source_read", "source_grep", "http_request", "form_parse"],
         submit_schema='{"method":"POST","action":"<absolute url of the page that runs the sink>","carrier":"<field name>","extras":{"<field>":"<value>"},"statement":"<the executed SQL>","table":"<table the statement writes, or empty>"}',
-        validate=_accept_request,
+        validate=lambda reply: _accept_request(reply, base_url),
         notes=notes,
     )
     if reply is not None:
