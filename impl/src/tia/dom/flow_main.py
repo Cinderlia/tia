@@ -65,6 +65,19 @@ def _proven_payload(store: Any, probe: Any) -> str:
     return _read_payload(notes)
 
 
+def _trigger_write(probe: Any) -> dict[str, Any]:
+    """The statement trigger executed, with its payload placeholder still in place."""
+
+    notes = dict(getattr(probe, "notes", None) or {})
+    craft = notes.get("p4_craft") or {}
+    return {
+        "sql": str(notes.get("write_sql_template") or craft.get("sql") or ""),
+        "table": str(notes.get("write_table") or ""),
+        "column": str(notes.get("payload_column") or craft.get("column") or ""),
+        "max_chars": craft.get("max_chars"),
+    }
+
+
 @dataclass
 class FlowSeedResult:
     sites: int = 0
@@ -619,6 +632,7 @@ async def run_flow_queue(
                     verify_entry=_entry,
                     verify_values=(_probe.notes or {}).get("read_entry_values"),
                     read_sql=(_probe.notes or {}).get("read_sql") or "",
+                    trigger_write=_trigger_write(_probe),
                     read_payload=_proven_payload(store, _probe),
                     read_trace=(_probe.notes or {}).get("read_trace_slice") or {},
                     read_slice=dict(_target_raw),
@@ -646,6 +660,7 @@ async def run_flow_queue(
                 verify_entry=entry,
                 verify_values=(probe.notes or {}).get("read_entry_values"),
                 read_sql=(probe.notes or {}).get("read_sql") or "",
+                trigger_write=_trigger_write(probe),
                 read_payload=_proven_payload(store, probe),
                 read_trace=(probe.notes or {}).get("read_trace_slice") or {},
                 read_slice=dict(target_raw),

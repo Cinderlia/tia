@@ -1689,6 +1689,8 @@ async def _run_trigger(
             str(shape): payload for shape, payload in payloads
         }
         write_sql = str(craft.get("sql") or "")
+        notes["write_sql_template"] = write_sql
+        notes["write_table"] = state.table
         payload_column = str(craft.get("column") or payload_column)
         notes["payload_column"] = payload_column
         notes["column_chosen_by"] = "llm_p4"

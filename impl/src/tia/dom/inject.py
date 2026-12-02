@@ -908,6 +908,7 @@ async def _stage_i2_entry(
     feedback: str = "",
     prior: str | None = None,
     constraint_task: str = "",
+    trigger_write: dict[str, Any] | None = None,
 ) -> tuple[list[_Form], list[str], dict[str, str], str, str]:
     """I2 Entry reconstruction: locate the write page, then read its form.
 
@@ -1027,6 +1028,22 @@ async def _stage_i2_entry(
                 for item in accounts
             )
         )
+    write_facts = dict(trigger_write or {})
+    if write_facts.get("sql"):
+        context_parts.append(
+            "statement trigger executed (payload placeholder kept):"
+            + chr(10)
+            + str(write_facts["sql"])
+        )
+        if write_facts.get("table") and write_facts.get("column"):
+            context_parts.append(
+                "the value must land in "
+                f"{write_facts['table']}.{write_facts['column']}"
+            )
+        if write_facts.get("max_chars"):
+            context_parts.append(
+                f"that column accepts about {write_facts['max_chars']} characters"
+            )
     if feedback:
         context_parts.append("previous attempt failed:" + chr(10) + feedback)
     context_parts.append("source around the sink:" + chr(10) + text)
@@ -1063,7 +1080,9 @@ async def _stage_i2_entry(
                 "server parses that value as JSON, for example params: {<json "
                 "field>: '{\"text\": \"" + PAYLOAD_JSON + "\"}'}. Do not put the "
                 "payload, a probe value or a tag anywhere else; the other values "
-                "only navigate. If the page has no form, still name the request a "
+                "only navigate. Place the placeholder so the value lands in the same "
+                "column as the statement above: that column is already proven to be "
+                "rendered by the read page. Do not move the payload to another column. If the page has no form, still name the request a "
                 "browser would make when it is submitted. Example shape: {method: "
                 "POST, url: <absolute page url>, query: {<GET parameter>: <value>}, "
                 "params: {<POST form field>: <value>, <field that carries the "
@@ -3361,6 +3380,7 @@ async def _run_inject(
     verify_values: dict[str, str] | None = None,
     read_sql: str | list[str] = "",
     read_trace: dict[str, Any] | None = None,
+    trigger_write: dict[str, Any] | None = None,
     read_slice: dict[str, Any] | None = None,
     payload_constraints: dict[str, Any] | None = None,
     slice_id: str | None = None,
@@ -3443,19 +3463,70 @@ async def _run_inject(
         result.verdict = baseline_failure
         return await _finish(kernel, result, cleanup=False)
 
-    # ---- I1 Write path symbolic: find INSERT target in source ----
-    target, params, path_failure, text, source = await _stage_i1_write_path(
-        kernel=kernel,
-        raw_slice=raw_slice,
-        sink=sink,
-        sink_file=sink_file,
-        sink_line=sink_line,
-        params=params,
-        pair_hints=pair_hints or [],
-        stages=stages,
-        notes=notes,
-    )
-    _stage_trace(notes, "I1", "target resolved" if target else "no target", path_failure)
+    # ---- I1 is retired here: the statement trigger ran names the storage ----
+    # Trigger already proved that a value written into this table.column is
+    # rendered by the read page. The inject side only has to reproduce the
+    # write through an application request, so the target is a fact.
+    write_facts = dict(trigger_write or {})
+    target: dict[str, Any] | None = None
+    path_failure = ""
+    text = ""
+    window_data: dict[str, Any] = {}
+    if write_facts.get("table") and write_facts.get("column"):
+        try:
+            window = await kernel.call(
+                "source_read",
+                {
+                    "file": sink_file,
+                    "line_from": max(1, sink_line - 40),
+                    "line_to": sink_line + 10,
+                },
+            )
+        except ToolCallError as exc:
+            window = {}
+            notes["i1_source_error"] = str(exc)
+        window_data = window if isinstance(window, dict) else {}
+        text = "\n".join(str(item.get("text", "")) for item in window_data.get("lines") or [])
+        target = {
+            "table": str(write_facts["table"]),
+            "column": str(write_facts["column"]),
+            "columns": [str(write_facts["column"])],
+            "source": "trigger_write_sql",
+        }
+        notes["target"] = target
+        notes["trigger_write_sql"] = str(write_facts.get("sql") or "")
+        notes["trigger_max_chars"] = write_facts.get("max_chars")
+        kernel.set_write_targets(
+            [{"table": target["table"], "column": target["column"], "mode": "delete"}]
+        )
+        stages.append(
+            StageRecord(
+                stage="I1",
+                ok=True,
+                note=(
+                    "trigger write sql names "
+                    f"{target['table']}.{target['column']}"
+                ),
+            )
+        )
+        _stage_trace(
+            notes,
+            "I1",
+            f"target from trigger write sql: {target['table']}.{target['column']}",
+        )
+    else:
+        target, params, path_failure, text, source = await _stage_i1_write_path(
+            kernel=kernel,
+            raw_slice=raw_slice,
+            sink=sink,
+            sink_file=sink_file,
+            sink_line=sink_line,
+            params=params,
+            pair_hints=pair_hints or [],
+            stages=stages,
+            notes=notes,
+        )
+        _stage_trace(notes, "I1", "target resolved" if target else "no target", path_failure)
     if path_failure:
         result.verdict = path_failure
         return await _finish(kernel, result)
@@ -3483,6 +3554,7 @@ async def _run_inject(
         text=text,
         params=params,
         verify_url=verify_url,
+        trigger_write=write_facts,
         notes=notes,
         stages=stages,
     )
@@ -3885,6 +3957,7 @@ async def run_inject(
     verify_values: dict[str, str] | None = None,
     read_sql: str | list[str] = "",
     read_trace: dict[str, Any] | None = None,
+    trigger_write: dict[str, Any] | None = None,
     read_slice: dict[str, Any] | None = None,
     payload_constraints: dict[str, Any] | None = None,
     slice_id: str | None = None,
@@ -3924,6 +3997,7 @@ async def run_inject(
             payload_constraints=payload_constraints,
             read_sql=read_sql,
             read_trace=read_trace,
+            trigger_write=trigger_write,
             read_slice=read_slice,
             slice_id=slice_id,
             learning=learning,
