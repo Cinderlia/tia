@@ -204,7 +204,7 @@ async def test_the_model_can_abandon_a_dead_path_at_d2(
     result = await run_direct(
         SLICE, base_url="http://127.0.0.1/xvwa/vulnerabilities/cmdi/", client=DirectClient()
     )
-    assert result.verdict == "NOT_ATTEMPTED"
+    assert result.verdict == "INFEASIBLE"
     assert result.notes["abandoned"] == {
         "stage": "D2",
         "why": "the sink only prints encoded output",
@@ -234,5 +234,5 @@ async def test_the_model_can_abandon_a_dead_path_at_d3(
     result = await run_direct(
         SLICE, base_url="http://127.0.0.1/xvwa/vulnerabilities/cmdi/", client=DirectClient()
     )
-    assert result.verdict == "NOT_ATTEMPTED"
+    assert result.verdict == "INFEASIBLE"
     assert result.notes["abandoned"]["stage"] == "D3"

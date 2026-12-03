@@ -330,7 +330,7 @@ async def _abandon(
     """The model said the path cannot work; record that as unproven, not as safe."""
     notes["abandoned"] = {"stage": stage, "why": str(notes.get(f"{stage.lower()}_give_up") or "")}
     stages.append(StageRecord(stage, False, f"abandoned: {notes['abandoned']['why']}"))
-    return await _finish(kernel, case_id, "NOT_ATTEMPTED", stages, notes)
+    return await _finish(kernel, case_id, "INFEASIBLE", stages, notes)
 
 
 async def _stage_d2_entry(

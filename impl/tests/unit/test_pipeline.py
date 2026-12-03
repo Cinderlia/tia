@@ -282,3 +282,14 @@ async def test_a_slice_that_kept_failing_is_parked_not_judged(tmp_path: Path) ->
     row = store.list_slice_rows(run_id="run-1")[0]
     assert row["status"] == "deferred"
     assert row["verdict"] == "PENDING"
+
+
+def test_drain_timeout_covers_the_soft_deadline() -> None:
+    import time
+
+    from tia.dom.pipeline import _drain_timeout
+
+    now = time.monotonic()
+    assert _drain_timeout(now + 100.0, 5.0) >= 100.0
+    parked = _drain_timeout(now - 50.0, 5.0)
+    assert 5.0 <= parked < 6.5

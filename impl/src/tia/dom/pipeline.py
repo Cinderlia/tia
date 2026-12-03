@@ -673,6 +673,16 @@ async def run_trigger_round(
     )
 
 
+def _drain_timeout(soft_deadline: float, grace: float) -> float:
+    """Wait until the soft deadline, then give the consumers `grace` seconds to finish.
+
+    The old wait measured `grace` from the moment the consumers started, so a
+    long run was cancelled a few minutes in and left a leased slice behind.
+    """
+
+    return max(soft_deadline - time.monotonic(), 0.0) + max(grace, 1.0)
+
+
 async def _consume_rounds(
     *,
     store: Any,
@@ -1003,7 +1013,7 @@ async def run_pipeline(
     ) if not resume else None
     drained = False
     if consumers:
-        _done, still = await asyncio.wait(consumers, timeout=max(grace, 1.0))
+        _done, still = await asyncio.wait(consumers, timeout=_drain_timeout(soft_deadline, grace))
         for task in still:
             drained = True
             task.cancel()
