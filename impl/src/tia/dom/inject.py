@@ -556,8 +556,7 @@ async def _stage_i1_write_path(
                 context=(
                     f"sink: {sink_file}:{sink_line}\n"
                     f"slice params: {params}\n"
-                    f"slice: {json.dumps({key: raw_slice.get(key) for key in ('kind', 'sink', 'params')}, ensure_ascii=False)}\n"
-                    f"source window:\n{text[:6000]}"
+                    f"slice: {json.dumps({key: raw_slice.get(key) for key in ('kind', 'sink', 'params')}, ensure_ascii=False)}"
                 ),
                 tools=["source_read", "source_grep", "db_schema"],
                 submit_schema=(
@@ -689,7 +688,7 @@ async def _stage_i3_payload(
         f"({column_limits.get(str(target.get('column') or ''), '?')})",
         f"context the output sits in: {constraints.get('context_kind') or notes.get('context_kind') or 'unknown'}",
         f"column length budget: {budget_value if budget_value is not None else 'unknown'}",
-        "sink source:" + chr(10) + str(notes.get("read_sink_code") or text or ""),
+        "sink code:" + chr(10) + str(notes.get("read_sink_code") or ""),
     ]
     if feedback:
         context.append("what failed last time on the read page:" + chr(10) + feedback)
@@ -1015,7 +1014,6 @@ async def _stage_i2_entry(
             )
     if feedback:
         context_parts.append("previous attempt failed:" + chr(10) + feedback)
-    context_parts.append("source around the sink:" + chr(10) + text)
     await run_investigation(
         model,
         _investigate_call,
@@ -2088,8 +2086,6 @@ async def _retry_with_a_new_value(
         "response excerpt: " + str(response.get("body") or "")[:600],
         "write point error: " + str(evidence.get("error") or "(no statement)"),
         "value the last round sent: " + payload,
-        "source around the sink:",
-        text[:3000],
     ]
     await run_investigation(
         model,
@@ -3246,7 +3242,6 @@ async def _stage_i0_5_constraints(
     previous = [str(item) for item in notes.get("i0_5_previous") or []]
     if previous:
         context_parts.append("constraints tried before (still hidden):" + chr(10) + chr(10).join(previous))
-    context_parts.append("source around the sink:" + chr(10) + text)
     await run_investigation(
         LlmClient.from_env(),
         call,

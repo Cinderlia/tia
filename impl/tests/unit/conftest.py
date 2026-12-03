@@ -276,7 +276,7 @@ class _RequestModel:
         found = re.search(r"SLICE PARAMETERS: ([^(\n]+)", user)
         params = [item.strip() for item in (found.group(1).split(",") if found else []) if item.strip()]
         table = ""
-        if "INSERT INTO blog" in user or "UPDATE blog" in user:
+        if re.search(r"SINK FILE: \S*blog", user):
             table = "blog"
         return {
             "method": "POST",

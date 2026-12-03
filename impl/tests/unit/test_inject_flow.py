@@ -386,8 +386,8 @@ async def test_inject_finds_the_form_that_targets_the_write_handler(runtime: Any
 async def _fake_trigger_investigation(model: Any, call: Any, **kwargs: Any) -> dict[str, Any] | None:
     stage = str(kwargs.get("stage") or "")
     context = str(kwargs.get("context") or "")
-    table = ""
-    match = re.search(r"(?:from|into)\s+`?(\w+)`?", context, re.I)
+    table = "comments"
+    match = re.search(r"from\s+`?(\w+)`?", context, re.I)
     if match:
         table = match.group(1)
     if stage.startswith("P1"):

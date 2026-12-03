@@ -68,15 +68,12 @@ async def run_direct(
         stages.append(StageRecord("D1", False, "slice has no sink file"))
         return await _finish(kernel, case_id, "NOT_EXECUTED", stages, notes)
 
-    window = await kernel.call("source_read", {"file": file, "around": {"line": line, "n": 40}})
-    text = "\n".join(str(item.get("text", "")) for item in window.get("lines", []))
     params = [str(item) for item in (raw.get("params") or [])]
     notes.update(
         {
             "sink_file": file,
             "sink": f"{file}:{line}",
             "sink_code": sink_code,
-            "source_window_sha256": window.get("sha256"),
             "params": params,
         }
     )
@@ -89,7 +86,6 @@ async def run_direct(
         file=file,
         line=line,
         sink_code=sink_code,
-        text=text,
         params=params,
         notes=notes,
         stages=stages,
@@ -165,7 +161,6 @@ async def run_direct(
             file=file,
             line=line,
             sink_code=sink_code,
-            text=text,
             template=template,
             previous=final,
             notes=notes,
@@ -189,7 +184,6 @@ async def run_direct(
                 file=file,
                 line=line,
                 sink_code=sink_code,
-                text=text,
                 params=params,
                 notes=notes,
                 stages=stages,
@@ -206,7 +200,6 @@ async def run_direct(
             file=file,
             line=line,
             sink_code=sink_code,
-            text=text,
             template=template,
             previous=final,
             notes=notes,
@@ -326,7 +319,6 @@ async def _stage_d2_entry(
     file: str,
     line: int,
     sink_code: str,
-    text: str,
     params: list[str],
     notes: dict[str, Any],
     stages: list[StageRecord],
@@ -356,8 +348,6 @@ async def _stage_d2_entry(
         f"sink code: {sink_code}",
         f"params named by the slice: {', '.join(params) or '(none)'}",
         f"accounts: {json.dumps(accounts, ensure_ascii=False)}",
-        "source around the sink:",
-        text[:4000],
     ]
     if feedback:
         context.insert(0, f"the last request failed: {feedback}")
@@ -409,7 +399,6 @@ async def _stage_d3_payload(
     file: str,
     line: int,
     sink_code: str,
-    text: str,
     template: RequestTemplate,
     previous: dict[str, Any],
     notes: dict[str, Any],
@@ -444,7 +433,6 @@ async def _stage_d3_payload(
     ]
     if previous.get("chain_html"):
         context.append(f"markup around the value: {str(previous.get('chain_html'))[:800]}")
-    context.extend(["source around the sink:", text[:4000]])
     await run_investigation(
         model,
         kernel.call,

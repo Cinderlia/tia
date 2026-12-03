@@ -169,7 +169,6 @@ async def _resolve_storage(
     sink_line: int,
     sink_code: str,
     read_lines: list[dict[str, Any]],
-    inference_text: str,
     params: list[str],
     flow: dict[str, Any] | None,
     notes: dict[str, Any],
@@ -234,7 +233,6 @@ async def _decide_storage(
     storage: dict[str, Any],
     sink: dict[str, Any],
     sink_code: str,
-    inference_text: str,
     flow: dict[str, Any] | None,
     notes: dict[str, Any],
 ) -> dict[str, Any] | None:
@@ -257,7 +255,6 @@ async def _decide_storage(
         f"observed columns: {json.dumps(by_table, ensure_ascii=False)[:1200]}",
         f"executed statements: {chr(10).join(executed) or '(none)'}",
         f"returned rows: {chr(10).join(rows) or '(none)'}",
-        f"source window: {inference_text[:2000]}",
     ]
     if flow and flow.get("table"):
         context_parts.append(f"flow hint: table {flow.get('table')} columns {flow.get('columns')}")
@@ -859,9 +856,6 @@ async def _stage_p1_locate(state: _TriggerState) -> TriggerResult | None:
                 for item in accounts
             )
         )
-    context_parts.append(
-        "source around the sink and slice nodes:" + chr(10) + state.inference_text
-    )
     await run_investigation(
         LlmClient.from_env(),
         _investigate_call,
@@ -962,7 +956,6 @@ async def _stage_p2_page(state: _TriggerState) -> TriggerResult | None:
             sink_file=state.sink_file,
             sink_line=state.sink_line,
             sink_code=str(state.sink.get("code") or ""),
-            source_window=state.inference_text,
             page_hint=(state.read_location.why if state.read_location else ""),
             feedback=feedback_text,
             accounts=public_catalog(get_runtime().settings.accounts_path),
@@ -1008,7 +1001,6 @@ async def _stage_p2b_storage(state: _TriggerState) -> TriggerResult | None:
             sink_line=state.sink_line,
             sink_code=str(state.sink.get("code") or ""),
             read_lines=state.read_lines,
-            inference_text=state.inference_text,
             params=state.params,
             flow=state.flow,
             notes=state.notes,
@@ -1018,7 +1010,6 @@ async def _stage_p2b_storage(state: _TriggerState) -> TriggerResult | None:
             storage=state.storage,
             sink=state.sink,
             sink_code=str(state.sink.get("code") or ""),
-            inference_text=state.inference_text,
             flow=state.flow,
             notes=state.notes,
         )
@@ -1052,7 +1043,6 @@ async def _stage_p2b_storage(state: _TriggerState) -> TriggerResult | None:
             sink_file=state.sink_file,
             sink_line=state.sink_line,
             sink_code=str(state.sink.get("code") or ""),
-            source_window=state.inference_text,
             page_hint=(state.read_location.why if state.read_location else ""),
             feedback=feedback_text,
         )
@@ -1382,7 +1372,6 @@ async def _stage_p5_read_request(
             "executed read SQL: "
             + "; ".join(str(item.get("sql") or "") for item in state.read_evidence.get("reads") or [])
         )
-    context_parts.append("source of the read point:" + chr(10) + state.inference_text)
     await run_investigation(
         LlmClient.from_env(),
         call,

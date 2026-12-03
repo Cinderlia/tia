@@ -180,12 +180,7 @@ async def run_request_prover(
             )
         )
 
-    # P1 read the sink window; the model will name the statement and its carrier ----
-    source = await kernel.call(
-        "source_read", {"file": sink_file, "around": {"line": sink_line, "n": 40}}
-    )
-    source_text = "\n".join(str(line["text"]) for line in source["lines"])
-    notes["source_sha256"] = source["sha256"]
+    # P1 the sink line is the only source fact the framework needs -----------------
     probe_line = _target_line(raw_slice, sink_line)
     if probe_line <= 0:
         stages.append(StageRecord("P1", False, "no line to watch for this slice"))
@@ -221,8 +216,6 @@ async def run_request_prover(
         context="\n".join(
             [
                 f"SINK FILE: {sink_file}",
-                f"SOURCE WINDOW ({sink_file}:{max(1, sink_line - 20)}-{sink_line + 20})",
-                source_text[:2400],
                 f"SLICE PARAMETERS: {', '.join(params) or '(none)'}",
                 f"BASE URL: {base_url}",
             ]
@@ -320,7 +313,6 @@ async def run_request_prover(
                         f"STATEMENT {request['statement']}",
                         f"SINK ({sink_file}:{sink_line})",
                         str(sink.get("code") or ""),
-                        f"SOURCE WINDOW\n{source_text[:2400]}",
                         feedback,
                     ]
                 ).strip(),
