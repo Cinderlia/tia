@@ -489,7 +489,12 @@ async def _fetch_verify(
     try:
         if method.upper() == "GET":
             fetched = await kernel.call(
-                "http_request", {"method": "GET", "url": base_url, "params": values}
+                "http_request",
+                {
+                    "method": "GET",
+                    "url": base_url,
+                    "params": values,
+                },
             )
         else:
             fetched = await kernel.call(
