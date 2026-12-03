@@ -32,8 +32,13 @@ def test_a_missing_map_yields_no_hint() -> None:
     assert candidate_lines({}, file="app/home.php", line=61) == ""
 
 
-def test_a_sink_without_evidence_gets_no_hint() -> None:
-    assert candidate_lines(MAP, file="app/home.php", line=99) == ""
+def test_a_file_without_evidence_gets_no_hint() -> None:
+    assert candidate_lines(MAP, file="app/missing.php") == ""
+
+
+def test_a_known_file_still_hints_another_line() -> None:
+    hint = candidate_lines(MAP, file="app/home.php", line=99)
+    assert "http://x/home" in hint
 
 
 def test_the_hint_is_marked_as_a_reference() -> None:
