@@ -17,15 +17,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
 import tempfile
-from urllib.parse import urlencode
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
 from tia.ad.http import HttpClient
 from tia.ad.login import login
@@ -33,6 +34,7 @@ from tia.ad.opcode_trace import OpcodeTraceAdapter, TraceRequest, TraceTarget
 from tia.inf.accounts import Account, load_accounts
 
 BATCH = 16
+_SKIP_URL = re.compile(r"log(?:_?out|off)|sign_?out|quit", re.IGNORECASE)
 _SINK = re.compile(r"^(?P<file>[^:\s]+):(?P<line>\d+)")
 _TRACE_LINE = re.compile(r"^(?P<file>[^|\s]+?):(?P<line>\d+)\s*\|")
 _PROBER = Path(__file__).resolve().parent.parent / "tools" / "noir-prober" / "noir_prober.py"
@@ -217,13 +219,18 @@ def main() -> int:
             if not scan(args.app, args.base_url, noir_json):
                 return 3
         print(f"noir: {len(json.loads(noir_json.read_text(encoding='utf-8')).get('endpoints') or [])} endpoints")
-        endpoints = probe(noir_json, cookie_header(cookies), args.timeout, workdir)[: args.max_endpoints]
+        endpoints = [
+            item
+            for item in probe(noir_json, cookie_header(cookies), args.timeout, workdir)
+            if not _SKIP_URL.search(str(item.get("url") or ""))
+        ][: args.max_endpoints]
         print(f"prober kept {len(endpoints)} endpoints (account={account or 'anonymous'})")
 
         adapter = OpcodeTraceAdapter()
         client = HttpClient(timeout=args.timeout)
         mapping: dict[str, list[dict[str, Any]]] = defaultdict(list)
         requests = 0
+        prefix = f"map-{os.getpid()}-"
         for index, endpoint in enumerate(endpoints):
             url = str(endpoint.get("url") or "")
             for method, query, form in attempts(endpoint):
@@ -236,7 +243,8 @@ def main() -> int:
                         )
                         for name in batch
                     )
-                    name = f"map-{index}-{method}-{batch_index}.log"
+                    name = f"{prefix}{index}-{method}-{batch_index}.log"
+                    adapter.delete_output(name)
                     try:
                         adapter.arm(TraceRequest(output=name, targets=targets, max_lines=4000))
                     except Exception as exc:  # noqa: BLE001 - offline helper
@@ -252,6 +260,19 @@ def main() -> int:
                             cookies=cookies,
                             max_bytes=2048,
                         )
+                        if getattr(response, "status", 0) == 302 and account and args.accounts:
+                            entry = next(item for item in accounts if item.label == account)
+                            again = login(entry)
+                            if again.ok:
+                                cookies = again.cookies
+                                response = client.fetch(
+                                    method,
+                                    url,
+                                    params=query,
+                                    body=urlencode(form) if form else None,
+                                    cookies=cookies,
+                                    max_bytes=2048,
+                                )
                         raw = adapter.read_output(name) or ""
                     except Exception as exc:  # noqa: BLE001 - offline helper
                         print(f"request failed {url}: {exc}", file=sys.stderr)
@@ -260,6 +281,8 @@ def main() -> int:
                         adapter.disarm()
                     requests += 1
                     hits = executed_lines(raw)
+                    if os.environ.get("TIA_MAP_DEBUG"):
+                        print(f"debug {index} {method} batch={batch_index} url={url} status={getattr(response, 'status', 0)} lines={len(raw.splitlines())} files={list(hits)[:2]}")
                     for file_name in batch:
                         executed: set[int] = set()
                         for path, lines in hits.items():
