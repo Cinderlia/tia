@@ -41,7 +41,7 @@ _PROBER = Path(__file__).resolve().parent.parent / "tools" / "noir-prober" / "no
 
 
 def sinks_from_navi(root: Path) -> dict[str, set[int]]:
-    """Every sink location in every chain: read sinks and write points alike."""
+    """Every sink file in every chain, with the sink lines kept for the trace window."""
 
     found: dict[str, set[int]] = defaultdict(set)
     for graph in sorted(root.glob("*/taint-analysis-graphs.json")):
@@ -288,20 +288,19 @@ def main() -> int:
                         for path, lines in hits.items():
                             if _same_file(path, file_name):
                                 executed |= lines
-                        for line in sorted(sinks[file_name]):
-                            if line in executed or line - 1 in executed or line + 1 in executed:
-                                key = f"{file_name}:{line}"
-                                mapping[key].append(
-                                    {
-                                        "url": url,
-                                        "method": method,
-                                        "params": {**query, **form},
-                                        "account": account,
-                                        "status": int(getattr(response, "status", 0) or 0),
-                                        "executed": f"{file_name}:{line}",
-                                        "hits": len([n for n in executed if abs(n - line) <= 1]),
-                                    }
-                                )
+                        if not executed:
+                            continue
+                        mapping[file_name].append(
+                            {
+                                "url": url,
+                                "method": method,
+                                "params": {**query, **form},
+                                "account": account,
+                                "status": int(getattr(response, "status", 0) or 0),
+                                "lines": sorted(executed)[:20],
+                                "hits": len(executed),
+                            }
+                        )
 
     for items in mapping.values():
         items.sort(key=lambda item: (-int(item.get("hits") or 0), str(item.get("url") or "")))
@@ -323,7 +322,7 @@ def main() -> int:
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     print(
-        f"mapped {len(mapping)}/{sum(len(v) for v in sinks.values())} sinks "
+        f"mapped {len(mapping)}/{len(sinks)} sink files "
         f"from {len(endpoints)} endpoints in {requests} requests -> {args.output}"
     )
     return 0

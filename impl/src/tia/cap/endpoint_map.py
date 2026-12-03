@@ -16,6 +16,7 @@ from typing import Any
 from tia.cap.registry import ToolOutput
 
 ENV = "TIA_ENDPOINT_MAP"
+MAX_HINT_CHARS = 900
 DEFAULT_PATH = Path(__file__).resolve().parents[2] / "var" / "endpoint-map.json"
 _CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 
@@ -63,9 +64,13 @@ def candidates(
     exact = f"{file}:{line}" if line else ""
     ranked: list[tuple[int, str, dict[str, Any]]] = []
     for key, items in sinks.items():
-        if not str(key).startswith(f"{file}:"):
+        key_text = str(key)
+        if key_text == file:
+            distance = 0
+        elif key_text.startswith(f"{file}:"):
+            distance = 0 if key_text == exact else abs(_line_of(key_text) - line)
+        else:
             continue
-        distance = 0 if key == exact else abs(_line_of(str(key)) - line)
         for item in items or []:
             if isinstance(item, dict):
                 ranked.append((distance, str(key), item))
@@ -94,16 +99,26 @@ def candidate_lines(
     if not found:
         return ""
     rows = [
-        "previously observed endpoints that executed this file (reference only: "
-        "use another url if the source or the response says so):"
+        "these endpoints were observed reaching the file where this sink lives "
+        "(the source code is authoritative; treat them as references only and "
+        "name a different url when the source or a response says so):"
     ]
+    truncated = False
     for item in found:
         params = item.get("params")
         rows.append(
             f"- {item.get('method') or 'GET'} {item.get('url')} "
             f"params={json.dumps(params or {}, ensure_ascii=False)} "
-            f"account={item.get('account') or '-'} executed={item.get('sink')}"
+            f"account={item.get('account') or '-'}"
         )
+        if sum(len(row) + 1 for row in rows) > MAX_HINT_CHARS:
+            rows.pop()
+            truncated = True
+            break
+    if len(rows) == 1:
+        return ""
+    if truncated:
+        rows.append("- (more candidates omitted)")
     return "\n".join(rows)
 
 

@@ -82,9 +82,10 @@ def test_p1_prompt_carries_a_hint_from_another_line(
     asyncio.run(trigger._stage_p1_locate(_trigger_state()))
 
     assert seen, "P1 never called the model"
-    assert "previously observed endpoints" in seen[0]
+    assert "were observed reaching the file" in seen[0]
     assert URL in seen[0]
-    assert f"{SINK}:999" in seen[0]
+    assert ":999" not in seen[0]
+    assert "executed=" not in seen[0]
 
 
 def test_d2_prompt_carries_a_hint_from_another_line(
@@ -114,5 +115,5 @@ def test_d2_prompt_carries_a_hint_from_another_line(
     )
 
     assert seen, "D2 never called the model"
-    assert "previously observed endpoints" in seen[0]
+    assert "were observed reaching the file" in seen[0]
     assert URL in seen[0]

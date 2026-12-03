@@ -4,7 +4,7 @@ from tia.cap.endpoint_map import candidate_lines, candidates
 
 MAP = {
     "sinks": {
-        "app/home.php:61": [
+        "app/home.php": [
             {"url": "http://x/home", "method": "GET", "params": {"a": "1"}, "account": "admin", "hits": 3}
         ],
         "app/home.php:62": [
@@ -17,7 +17,7 @@ MAP = {
 }
 
 
-def test_the_exact_line_comes_first() -> None:
+def test_the_file_record_comes_before_a_line_record() -> None:
     found = candidates(MAP, file="app/home.php", line=61)
     assert [item["url"] for item in found] == ["http://x/home", "http://x/list"]
     assert found[0]["same_line"] is True
@@ -43,5 +43,15 @@ def test_a_known_file_still_hints_another_line() -> None:
 
 def test_the_hint_is_marked_as_a_reference() -> None:
     hint = candidate_lines(MAP, file="app/home.php", line=61)
-    assert "reference only" in hint
+    assert "reference" in hint
+    assert "app/home.php" not in hint
     assert "http://x/home" in hint
+
+
+def test_a_long_hint_is_truncated() -> None:
+    many = {"sinks": {"app/home.php": [
+        {"url": f"http://x/p{i}", "method": "GET", "params": {}, "account": ""} for i in range(200)
+    ]}}
+    hint = candidate_lines(many, file="app/home.php", limit=200)
+    assert len(hint) <= 1000
+    assert "more candidates omitted" in hint
