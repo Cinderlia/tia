@@ -188,13 +188,12 @@ async def _fake_trigger_investigation(model: Any, call: Any, **kwargs: Any) -> d
             if line.startswith("site root: "):
                 site = line.split(": ", 1)[1]
         return {"url": site, "method": "GET", "params": {}, "confidence": 80, "why": "test"}
-    if stage.startswith("P2b"):
-        return {"table": table, "columns": ["content"], "read_point": "", "why": "test"}
     if stage.startswith("P4"):
         return {
-            "sql": f"UPDATE `{table}` SET `content` = 'tia-tag-slot' WHERE `id` = 7",
-            "payload": "tia-tag-slot",
+            "sql": f"UPDATE `{table}` SET `content` = {{{{PAYLOAD}}}} WHERE `id` = 7",
+            "table": table,
             "column": "content",
+            "max_chars": 100,
             "reason": "offline test",
         }
     if stage.startswith("P5"):

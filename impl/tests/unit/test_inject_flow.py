@@ -210,8 +210,11 @@ async def test_main_runs_trigger_then_inject(
 ) -> None:
     async def craft(state: Any, **kwargs: Any) -> dict[str, Any]:
         """The trigger records the statement it proved; the inject side copies it."""
+        state.table = "comments"
+        state.columns = ["comment"]
         return {
             "sql": "UPDATE comments SET comment = {{PAYLOAD}} WHERE comments_id = 1",
+            "table": "comments",
             "column": "comment",
             "max_chars": 100,
             "payload": "<script>alert(1)</script>zq7wz",

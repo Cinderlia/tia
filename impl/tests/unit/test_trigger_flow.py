@@ -144,10 +144,10 @@ async def test_trigger_stage_order_and_verdict(runtime: Any) -> None:
     assert result.verdict == "EXECUTED"
     assert result.residue == 0
     assert [stage.stage for stage in result.stages] == [
-        "P0", "P1", "P2b", "P3", "P4", "P5", "P6", "P6",
+        "P0", "P1", "P4", "P5", "P6", "P6",
     ]
-    assert result.notes["table"] == "comments"
-    assert result.notes["inference_source"] == "model"
+    assert result.notes["write_table"] == "comments"
+    assert result.notes["read_evidence"]["statements"]
     # The tag identifies one attempt and is never stored with the case.
     assert "tag" not in result.notes
     # DB writes and acceptance must actually occur

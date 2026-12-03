@@ -6,24 +6,20 @@ from tia.cap.tags import TAG_SLOT, roll_tag
 from tia.dom.trigger import _p4_payload_accept, _p4_sql_accept, _render_write_sql, _with_tag
 
 
-def _sql(sql: str, *, column: str = "comment", max_chars: int = 100) -> dict:
-    return {"sql": sql, "column": column, "max_chars": max_chars, "reason": "x"}
+def _sql(sql: str, *, table: str = "comments", column: str = "comment", max_chars: int = 100) -> dict:
+    return {"sql": sql, "table": table, "column": column, "max_chars": max_chars, "reason": "x"}
 
 
 def test_the_statement_keeps_a_bare_placeholder() -> None:
     ok, why = _p4_sql_accept(
-        _sql("UPDATE comments SET comment = {{PAYLOAD}} WHERE comments_id = 1"),
-        table="comments",
-        columns=["comment", "user"],
+        _sql("UPDATE comments SET comment = {{PAYLOAD}} WHERE comments_id = 1")
     )
     assert ok, why
 
 
 def test_inlining_the_value_in_the_statement_is_rejected() -> None:
     ok, why = _p4_sql_accept(
-        _sql("UPDATE comments SET comment = '<script>alert(1)</script>' WHERE comments_id = 1"),
-        table="comments",
-        columns=["comment"],
+        _sql("UPDATE comments SET comment = '<script>alert(1)</script>' WHERE comments_id = 1")
     )
     assert not ok
     assert "{{PAYLOAD}}" in why
@@ -31,9 +27,7 @@ def test_inlining_the_value_in_the_statement_is_rejected() -> None:
 
 def test_quoting_the_placeholder_is_rejected() -> None:
     ok, why = _p4_sql_accept(
-        _sql("UPDATE comments SET comment = '{{PAYLOAD}}' WHERE comments_id = 1"),
-        table="comments",
-        columns=["comment"],
+        _sql("UPDATE comments SET comment = '{{PAYLOAD}}' WHERE comments_id = 1")
     )
     assert not ok
     assert "bare" in why

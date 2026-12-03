@@ -130,7 +130,7 @@ class ScriptedModel:
             }
         if stage.startswith("P4"):
             table = _field(user, "table: ") or "comments"
-            columns = _field(user, "writable columns: ")
+            columns = _field(user, "writable columns: ") or ""
             try:
                 names = json.loads(columns) if columns else []
             except ValueError:
@@ -148,6 +148,7 @@ class ScriptedModel:
                 "action": "submit",
                 "result": {
                     "sql": f"UPDATE `{table}` SET `{column}` = {{{{PAYLOAD}}}} WHERE `id` = 1",
+                    "table": table,
                     "column": column,
                     "max_chars": 100,
                     "reason": "scripted test model",
