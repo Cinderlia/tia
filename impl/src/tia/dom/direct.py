@@ -92,6 +92,8 @@ async def run_direct(
         feedback=feedback,
     )
     if template is None:
+        if notes.get("d2_give_up"):
+            return await _abandon(kernel, case_id, notes, stages, "D2")
         return await _finish(
             kernel, case_id, str(notes.get("d2_verdict") or "READ_NOT_REFLECTED"), stages, notes
         )
@@ -167,6 +169,8 @@ async def run_direct(
             stages=stages,
             rebuild=True,
         )
+        if notes.get("d3_give_up"):
+            return await _abandon(kernel, case_id, notes, stages, "D3")
         if rebuilt is not None:
             notes["payload_source"] = "evidence"
             final = await _attempt(rebuilt, template)
@@ -189,6 +193,8 @@ async def run_direct(
                 stages=stages,
                 feedback=_entry_feedback(final),
             )
+            if notes.get("d2_give_up"):
+                return await _abandon(kernel, case_id, notes, stages, "D2")
             if again is not None:
                 template = again
                 notes["request_template"] = template.to_dict()
@@ -206,6 +212,8 @@ async def run_direct(
             stages=stages,
             rebuild=True,
         )
+        if notes.get("d3_give_up"):
+            return await _abandon(kernel, case_id, notes, stages, "D3")
         if rebuilt is not None:
             final = await _attempt(rebuilt, template)
 
@@ -312,6 +320,19 @@ def _sink_of(raw: dict[str, Any]) -> tuple[str, int, str]:
     return str(raw.get("sinkFile") or ""), int(raw.get("sinkLine") or 0), str(raw.get("sinkCode") or "")
 
 
+async def _abandon(
+    kernel: Kernel,
+    case_id: str,
+    notes: dict[str, Any],
+    stages: list[StageRecord],
+    stage: str,
+) -> TriggerResult:
+    """The model said the path cannot work; record that as unproven, not as safe."""
+    notes["abandoned"] = {"stage": stage, "why": str(notes.get(f"{stage.lower()}_give_up") or "")}
+    stages.append(StageRecord(stage, False, f"abandoned: {notes['abandoned']['why']}"))
+    return await _finish(kernel, case_id, "NOT_ATTEMPTED", stages, notes)
+
+
 async def _stage_d2_entry(
     kernel: Kernel,
     *,
@@ -334,6 +355,12 @@ async def _stage_d2_entry(
     accepted: list[RequestTemplate] = []
 
     def validate(reply: dict[str, Any]) -> tuple[bool, str]:
+        if reply.get("give_up"):
+            why = str(reply.get("why") or "").strip()
+            if not why:
+                return False, "give_up needs the evidence behind it"
+            notes["d2_give_up"] = why
+            return True, ""
         try:
             accepted.append(
                 parse_template(reply, base_url=base_url, require_placeholder=True)
@@ -364,7 +391,13 @@ async def _stage_d2_entry(
             "string (use {{PAYLOAD_JSON}} only between quotes of a JSON value). "
             "Include every field you believe "
             "the server requires; extra fields are allowed. Do not assume the page shows "
-            "a form: if it does not, send the request the server expects anyway."
+            "a form: if it does not, send the request the server expects anyway. If the "
+            "slice and the source already show that no request can reach this sink — for "
+            "example the output is filtered before it is printed, the slice's data flow "
+            "is broken, or the column cannot carry a value of this kind — answer "
+            '{"give_up": true, "why": "<the evidence>"} and the case ends. A normal '
+            "submit may be a guess; a give-up must be backed by concrete evidence. These "
+            "are examples, not the only reasons."
         ),
         context=chr(10).join(context),
         tools=[
@@ -380,12 +413,16 @@ async def _stage_d2_entry(
             '{"method": "GET|POST", "url": "http://host/path.php", '
             '"query": {"<get name>": "<value>"}, '
             '"params": {"<post field>": "{{PAYLOAD}} or {{PAYLOAD_JSON}}"}, '
-            '"account": "<label or empty>", "why": "<what in the page reaches the sink>"}'
+            '"account": "<label or empty>", "why": "<what in the page reaches the sink>"} '
+            'or {"give_up": true, "why": "<evidence that no request can reach the sink>"}'
         ),
         validate=validate,
         notes=notes,
         prior=prior_facts(notes),
     )
+    if notes.get("d2_give_up"):
+        stages.append(StageRecord("D2", False, f"the model gave up: {notes['d2_give_up']}"))
+        return None
     if not accepted:
         notes["d2_verdict"] = "READ_NOT_REFLECTED"
         stages.append(StageRecord("D2", False, "the model did not name a request"))
@@ -413,6 +450,13 @@ async def _stage_d3_payload(
     accepted: list[str] = []
 
     def validate(reply: dict[str, Any]) -> tuple[bool, str]:
+        if reply.get("give_up"):
+            why = str(reply.get("why") or "").strip()
+            if not why:
+                return False, "give_up needs the evidence behind it"
+            notes["d3_give_up"] = why
+            accepted.append("")
+            return True, ""
         if reply.get("cannot_fit"):
             accepted.append("")
             return True, ""
@@ -444,7 +488,12 @@ async def _stage_d3_payload(
             "takes markup such as <script>alert(1)</script>, an attribute takes an event "
             "handler. The request above shows which field carries the value and how long "
             "the server accepts it; read the source when the context is unclear. If no "
-            "value can fit, answer cannot_fit."
+            "value can fit, answer cannot_fit. If the slice and the source already "
+            "show that no value can reach an executing sink — for example the output "
+            "is filtered before it is printed, the slice's data flow is broken, or the "
+            "column that carries the value is a string type that cannot hold markup — "
+            "answer {\"give_up\": true, \"why\": \"<the evidence>\"}. These are "
+            "examples, not the only reasons; use your own judgment."
         ),
         context=chr(10).join(context),
         tools=[
@@ -456,12 +505,16 @@ async def _stage_d3_payload(
         ],
         submit_schema=(
             '{"payload": "<value to submit>"} or '
-            '{"cannot_fit": true, "why": "<why no value fits>"}'
+            '{"cannot_fit": true, "why": "<why no value fits>"} or '
+            '{"give_up": true, "why": "<the evidence that the path cannot work>"}'
         ),
         validate=validate,
         notes=notes,
         prior=prior_facts(notes),
     )
+    if notes.get("d3_give_up"):
+        stages.append(StageRecord("D3", False, f"the model gave up: {notes['d3_give_up']}"))
+        return None
     if not accepted:
         stages.append(StageRecord("D3", False, "no payload was crafted"))
         return None

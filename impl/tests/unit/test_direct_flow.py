@@ -189,3 +189,50 @@ def test_pick_family_modes() -> None:
     picks = [pick_family("hybrid", 3, 3, index) for index in range(6)]
     assert picks.count("direct") == 3 and picks.count("second") == 3
     assert pick_family("second", 0, 0, 0) is None
+
+
+@pytest.mark.asyncio
+async def test_the_model_can_abandon_a_dead_path_at_d2(
+    runtime: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tia.dom.direct as direct_module
+
+    async def no_request(kernel: Any, **kwargs: Any) -> None:
+        kwargs["notes"]["d2_give_up"] = "the sink only prints encoded output"
+
+    monkeypatch.setattr(direct_module, "_stage_d2_entry", no_request)
+    result = await run_direct(
+        SLICE, base_url="http://127.0.0.1/xvwa/vulnerabilities/cmdi/", client=DirectClient()
+    )
+    assert result.verdict == "NOT_ATTEMPTED"
+    assert result.notes["abandoned"] == {
+        "stage": "D2",
+        "why": "the sink only prints encoded output",
+    }
+    assert not result.notes.get("attempts")
+
+
+@pytest.mark.asyncio
+async def test_the_model_can_abandon_a_dead_path_at_d3(
+    runtime: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tia.dom.direct as direct_module
+    from tia.cap.send import RequestTemplate
+
+    async def request(kernel: Any, **kwargs: Any) -> RequestTemplate:
+        return RequestTemplate(
+            method="POST",
+            url="http://127.0.0.1/xvwa/vulnerabilities/cmdi/",
+            params={"target": "{{PAYLOAD}}"},
+        )
+
+    async def no_value(kernel: Any, **kwargs: Any) -> None:
+        kwargs["notes"]["d3_give_up"] = "the column is a string that filters markup"
+
+    monkeypatch.setattr(direct_module, "_stage_d2_entry", request)
+    monkeypatch.setattr(direct_module, "_stage_d3_payload", no_value)
+    result = await run_direct(
+        SLICE, base_url="http://127.0.0.1/xvwa/vulnerabilities/cmdi/", client=DirectClient()
+    )
+    assert result.verdict == "NOT_ATTEMPTED"
+    assert result.notes["abandoned"]["stage"] == "D3"

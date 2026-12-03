@@ -13,6 +13,7 @@ class TriggerVerdict(StrEnum):
     """The verdict of the trigger agent (Trigger Agent Doc §verdict)."""
 
     NOT_EXECUTED = "NOT_EXECUTED"
+    NOT_ATTEMPTED = "NOT_ATTEMPTED"
     SQL_ERROR = "SQL_ERROR"
     READ_EMPTY = "READ_EMPTY"
     READ_PATH_NOT_PROVEN = "READ_PATH_NOT_PROVEN"
