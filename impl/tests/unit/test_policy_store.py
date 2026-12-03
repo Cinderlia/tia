@@ -40,17 +40,15 @@ def test_write_requires_case(store: Store) -> None:
     assert exc.value.code is ErrorCode.POLICY_DENIED
 
 
-def test_write_requires_declared_table(store: Store) -> None:
+def test_write_does_not_require_a_declared_table(store: Store) -> None:
     case_id = store.open_case("trigger", {"sink": "a.php:1"}, [{"table": "other"}])
-    with pytest.raises(ToolError) as exc:
-        check_write(
-            profile=_profile(),
-            store=store,
-            case_id=case_id,
-            statement=_statement("INSERT INTO comments (comment) VALUES ('x')"),
-            rows=1,
-        )
-    assert exc.value.code is ErrorCode.POLICY_DENIED
+    check_write(
+        profile=_profile(),
+        store=store,
+        case_id=case_id,
+        statement=_statement("INSERT INTO comments (comment) VALUES ('x')"),
+        rows=1,
+    )
 
 
 def test_write_allows_declared_table_and_column(store: Store) -> None:

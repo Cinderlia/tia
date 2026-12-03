@@ -1,8 +1,8 @@
 """Write gate: must pass this layer before any side effect.
 
 Rules come from three sources:
-1. profile yaml（``write_allow_tables`` / ``write_deny_columns`` / ``max_rows_per_write``）；
-2. Write targets registered by the case (``write_targets`` of ``case_open``) — each case may only write to tables it declares;
+1. profile yaml（``write_deny_columns`` / ``max_rows_per_write``）；
+2. Column targets registered by the case (``write_targets`` of ``case_open``) — an INSERT may only use the columns a case declares;
 3. SQL structure (guaranteed by :mod:`tia.cap.sqlparse`).
 
 The verdict is either "allow" or ``POLICY_DENIED``; there is no gray area.
@@ -44,13 +44,6 @@ def check_write(
     require_case(store, case_id)
 
     targets = store.write_targets(case_id)
-    declared = {str(t.get("table")) for t in targets if t.get("table")}
-    allowed = set(profile.write_allow_tables) | declared
-    if statement.table not in allowed:
-        raise _deny(
-            f"Table {statement.table!r} is not in the writable list",
-            "Register the table in case_open's write_targets, or allow it via the profile whitelist",
-        )
 
     denied = set(profile.write_deny_columns)
     hit = denied.intersection(statement.columns)
