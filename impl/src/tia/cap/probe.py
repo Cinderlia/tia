@@ -289,7 +289,6 @@ async def probe_run(arguments: dict[str, Any]) -> ToolOutput:
         body=params.body,
         headers=headers,
         cookies=cookies,
-        max_bytes=rt.settings.profile.max_http_bytes,
         files=_file_fields(params.files),
     )
     if session_id and looks_like_login(
@@ -304,8 +303,7 @@ async def probe_run(arguments: dict[str, Any]) -> ToolOutput:
             body=params.body,
             headers=headers,
             cookies=cookies,
-            max_bytes=rt.settings.profile.max_http_bytes,
-        )
+            )
     if params.wait_ms:
         time.sleep(params.wait_ms / 1000)
     http_ms = round((time.perf_counter() - started) * 1000.0, 1)

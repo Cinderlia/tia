@@ -253,7 +253,6 @@ async def _fetch(
     headers: dict[str, str],
     cookies: dict[str, str] | None = None,
 ) -> HttpResult:
-    rt = get_runtime()
     client = HttpClient()
     return client.fetch(
         method,
@@ -263,7 +262,6 @@ async def _fetch(
         headers=headers or None,
         cookies=cookies,
         follow_redirects=False,
-        max_bytes=rt.settings.profile.max_http_bytes,
     )
 
 

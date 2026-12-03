@@ -63,7 +63,7 @@ class HttpClient:
         cookies: dict[str, str] | None = None,
         follow_redirects: bool = False,
         max_redirects: int = 5,
-        max_bytes: int = 32 * 1024,
+        max_bytes: int | None = None,
         marker: str | None = None,
         around: int = 800,
         files: dict[str, tuple[str, bytes, str]] | None = None,
@@ -118,8 +118,14 @@ class HttpClient:
                         headers={k.lower(): v for k, v in response.headers.items()},
                         redirect_chain=chain,
                         body_bytes=len(raw),
-                        body=_window(text, marker, around, max_bytes),
-                        truncated=len(text.encode()) > max_bytes,
+                        body=(
+                            _window(text, marker, around, max_bytes)
+                            if max_bytes is not None
+                            else text
+                        ),
+                        truncated=(
+                            len(text.encode()) > max_bytes if max_bytes is not None else False
+                        ),
                         elapsed_ms=round((time.perf_counter() - started) * 1000.0, 2),
                     )
         except httpx.HTTPError as exc:

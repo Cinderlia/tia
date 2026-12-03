@@ -34,6 +34,10 @@ def _validate(model: type[BaseModel], arguments: dict[str, Any]) -> Any:
         raise _bad(f"Invalid parameter: {exc.errors()[0]['msg']}") from exc
 
 
+#: The HTTP tool hands this body to a model, so the window belongs here.
+PROMPT_BODY_BYTES = 32 * 1024
+
+
 class HttpRequestInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -69,7 +73,7 @@ async def _fetch(
         cookies=cookies,
         follow_redirects=params.follow_redirects,
         max_redirects=params.max_redirects,
-        max_bytes=rt.settings.profile.max_http_bytes,
+        max_bytes=PROMPT_BODY_BYTES,
         marker=str(marker) if marker else None,
         around=around,
         files=_file_fields(params.files),

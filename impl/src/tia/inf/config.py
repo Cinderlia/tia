@@ -61,7 +61,6 @@ class ProfileConfig:
     write_deny_columns: frozenset[str] = frozenset()
     max_rows_per_write: int = 1
     max_source_lines: int = 500
-    max_http_bytes: int = 32 * 1024
 
     @classmethod
     def load(cls, profile: str) -> ProfileConfig:
@@ -77,7 +76,6 @@ class ProfileConfig:
             write_deny_columns=frozenset(map(str, raw.get("write_deny_columns") or [])),
             max_rows_per_write=int(raw.get("max_rows_per_write") or 1),
             max_source_lines=int(raw.get("max_source_lines") or 500),
-            max_http_bytes=int(raw.get("max_http_bytes") or 32 * 1024),
         )
 
 
