@@ -29,6 +29,9 @@ requests. Decide the page URL and the request parameters that reach this code. R
 - Keep at most 8 parameters; empty is fine.
 - Some pages need a different identity (admin panel, seller area). If the evidence names a role,
   set "account" to one of the labels listed under ACCOUNTS; leave it empty for the default user.
+- If the evidence you already have proves that no reachable page can render this code, return
+  {"give_up": true, "why": "<the evidence>"} instead of guessing a URL.  Give up only on evidence,
+  never because the search is tiring.
 Return ONLY JSON:
 {"url": "http://.../page.php", "method": "GET", "params": {"name": "value"}, "confidence": 0-100,
  "account": "label or empty", "why": "one sentence naming the evidence"}
@@ -48,6 +51,7 @@ class PageLocation:
     why: str = ""
     account: str = ""
     source: str = "model"
+    give_up: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -58,6 +62,7 @@ class PageLocation:
             "why": self.why,
             "account": self.account,
             "source": self.source,
+            "give_up": self.give_up,
         }
 
 
@@ -89,6 +94,11 @@ def accept_location(
     accounts: list[dict[str, Any]] | None = None,
 ) -> PageLocation | None:
     """Validate a model answer; anything unverifiable is dropped, not repaired."""
+    if reply.get("give_up"):
+        why = str(reply.get("why") or "").strip()
+        if not why:
+            return None
+        return PageLocation(url="", why=why, confidence=0, source="model", give_up=True)
     url = str(reply.get("url") or "").strip()
     if not url:
         return None

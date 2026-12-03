@@ -213,8 +213,17 @@ _STORAGE_POINT = re.compile(r"^[^:\s]+:\d+$")
 _IDENTIFIER = re.compile(r"\[\s*['\"]([A-Za-z_][A-Za-z0-9_]*)")
 
 
-def _storage_accept(reply: dict[str, Any]) -> tuple[bool, str]:
+def _storage_accept(
+    reply: dict[str, Any], *, notes: dict[str, Any] | None = None
+) -> tuple[bool, str]:
     """Check the shape of the answer; which table the evidence shows is the model's call."""
+    if reply.get("give_up"):
+        why = str(reply.get("why") or "").strip()
+        if not why:
+            return False, "give_up needs why: the evidence that no table can serve this read"
+        if notes is not None:
+            notes["p2b_give_up"] = why
+        return True, ""
     table = str(reply.get("table") or "").strip()
     if not table:
         return False, "table is required"
@@ -269,7 +278,9 @@ async def _decide_storage(
         stage="P2b storage",
         task=(
             "Name the database table and payload column behind this sink, using the SQL the "
-            "read path really executed. Only name a table or column that the evidence shows."
+            "read path really executed. Only name a table or column that the evidence shows. "
+            "If the evidence proves that no table can serve this read, submit "
+            '{"give_up": true, "why": "<the evidence>"} instead.'
         ),
         context=chr(10).join(context_parts),
         tools=["source_read", "source_grep", "includer_trace", "trace_run", "db_schema", "db_read"],
@@ -279,7 +290,7 @@ async def _decide_storage(
             '"read_point":"file:line of the executed read statement, when known",'
             '"why":"one sentence"}'
         ),
-        validate=_storage_accept,
+        validate=lambda reply: _storage_accept(reply, notes=notes),
         notes=notes,
     )
 
@@ -776,6 +787,17 @@ async def _early(state: _TriggerState, verdict: str) -> TriggerResult:
     )
 
 
+async def _abandon(state: _TriggerState, stage: str) -> TriggerResult:
+    """The model ruled the path out; close the case as unproven, never as safe."""
+
+    key = f"{stage.lower()}_give_up"
+    why = str(state.notes.get(key) or "")
+    state.notes["abandoned"] = {"stage": stage, "why": why}
+    state.stages.append(StageRecord(stage, False, f"abandoned: {why}"))
+    state.notes.setdefault("explanation", f"abandoned at {stage}: {why}")
+    return await _early(state, "INFEASIBLE")
+
+
 async def _stage_p0_open(state: _TriggerState) -> TriggerResult | None:
     """P0 Create case (doc §4 P0)."""
     opened = await state.kernel.call(
@@ -824,6 +846,12 @@ async def _stage_p1_locate(state: _TriggerState) -> TriggerResult | None:
         return data if isinstance(data, dict) else {}
 
     def _accept_page(reply: dict[str, Any]) -> tuple[bool, str]:
+        if reply.get("give_up"):
+            why = str(reply.get("why") or "").strip()
+            if not why:
+                return False, "give_up needs why: the evidence that no reachable page renders this sink"
+            state.notes["p1_give_up"] = why
+            return True, ""
         location = accept_location(reply, base_url=state.base_url, accounts=accounts)
         if location is None:
             return False, (
@@ -866,7 +894,11 @@ async def _stage_p1_locate(state: _TriggerState) -> TriggerResult | None:
             "visible, and name that page with the HTTP method and the parameters "
             "needed to reach it. The parameters navigate the page: they are never "
             "the payload, and never a probe value. If you are unsure, look at the "
-            "source window and the entry file before answering."
+            "source window and the entry file before answering. A normal answer may "
+            'be a guess; if the evidence already proves that no reachable page renders '
+            'this sink, submit {"give_up": true, "why": "<the evidence>"} instead. '
+            "Examples: the sink is only reached from a CLI script, or the page requires "
+            "a role no account has. These are examples, not the only reasons."'
         ),
         context=chr(10).join(context_parts),
         tools=[
@@ -960,6 +992,9 @@ async def _stage_p2_page(state: _TriggerState) -> TriggerResult | None:
             feedback=feedback_text,
             accounts=public_catalog(get_runtime().settings.accounts_path),
         )
+        if relocated is not None and relocated.give_up:
+            state.notes["p2_give_up"] = relocated.why
+            return await _abandon(state, "P2")
         if relocated is None or relocated.url == read_url:
             break
         read_url = relocated.url
@@ -1013,6 +1048,8 @@ async def _stage_p2b_storage(state: _TriggerState) -> TriggerResult | None:
             flow=state.flow,
             notes=state.notes,
         )
+        if decision is not None and decision.get("give_up"):
+            return await _abandon(state, "P2b")
         if decision is not None:
             state.storage["table"] = str(decision.get("table") or "").strip()
             state.storage["columns"] = [str(column) for column in decision.get("columns") or []]
@@ -1046,6 +1083,9 @@ async def _stage_p2b_storage(state: _TriggerState) -> TriggerResult | None:
             page_hint=(state.read_location.why if state.read_location else ""),
             feedback=feedback_text,
         )
+        if relocated is not None and relocated.give_up:
+            state.notes["p2b_give_up"] = relocated.why
+            return await _abandon(state, "P2b")
         if relocated is None or relocated.url == state.read_url:
             break
         state.read_url = relocated.url
@@ -1252,6 +1292,12 @@ async def _stage_p4_craft(
         return None
 
     def accept_sql(reply: dict[str, Any]) -> tuple[bool, str]:
+        if reply.get("give_up"):
+            why = str(reply.get("why") or "").strip()
+            if not why:
+                return False, "give_up needs why: the evidence that no write reaches this read"
+            state.notes["p4_give_up"] = why
+            return True, ""
         return _p4_sql_accept(reply, table=state.table, columns=columns)
 
     write = await run_investigation(
@@ -1268,7 +1314,9 @@ async def _stage_p4_craft(
             "value may occupy in that column (a varchar(N) column allows N; a text "
             "column allows thousands). Pick a column the sink reads back, and prefer text "
             "columns over numeric, date, or enum columns that cannot hold an arbitrary "
-            "string. Use the tools when you need the schema or the source."
+            "string. Use the tools when you need the schema or the source. A normal answer "
+            "may be a guess; if the evidence proves that no write can put a value where the "
+            'sink prints it, submit {"give_up": true, "why": "<the evidence>"} instead.'
         ),
         context=chr(10).join(context_parts),
         tools=["source_read", "source_grep", "db_schema", "context_classify", "filter_analyze"],
@@ -1282,6 +1330,9 @@ async def _stage_p4_craft(
         notes=notes,
         prior=prior_facts(notes, db=True),
     )
+    if notes.get("p4_give_up"):
+        notes["p4_error"] = "ABANDONED"
+        return None
     if write is None:
         notes["p4_error"] = notes.get("p4_error") or "NO_WRITE_SQL"
         return None
@@ -1303,6 +1354,12 @@ async def _stage_p4_craft(
         }
 
     def accept_payload(reply: dict[str, Any]) -> tuple[bool, str]:
+        if reply.get("give_up"):
+            why = str(reply.get("why") or "").strip()
+            if not why:
+                return False, "give_up needs why: the evidence that no value can execute here"
+            state.notes["p4_give_up"] = why
+            return True, ""
         return _p4_payload_accept(reply, budget=budget)
 
     value = await run_investigation(
@@ -1317,7 +1374,8 @@ async def _stage_p4_craft(
             "the form that fits the context where the value is printed (for HTML text a "
             "<script> or <img onerror> element is enough). Use the tools to look at the "
             "sink and the template that prints it; do not return SQL or any SQL syntax. "
-            "Submit only the value."
+            "Submit only the value. If the evidence proves that no value can execute at this "
+            'sink, submit {"give_up": true, "why": "<the evidence>"} instead.'
         ),
         context=chr(10).join(context_parts + [f"column: {write.get('column')}", f"budget: {budget}"]),
         tools=["source_read", "source_grep", "context_classify", "filter_analyze"],
@@ -1326,6 +1384,9 @@ async def _stage_p4_craft(
         notes=notes,
         prior=prior_facts(notes),
     )
+    if notes.get("p4_give_up"):
+        notes["p4_error"] = "ABANDONED"
+        return None
     if value is None:
         notes["p4_error"] = notes.get("p4_error") or "NO_PAYLOAD"
         return None
@@ -1508,6 +1569,9 @@ async def _run_trigger(
         early = await stage_fn(state)
         if early is not None:
             return done(early)
+        for key, label in (("p1_give_up", "P1"), ("p2_give_up", "P2"), ("p2b_give_up", "P2b")):
+            if state.notes.get(key):
+                return await _abandon(state, label)
     case_id = state.case_id
     source_text = state.source_text
     read_lines = state.read_lines
@@ -1597,6 +1661,8 @@ async def _run_trigger(
     state.columns = value_columns
     state.read_evidence = read_evidence
     craft = await _stage_p4_craft(state, feedback=feedback, shape_hint=shape_hint)
+    if notes.get("p4_give_up"):
+        return await _abandon(state, "P4")
     payloads: list[tuple[str, str]] = []
     write_sql = ""
     if craft is not None:

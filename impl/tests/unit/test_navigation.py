@@ -49,3 +49,13 @@ def test_feedback_names_the_sink_and_the_trace() -> None:
     assert "includes/modules/list.php" in text
     assert "#db->query()" in text
     assert "200" in text
+
+
+def test_accepts_a_give_up_only_with_evidence() -> None:
+    location = accept_location(
+        {"give_up": True, "why": "the id only selects a file and highlight_string escapes it"},
+        base_url="http://127.0.0.1/dvwa/",
+    )
+    assert location is not None and location.give_up
+    assert location.url == ""
+    assert accept_location({"give_up": True}, base_url="http://127.0.0.1/dvwa/") is None

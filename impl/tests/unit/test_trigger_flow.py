@@ -152,6 +152,20 @@ async def test_trigger_stage_order_and_verdict(runtime: Any) -> None:
     assert result.report == "# report"
 
 
+async def test_a_trigger_stage_can_abandon_the_path(runtime: Any, monkeypatch: Any) -> None:
+    async def give_up(model: Any, call: Any, **kwargs: Any) -> dict[str, Any] | None:
+        reply = {"give_up": True, "why": "no reachable page renders this sink"}
+        ok, error = kwargs["validate"](reply)
+        assert ok, error
+        return reply
+
+    monkeypatch.setattr(trigger_module, "run_investigation", give_up)
+    result = await run_trigger(_slice(), base_url="http://127.0.0.1/xvwa/", client=FakeClient())
+    assert result.verdict == "INFEASIBLE"
+    assert result.notes["abandoned"]["stage"] == "P1"
+    assert result.notes["abandoned"]["why"]
+
+
 async def test_trigger_reflected_encoded_is_not_executed(runtime: Any) -> None:
     result = await run_trigger(_slice(), base_url="http://127.0.0.1/xvwa/", client=FakeClient(executable=False))
     assert result.verdict == "REFLECTED_INERT"
