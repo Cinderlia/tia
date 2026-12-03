@@ -1264,6 +1264,18 @@ async def walk_injection_queue(
     return result
 
 
+def _trigger_write(notes: dict[str, Any]) -> dict[str, Any]:
+    """The statement the trigger executed, with its payload placeholder in place."""
+
+    craft = notes.get("p4_craft") or {}
+    return {
+        "sql": str(notes.get("write_sql_template") or craft.get("sql") or ""),
+        "table": str(notes.get("write_table") or ""),
+        "column": str(notes.get("payload_column") or craft.get("column") or ""),
+        "max_chars": craft.get("max_chars"),
+    }
+
+
 async def _run_injection_item(
     store: Any,
     item: dict[str, Any],
@@ -1338,6 +1350,7 @@ async def _run_injection_item(
         constraint_plan=constraint_plan,
         pair_candidates=pair_map,
         copy_paths=copy_paths,
+        trigger_write=_trigger_write(read_notes or {}),
         copy_only=item.get("kind") == "copy",
         chain_steps=(
             _chain_with_raw(store, item) if item.get("kind") == "chain" else None
@@ -1368,6 +1381,7 @@ async def _run_injection_item(
                 constraint_plan=constraint_plan,
                 pair_candidates=pair_map,
                 copy_paths=copy_paths,
+                trigger_write=_trigger_write(read_notes or {}),
                 copy_only=item.get("kind") == "copy",
                 chain_steps=(
                     _chain_with_raw(store, item) if item.get("kind") == "chain" else None

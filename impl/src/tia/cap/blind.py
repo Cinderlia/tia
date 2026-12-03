@@ -15,6 +15,7 @@ must both hold before a blind finding is accepted:
 from __future__ import annotations
 
 import contextlib
+import re
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlencode
@@ -83,6 +84,19 @@ def _diagnosis(responses: list[dict[str, Any]], tag: str) -> bool:
     return False
 
 
+_READ_ONLY = re.compile(r"^\s*(?:SELECT|WITH|SHOW|DESCRIBE|EXPLAIN)\b", re.IGNORECASE)
+
+
+def _reads_something(statements: list[str]) -> bool:
+    """A blind differential only means something when the query reads data.
+
+    A page that differs between two INSERT payloads is noise: the predicate is
+    never evaluated as a boolean condition, the row is just written.
+    """
+
+    return any(_READ_ONLY.match(statement) for statement in statements)
+
+
 async def blind_check(
     kernel: Kernel,
     *,
@@ -132,6 +146,10 @@ async def blind_check(
                 )
             except ToolCallError as exc:
                 result.detail.setdefault("errors", []).append(exc.code.value)
+                continue
+            statements = truthy["statements"] + falsy["statements"]
+            if statements and not _reads_something(statements):
+                result.detail.setdefault("skipped", []).append("the statement is a write")
                 continue
             diagnosis = _diagnosis([truthy, falsy], tag)
             if kind == "time":
