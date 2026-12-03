@@ -33,6 +33,7 @@ from tia.cap.cleanup import (
 from tia.cap.db_diff import write_statements
 from tia.cap.delivery import Delivery, DeliveryAttempt
 from tia.cap.domscan import Document, echo_snapshot, parse
+from tia.cap.endpoint_map import candidate_lines, load_map
 from tia.cap.entry import entry_field
 from tia.cap.evidence import all_rows, evidence_text, payload_rows, rows_as_dicts
 from tia.cap.extra_constraints import accept_constraints
@@ -1018,6 +1019,9 @@ async def _stage_i2_entry(
         f"slice params: {', '.join(params) or '(none)'}",
         f"slice nodes: {', '.join(nodes) or '(none)'}",
     ]
+    observed = candidate_lines(load_map(), file=sink_file, line=sink_line)
+    if observed:
+        context_parts.append(observed)
     if verify_url:
         context_parts.append(f"page that links to the write handler: {verify_url}")
     if accounts:

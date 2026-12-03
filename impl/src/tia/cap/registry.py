@@ -1,7 +1,7 @@
 """Tool registry: the single source of truth is the design document "Tool Interface Documentation".
 
 Two responsibilities:
-1. Declare metadata and schema for 37 tools (``TOOLS``);
+1. Declare metadata and schema for 38 tools (``TOOLS``);
 2. Filter by profile and unify handler returns/exceptions into an envelope (``dispatch``).
 
 Handlers only write ``tia.cap.*`` / ``tia.ad.*``, loaded lazily via dot-separated paths,
@@ -45,6 +45,7 @@ MAIN_EXCLUDED: frozenset[str] = frozenset(
         "taint_trace",
         "case_open",
         "case_note",
+        "endpoint_candidates",
     }
 )
 
@@ -360,13 +361,29 @@ _SLICE_SKIP_SCHEMA = {
 }
 
 TOOLS: tuple[ToolSpec, ...] = (
-    # 1. Source code and entry points (7)
+    # 1. Source code and entry points (8)
     _t("source_read", "Read source code snippet (with context line numbers)", "source", handler_path="tia.cap.source:source_read"),
     _t("source_grep", "Grep source code by regex, returning hit locations and one line of context", "source", handler_path="tia.cap.source:source_grep"),
     _t("taint_trace", "Trace assignment chain from sink back to request variables (bounded)", "source"),
     _t("form_parse", "Parse form fields and HTML5 constraints from page or source code", "source",
        input_schema=_FORM_PARSE_SCHEMA, handler_path="tia.cap.offline:form_parse"),
     _t("endpoint_search", "Search for reachable HTTP entry points by sink file", "source"),
+    _t(
+        "endpoint_candidates",
+        "Offline evidence: endpoints previously observed executing one sink location (hint only)",
+        "source",
+        handler_path="tia.cap.endpoint_map:endpoint_candidates",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "file": {"type": "string"},
+                "line": {"type": "integer"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 20},
+            },
+            "required": ["file"],
+            "additionalProperties": False,
+        },
+    ),
     _t("includer_trace", "Trace include/require chains", "source"),
     _t("filter_analyze", "Analyze filtering and encoding on input/output sides", "source"),
     # 2. Data and Probes (8)
@@ -456,8 +473,8 @@ TOOLS: tuple[ToolSpec, ...] = (
 )
 
 _BY_NAME: dict[str, ToolSpec] = {spec.name: spec for spec in TOOLS}
-if len(_BY_NAME) != 37:  # pragma: no cover - design invariant
-    raise RuntimeError(f"Tool count should be 37, actual {len(_BY_NAME)}")
+if len(_BY_NAME) != 38:  # pragma: no cover - design invariant
+    raise RuntimeError(f"Tool count should be 38, actual {len(_BY_NAME)}")
 
 
 def tools_for_profile(profile: str) -> tuple[ToolSpec, ...]:

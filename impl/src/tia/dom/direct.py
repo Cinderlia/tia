@@ -18,6 +18,7 @@ import os
 from typing import Any
 
 from tia.ad.llm import LlmClient
+from tia.cap.endpoint_map import candidate_lines, load_map
 from tia.cap.investigate import prior_facts, run_investigation
 from tia.cap.send import RequestTemplate, TemplateError, parse_template, send_request
 from tia.cap.trace import trace_targets as build_trace_targets
@@ -376,6 +377,9 @@ async def _stage_d2_entry(
         f"params named by the slice: {', '.join(params) or '(none)'}",
         f"accounts: {json.dumps(accounts, ensure_ascii=False)}",
     ]
+    observed = candidate_lines(load_map(), file=file, line=line)
+    if observed:
+        context.append(observed)
     if feedback:
         context.insert(0, f"the last request failed: {feedback}")
     await run_investigation(

@@ -23,6 +23,7 @@ from urllib.parse import urlencode
 from tia.ad.llm import LlmClient
 from tia.cap.case import parse_sink
 from tia.cap.cleanup import cleanup_new_rows, cleanup_tagged_rows, key_snapshot
+from tia.cap.endpoint_map import candidate_lines, load_map
 from tia.cap.entry import (
     EntryCandidate,
     derive_payload_constraints,
@@ -876,6 +877,9 @@ async def _stage_p1_locate(state: _TriggerState) -> TriggerResult | None:
         f"slice nodes: {', '.join(nodes) or '(none)'}",
     ]
     flow_hint = str((state.flow or {}).get("read_url") or "")
+    observed = candidate_lines(load_map(), file=state.sink_file, line=state.sink_line)
+    if observed:
+        context_parts.append(observed)
     if flow_hint:
         context_parts.append(f"flow hint page: {flow_hint}")
     if accounts:

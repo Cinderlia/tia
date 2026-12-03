@@ -34,7 +34,7 @@ async def _list_tools(profile: str) -> list[types.Tool]:
 
 @pytest.mark.parametrize(
     ("profile", "expected"),
-    [("main", 15), ("trigger", 37), ("inject", 37)],
+    [("main", 15), ("trigger", 38), ("inject", 38)],
 )
 async def test_tool_count_per_profile(profile: str, expected: int) -> None:
     tools = await _list_tools(profile)
