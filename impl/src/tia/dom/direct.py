@@ -397,7 +397,9 @@ async def _stage_d2_entry(
             "is broken, or the column cannot carry a value of this kind — answer "
             '{"give_up": true, "why": "<the evidence>"} and the case ends. A normal '
             "submit may be a guess; a give-up must be backed by concrete evidence. These "
-            "are examples, not the only reasons."
+            "are examples, not the only reasons. Reachability is decided at execution "
+            "time: the harness sends the request and arms the probe, so do not give up "
+            "merely because the path looks hard to reach in the source."
         ),
         context=chr(10).join(context),
         tools=[
@@ -493,7 +495,10 @@ async def _stage_d3_payload(
             "is filtered before it is printed, the slice's data flow is broken, or the "
             "column that carries the value is a string type that cannot hold markup — "
             "answer {\"give_up\": true, \"why\": \"<the evidence>\"}. These are "
-            "examples, not the only reasons; use your own judgment."
+            "examples, not the only reasons; use your own judgment. Reachability is "
+            "decided at execution time: the harness sends the request and arms the "
+            "probe, so do not give up merely because the path looks hard to reach in "
+            "the source."
         ),
         context=chr(10).join(context),
         tools=[

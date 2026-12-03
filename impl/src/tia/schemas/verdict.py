@@ -43,6 +43,7 @@ class InjectVerdict(StrEnum):
     EXECUTABLE = "EXECUTABLE"
     ENV_ERROR = "ENV_ERROR"
     AUTH_BLOCKED = "AUTH_BLOCKED"
+    INFEASIBLE = "INFEASIBLE"
 
 
 class MainVerdict(StrEnum):

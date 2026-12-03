@@ -280,7 +280,9 @@ async def _decide_storage(
             "Name the database table and payload column behind this sink, using the SQL the "
             "read path really executed. Only name a table or column that the evidence shows. "
             "If the evidence proves that no table can serve this read, submit "
-            '{"give_up": true, "why": "<the evidence>"} instead.'
+            '{"give_up": true, "why": "<the evidence>"} instead. Reachability is '
+            "decided at execution time: the read probe runs the query, so do not give "
+            "up merely because the storage looks unreachable in the source."
         ),
         context=chr(10).join(context_parts),
         tools=["source_read", "source_grep", "includer_trace", "trace_run", "db_schema", "db_read"],
@@ -898,7 +900,10 @@ async def _stage_p1_locate(state: _TriggerState) -> TriggerResult | None:
             'be a guess; if the evidence already proves that no reachable page renders '
             'this sink, submit {"give_up": true, "why": "<the evidence>"} instead. '
             "Examples: the sink is only reached from a CLI script, or the page requires "
-            "a role no account has. These are examples, not the only reasons."'
+            "a role no account has. These are examples, not the only reasons. "
+            "Reachability is decided at execution time: the harness opens the page and "
+            "arms the probe, so do not give up merely because the sink looks hard to "
+            "reach in the source."
         ),
         context=chr(10).join(context_parts),
         tools=[

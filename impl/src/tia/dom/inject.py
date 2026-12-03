@@ -416,6 +416,20 @@ def _stage_trace(
     print(f"[stage] {stage}{arrow}{detail}: {note}", flush=True)
 
 
+def _accept_give_up(
+    reply: dict[str, Any], *, stage: str, notes: dict[str, Any], rule: str
+) -> tuple[bool, str] | None:
+    """Accept a give_up only when it carries the evidence the stage demands."""
+
+    if not reply.get("give_up"):
+        return None
+    why = str(reply.get("why") or "").strip()
+    if not why:
+        return False, f"give_up needs why: {rule}"
+    notes["inject_give_up"] = {"stage": stage, "why": why}
+    return True, ""
+
+
 async def _stage_i0_baseline(
     *,
     kernel: Kernel,
@@ -666,6 +680,14 @@ async def _stage_i3_payload(
     accepted_payloads: list[tuple[str, str]] = []
 
     def _accept_payload(reply: dict[str, Any]) -> tuple[bool, str]:
+        decision = _accept_give_up(
+            reply,
+            stage="I3",
+            notes=notes,
+            rule="input-side filtering that cannot be escaped",
+        )
+        if decision is not None:
+            return decision
         candidate = str(reply.get("payload") or "")
         if not candidate:
             return False, "payload must not be empty"
@@ -709,7 +731,9 @@ async def _stage_i3_payload(
             "is what the harness detects, not a dialog. Do not add any tag or "
             "placeholder: the request shape already marks where the value goes. "
             "Stay within the column length budget. Read the sink "
-            "and its filters before answering."
+            "and its filters before answering. If input-side filtering cannot be "
+            "escaped, submit {\"give_up\": true, \"why\": \"<the evidence>\"}. "
+            "Reachability is decided at execution time, not by how the source looks."
         ),
         context=chr(10).join(context),
         tools=[
@@ -911,6 +935,14 @@ async def _stage_i2_entry(
     templates: list[dict[str, Any]] = []
 
     def _accept_write_page(reply: dict[str, Any]) -> tuple[bool, str]:
+        decision = _accept_give_up(
+            reply,
+            stage="I2",
+            notes=notes,
+            rule="the evidence that the data flow cannot reach any HTTP-reachable write",
+        )
+        if decision is not None:
+            return decision
         method = str(reply.get("method") or "GET").upper()
         if method not in ("GET", "POST"):
             return False, "method must be GET or POST"
@@ -1054,7 +1086,10 @@ async def _stage_i2_entry(
                 "POST, url: <absolute page url>, query: {<GET parameter>: <value>}, "
                 "params: {<POST form field>: <value>, <field that carries the "
                 "value>: " + PAYLOAD + "}, account: <label or empty>, why: <source "
-                "evidence>}."
+                "evidence>}. A normal submit may guess; a give_up must rest on proof. "
+                "Reachability is decided at execution time: the harness sends the request "
+                "and arms the write point, so do not give up merely because the path "
+                "looks hard to reach in the source."
             )
         ),
         context=chr(10).join(context_parts),
@@ -2541,6 +2576,14 @@ async def _stage_i0_6_write_point(
     accepted: list[dict[str, Any]] = []
 
     def _accept(reply: dict[str, Any]) -> tuple[bool, str]:
+        decision = _accept_give_up(
+            reply,
+            stage="I0.6",
+            notes=notes,
+            rule="evidence that no code path writes this column",
+        )
+        if decision is not None:
+            return decision
         file = str(reply.get("file") or "").strip()
         try:
             line = int(reply.get("line") or 0)
@@ -2576,13 +2619,15 @@ async def _stage_i0_6_write_point(
         task=(
             f"Find the code that writes {table}.{column}. Look for the assignment "
             "or statement that sets this column on this table, and report the exact "
-            "file, line and code. Do not guess from a screen name or a role."
+            "file, line and code. Do not guess from a screen name or a role. If the "
+            "evidence proves no code path writes this column, submit give_up with why: "
+            "the write probe is what decides reachability, not the look of the source."
         ),
         context=context,
         tools=["source_grep", "source_read", "includer_trace", "form_parse"],
         submit_schema=(
             '{"file":"relative path","line":123,"code":"the line that writes the column",'
-            '"evidence":"how you found it"}'
+            '"evidence":"how you found it"} or {"give_up":true,"why":"<evidence>"}'
         ),
         validate=_accept,
         notes=notes,
@@ -3965,6 +4010,11 @@ async def run_inject(
 
 
 async def _finish(kernel: Kernel, result: InjectResult, cleanup: bool = True) -> InjectResult:
+    give_up = result.notes.get("inject_give_up")
+    if isinstance(give_up, dict) and give_up and str(result.verdict) != "EXECUTABLE":
+        result.verdict = "INFEASIBLE"
+        result.notes["abandoned"] = give_up
+        result.notes.setdefault("explanation", f"abandoned at {give_up.get('stage')}: {give_up.get('why')}")
     state = _ACTIVE_CLEANUP.get()
     if cleanup and state and state.get("pending") and state.get("kernel") is kernel:
         result.residue = await _cleanup_tagged_rows(kernel, state)
