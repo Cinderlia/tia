@@ -816,9 +816,14 @@ async def _stage_p1_read_page(state: _TriggerState) -> TriggerResult | None:
     state.notes["post_vars"] = post_vars
     statements = [str(item) for item in proven.get("statements") or []]
     if statements:
+        reads = [
+            {"sql": str(item.get("sql") or ""), "rows": list(item.get("rows") or [])}
+            for item in proven.get("queries") or []
+            if str(item.get("sql") or "").strip()
+        ]
         state.notes["read_sql"] = statements
         state.notes["read_evidence"] = {
-            "reads": [{"sql": sql, "rows": []} for sql in statements],
+            "reads": reads,
             "statements": statements,
             "trace_id": proven.get("trace_id"),
             "points": proven.get("points"),
