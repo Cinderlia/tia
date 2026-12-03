@@ -548,18 +548,59 @@ def _node_file(node: Any) -> str:
         return head
     return at
 
+def _node_line(node: Any) -> int:
+    """The line a navi node names, from ``line`` or the tail of ``at``."""
 
-def trace_targets(sink_file: str, nodes: list[Any], *, window: int = 60, max_files: int = 5) -> list[dict[str, Any]]:
-    """Sink file plus the files the slice repeats most often."""
+    if not isinstance(node, dict):
+        return 0
+    line = node.get("line")
+    try:
+        if line:
+            return int(line)
+    except (TypeError, ValueError):
+        pass
+    at = str(node.get("at") or "")
+    _head, _, tail = at.rpartition(":")
+    return int(tail) if tail.isdigit() else 0
+
+
+def trace_targets(
+    sink_file: str, nodes: list[Any], *, window: int = 0, max_files: int = 5
+) -> list[dict[str, Any]]:
+    """The sink file plus the exact line each slice node names.
+
+    Watching a whole file lets one busy include eat the entry budget before the
+    read point runs, so every node becomes a narrow window around its own line.
+    """
+    targets: list[dict[str, Any]] = []
+    seen: set[tuple[str, int, int]] = set()
+
+    def add(file_name: str, line: int) -> None:
+        if not file_name or len(targets) >= 16:
+            return
+        line_from = max(0, line - window)
+        line_to = line + window if line else 0
+        key = (file_name, line_from, line_to)
+        if key in seen:
+            return
+        seen.add(key)
+        targets.append({"file": file_name, "line_from": line_from, "line_to": line_to})
+
+    if sink_file:
+        add(sink_file, 0)
     counts: dict[str, int] = {}
     for node in nodes:
         file_name = _node_file(node)
-        if file_name and file_name != sink_file:
+        if file_name:
             counts[file_name] = counts.get(file_name, 0) + 1
     ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
-    targets = [{"file": sink_file, "line_from": 0, "line_to": 0}] if sink_file else []
-    for file_name, _count in ranked[: max(0, max_files - len(targets))]:
-        targets.append({"file": file_name, "line_from": 0, "line_to": 0})
+    for file_name, _count in ranked[: max(0, max_files - 1)]:
+        add(file_name, 0)
+    for node in nodes:
+        file_name = _node_file(node)
+        line = _node_line(node)
+        if file_name and line:
+            add(file_name, line)
     return targets
 
 def _load_trace_entries(trace_id: str) -> tuple[dict[str, Any], list[TraceEntry]]:
