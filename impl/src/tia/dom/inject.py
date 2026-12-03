@@ -2323,7 +2323,8 @@ async def _stage_i5_deliver(
             write = query.get("write") or {}
             columns = write.get("columns") or []
             for row in rows_as_dicts(columns, write.get("rows") or []):
-                if any(attempt_tag in str(value) for value in row.values()):
+                values = row.values() if isinstance(row, dict) else row
+                if any(attempt_tag in str(value) for value in values):
                     carried_rows.append(
                         {
                             "sql": query.get("sql"),

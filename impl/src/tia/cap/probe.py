@@ -97,53 +97,6 @@ def _matched_at(query: dict[str, Any]) -> str:
     return "stack"
 
 
-def _normalize_query(query: dict[str, Any]) -> dict[str, Any]:
-    raw_fields = query.get("fields") or []
-    fields = [field for field in raw_fields if isinstance(field, dict)]
-    names = [str(field.get("name") or "") for field in fields]
-    rows: list[dict[str, Any]] = []
-    for row in query.get("rows") or []:
-        values = list(row) if isinstance(row, list) else [row]
-        rows.append({name: values[index] if index < len(values) else None
-                     for index, name in enumerate(names)})
-    raw_write = query.get("write")
-    write: dict[str, Any] = raw_write if isinstance(raw_write, dict) else {}
-    parameters = write.get("parameters") if isinstance(write.get("parameters"), list) else []
-    execute_ms = query.get("execute_time_ms") or 0
-    observed: dict[str, Any] = {
-        "call_index": query.get("call_index", 0),
-        "sql": query.get("sql", ""),
-        "kind": query.get("kind", ""),
-        "bindings": parameters,
-        "fields": fields,
-        "rows": rows,
-        "row_count": int(query.get("row_count") or 0),
-        "affected_rows": int(query.get("affected_rows") or 0),
-        "last_insert_id": int(query.get("last_insert_id") or 0),
-        "matched_at": _matched_at(query),
-        "execute_time_ms": int(round(float(execute_ms))),
-        "fetch_time_ms": int(round(float(query.get("fetch_time_ms") or 0))),
-        "total_time_ms": int(
-            round(float(execute_ms) + float(query.get("fetch_time_ms") or 0))
-        ),
-        "error": str(
-            query.get("error")
-            or query.get("error_message")
-            or (write.get("error") if write else "")
-            or ""
-        ),
-        "observed_at": now_iso(),
-    }
-    target_index = query.get("target_index")
-    if isinstance(target_index, int) and target_index >= 0:
-        observed["target_index"] = target_index
-        observed["target_file"] = str(query.get("target_file") or "")
-        observed["target_line"] = int(query.get("target_line") or 0)
-    if write:
-        observed["write"] = write
-    return observed
-
-
 class ProbeTargetInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -321,9 +274,7 @@ async def probe_run(arguments: dict[str, Any]) -> ToolOutput:
             ),
         )
     queries = [
-        _normalize_query(query)
-        for query in (snapshot.output or {}).get("queries") or []
-        if isinstance(query, dict)
+        query for query in (snapshot.output or {}).get("queries") or [] if isinstance(query, dict)
     ]
     if missed:
         warnings.append("PROBE_NO_MATCH")

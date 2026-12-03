@@ -155,9 +155,9 @@ async def test_run_reads_capture_and_normalizes_rows(env: dict[str, Any]) -> Non
     assert out.data["mode"] == "read"
     query = out.data["queries"][0]
     assert query["sql"].startswith("select user")
-    assert query["matched_at"] == "prepare"
+    assert query["matched_at_prepare"] is True
     assert query["row_count"] == 2
-    assert query["rows"][1] == {"user": "bob", "comment": "hi", "date": "11 Aug 2015"}
+    assert query["rows"][1] == ["bob", "hi", "11 Aug 2015"]
     assert out.data["http"]["status"] == 200
     assert FakeHttp.calls[0]["url"].endswith("/xvwa/home.php")
 
@@ -233,7 +233,7 @@ async def test_write_capture_sets_write_mode(env: dict[str, Any]) -> None:
     out = await probe_run({"case_id": env["case_id"], "url": "http://127.0.0.1/xvwa/"})
     assert out.data["mode"] == "write"
     query = out.data["queries"][0]
-    assert query["bindings"] == ["alice", "hello"]
+    assert query["write"]["parameters"] == ["alice", "hello"]
     assert query["affected_rows"] == 1
     assert query["last_insert_id"] == 7
 
@@ -304,9 +304,9 @@ async def test_run_reports_timing_and_error_fields(env: dict[str, Any]) -> None:
         {"case_id": env["case_id"], "url": "http://127.0.0.1/xvwa/home.php"}
     )
     query = out.data["queries"][0]
-    assert query["fetch_time_ms"] >= 0
-    assert query["total_time_ms"] >= query["execute_time_ms"]
-    assert query["error"] == ""
+    assert query["execute_time_ms"] == 0.42
+    assert query.get("fetch_time_ms", 0) >= 0
+    assert query.get("error", "") == ""
     assert out.data["error"] == ""
     assert set(out.data["timing"]) == {"http_ms", "capture_read_ms", "total_ms"}
     assert "elapsed_ms" in out.data["http"]

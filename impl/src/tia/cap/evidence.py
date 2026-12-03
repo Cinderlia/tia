@@ -31,35 +31,35 @@ def _row_text(row: Any, width: int = 1_200) -> str:
     return json.dumps(row, ensure_ascii=False, default=str)[:width]
 
 
-def rows_as_dicts(columns: list[Any] | None, rows: list[Any] | None) -> list[dict[str, Any]]:
-    """Turn list-shaped rows into dicts so columns and values line up."""
+def rows_as_dicts(columns: list[Any] | None, rows: list[Any] | None) -> list[Any]:
+    """Name the columns when the probe supplied them; never drop a row."""
     names = [str(item) for item in (columns or [])]
-    out: list[dict[str, Any]] = []
+    out: list[Any] = []
     for row in rows or []:
         if isinstance(row, dict):
             out.append(row)
         elif isinstance(row, list) and names:
             out.append(dict(zip(names, row, strict=False)))
+        elif isinstance(row, list):
+            out.append(row)
     return out
 
 
 def payload_rows(
     rows: list[Any], tag: str, columns: list[Any] | None = None
-) -> list[dict[str, Any]]:
+) -> list[Any]:
     """Rows whose values contain the tag — the payload's own stored row."""
     if not tag:
         return []
     return [row for row in rows_as_dicts(columns, rows) if _contains_tag(row, tag)]
 
 
-def all_rows(queries: list[Any]) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
+def all_rows(queries: list[Any]) -> list[Any]:
+    rows: list[Any] = []
     for query in queries:
         if not isinstance(query, dict):
             continue
-        for row in query.get("rows") or []:
-            if isinstance(row, dict):
-                rows.append(row)
+        rows.extend(query.get("rows") or [])
     return rows
 
 
