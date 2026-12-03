@@ -925,12 +925,14 @@ async def _stage_p4_craft(
 ) -> dict[str, Any] | None:
     """P4: the model picks the column and statement, then a value that fits."""
     notes = state.notes
-    reads = list(state.read_evidence.get("reads") or [])
-    rows = [dict(row) for read in reads for row in read.get("rows") or []][:8]
+    proven = notes.get("read_evidence") or {}
+    reads = list(proven.get("reads") or [])
+    rows = [row for read in reads for row in read.get("rows") or []][:8]
+    sql_text = chr(10).join(str(read.get("sql")) for read in reads)[:4000] or "(none)"
     context_parts = [
         f"sink: {state.sink.get('file')}:{state.sink.get('line')}",
         f"sink code: {state.sink.get('code')}",
-        f"executed read sql: {chr(10).join(str(read.get('sql')) for read in reads) or '(none)'}",
+        f"executed read sql: {sql_text}",
         f"returned rows: {json.dumps(rows, ensure_ascii=False, default=str)[:2000]}",
         f"read proven: {bool(reads)}",
     ]
@@ -1267,7 +1269,7 @@ async def _run_trigger(
     base_url = state.base_url
     body = state.body
     table = ""
-    read_evidence = state.read_evidence
+    read_evidence = dict(state.notes.get("read_evidence") or state.read_evidence or {})
     read_line = None
 
     # P4 Craft payload candidates from the sink context and write them --------
@@ -1288,7 +1290,7 @@ async def _run_trigger(
     if read_evidence.get("reads"):
         notes["read_sql"] = [str(item["sql"]) for item in read_evidence["reads"]]
         notes["read_rows"] = [
-            dict(row) for item in read_evidence["reads"] for row in item.get("rows") or []
+            row for item in read_evidence["reads"] for row in item.get("rows") or []
         ][:8]
     if read_evidence.get("error"):
         notes["read_sql_error"] = read_evidence["error"]
