@@ -19,6 +19,7 @@ READ_SLICE = {
     "sinkFile": "templates/list.php",
     "sinkLine": 13,
     "sinkCode": "echo $row['comment'];",
+    "nodes": [{"file": "templates/list.php", "line": 13}],
     "sources": [{"file": "list.php", "line": 26, "code": "select comment from posts", "param": "search"}],
 }
 
@@ -154,7 +155,7 @@ async def test_run_flow_queue_archives_failed_flows(tmp_path, _runtime) -> None:
 
     assert result.stop_reason == "DONE"
     assert len(result.outcomes) == 1
-    assert result.outcomes[0].verdict in {"READ_EMPTY", "ERROR"}
+    assert result.outcomes[0].verdict in {"READ_EMPTY", "ERROR", "READ_PATH_NOT_PROVEN"}
     flow = store.list_flow_jobs("run-2")[0]
     assert flow["status"] == "failed"
 

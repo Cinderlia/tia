@@ -152,6 +152,7 @@ def _slice() -> dict[str, Any]:
         "sinkLine": 49,
         "sinkCode": '$stmt->bindParam(":comment",$comment)',
         "params": ["msg"],
+        "nodes": [{"file": "home.php", "line": 49}],
     }
 
 

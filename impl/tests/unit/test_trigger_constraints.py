@@ -56,6 +56,20 @@ class TrackedClient:
                 for index, line in enumerate(SOURCE.splitlines())
             ]
             return {"file": "post.php", "total_lines": len(lines), "sha256": "x", "lines": lines}
+        if tool == "probe_arm":
+            return {"probe_id": "p1", "target": {"file": "post.php", "line": 12}}
+        if tool == "probe_run":
+            return {
+                "hit": True,
+                "queries": [
+                    {
+                        "sql": "select id,title,content,status from posts",
+                        "rows": [{"id": 7, "title": "t", "content": "c", "status": "pending"}],
+                        "file": "post.php",
+                        "line": 12,
+                    }
+                ],
+            }
         if tool == "http_request":
             body = "<html><article>payload ab12</article></html>" if self.published else "<html>not visible</html>"
             return {"status": 200, "body": body, "content_type": "text/html"}
@@ -129,6 +143,7 @@ def _settings(tmp_path):
 
 SLICE = {
     "kind": "Xss",
+    "nodes": [{"file": "home.php", "line": 5}],
     "sinkFile": "post.php",
     "sinkLine": 14,
     "sinkCode": 'echo "<article>" . $row[\'content\'] . "</article>";',

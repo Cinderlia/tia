@@ -30,7 +30,7 @@ from tia.cap.entry import (
 )
 from tia.cap.investigate import prior_facts, run_investigation
 from tia.cap.locks import TableLocks
-from tia.cap.navigation import accept_location, executed_lines, locate_page, page_feedback
+from tia.cap.navigation import accept_location, locate_page, page_feedback
 from tia.cap.read_evidence import collect_slice_read_sql
 from tia.cap.schema import fetch_brief, render_brief
 from tia.cap.send import RequestTemplate, TemplateError, parse_template, send_request
@@ -177,6 +177,15 @@ async def _resolve_storage(
     trace: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Capture the SQL the slice's own read points really executed."""
+    stored = notes.get("read_evidence") or {}
+    if stored.get("reads"):
+        return {
+            "table": "",
+            "columns": [],
+            "read_point": str(notes.get("read_point") or ""),
+            "observed_tables": [],
+            "read_evidence": stored,
+        }
     evidence: dict[str, Any] = {}
     try:
         evidence = await collect_slice_read_sql(
@@ -821,7 +830,7 @@ async def _stage_p0_open(state: _TriggerState) -> TriggerResult | None:
     return None
 
 
-async def _stage_p1_locate(state: _TriggerState) -> TriggerResult | None:
+async def _stage_p1_read_page(state: _TriggerState) -> TriggerResult | None:
     """P1 Locate read points and entry: source window, then the model names the page."""
     kernel = state.kernel
     source = await kernel.call(
@@ -897,77 +906,72 @@ async def _stage_p1_locate(state: _TriggerState) -> TriggerResult | None:
                 for item in accounts
             )
         )
-    await run_investigation(
-        LlmClient.from_env(),
-        _investigate_call,
-        agent="trigger",
-        stage="P1 locate read page",
-        task=(
-            "Find the page a real user opens so the row this sink renders becomes "
-            "visible, and name that page with the HTTP method and the parameters "
-            "needed to reach it. The parameters navigate the page: they are never "
-            "the payload, and never a probe value. If you are unsure, look at the "
-            "source window and the entry file before answering. A normal answer may "
-            'be a guess; if the evidence already proves that no reachable page renders '
-            'this sink, submit {"give_up": true, "why": "<the evidence>"} instead. '
-            "Examples: the sink is only reached from a CLI script, or the page requires "
-            "a role no account has. These are examples, not the only reasons. "
-            "Reachability is decided at execution time: the harness opens the page and "
-            "arms the probe, so do not give up merely because the sink looks hard to "
-            "reach in the source."
-        ),
-        context=chr(10).join(context_parts),
-        tools=[
-            "source_read",
-            "source_grep",
-            "includer_trace",
-            "endpoint_search",
-            "form_parse",
-            "flow_lookup",
-            "trace_run",
-        ],
-        submit_schema=(
-            '{"url": "<absolute page url>", "method": "GET|POST", '
-            '"params": {"<name>": "<value>"}, "account": "<label or empty>", '
-            '"confidence": 0-100, "why": "<what in the source proves it>"}'
-        ),
-        validate=_accept_page,
-        notes=state.notes,
-        prior=prior_facts(state.notes),
-    )
-    state.read_url = state.read_location.url if state.read_location else state.base_url
-    state.notes.update({"post_vars": post_vars, "read_url": state.read_url})
-    if state.read_location is not None:
-        state.notes["read_location"] = state.read_location.to_dict()
-    state.stages.append(StageRecord("P1", True, f"read_url={state.read_url}"))
-    return None
-
-
-async def _stage_p2_page(state: _TriggerState) -> TriggerResult | None:
-    """P2 Read point reachable: load the page, relocating it with the failure text."""
-    kernel = state.kernel
-    read_url = state.read_url
-    page_attempts = 0
-    while True:
+    feedback = ""
+    proven: dict[str, Any] = {}
+    for _attempt in range(3):
+        state.read_location = None
+        state.notes.pop("p1_give_up", None)
+        accepted = await run_investigation(
+            LlmClient.from_env(),
+            _investigate_call,
+            agent="trigger",
+            stage="P1 locate read page",
+            task=(
+                "Find the page a real user opens so the row this sink renders becomes "
+                "visible, and name that page with the HTTP method and the parameters "
+                "needed to reach it. The parameters navigate the page: they are never "
+                "the payload, and never a probe value. If you are unsure, look at the "
+                "source window and the entry file before answering. A normal answer may "
+                'be a guess; if the evidence already proves that no reachable page renders '
+                'this sink, submit {"give_up": true, "why": "<the evidence>"} instead. '
+                "Examples: the sink is only reached from a CLI script, or the page requires "
+                "a role no account has. These are examples, not the only reasons. "
+                "Reachability is decided at execution time: the harness opens the page and "
+                "arms the probe, so do not give up merely because the sink looks hard to "
+                "reach in the source."
+            ),
+            context=chr(10).join(context_parts + ([feedback] if feedback else [])),
+            tools=[
+                "source_read",
+                "source_grep",
+                "includer_trace",
+                "endpoint_search",
+                "form_parse",
+                "flow_lookup",
+                "trace_run",
+            ],
+            submit_schema=(
+                '{"url": "<absolute page url>", "method": "GET|POST", '
+                '"params": {"<name>": "<value>"}, "account": "<label or empty>", '
+                '"confidence": 0-100, "why": "<what in the source proves it>"}'
+            ),
+            validate=_accept_page,
+            notes=state.notes,
+            prior=prior_facts(state.notes),
+        )
+        if state.notes.get("p1_give_up"):
+            return await _abandon(state, "P1")
+        location = state.read_location
+        if location is None and isinstance(accepted, dict):
+            # run_investigation returns the submission it accepted; the stage
+            # state is the normal channel, this covers a caller that only
+            # received the value.
+            location = accept_location(accepted, base_url=state.base_url, accounts=accounts)
+            state.read_location = location
+        if location is None:
+            feedback = "the last answer did not name a reachable page"
+            continue
+        state.read_url = location.url
+        account = location.account or get_runtime().settings.default_account
         try:
-            page_template = RequestTemplate(
-                method="GET",
-                url=read_url,
-                params={
-                    str(key): str(value)
-                    for key, value in (
-                        state.read_location.params if state.read_location else {}
-                    ).items()
-                },
-                account=(
-                    state.read_location.account
-                    if state.read_location and state.read_location.account
-                    else get_runtime().settings.default_account
+            sent = await send_request(
+                state.kernel,
+                RequestTemplate(
+                    method=location.method,
+                    url=location.url,
+                    params={str(key): str(value) for key, value in location.params.items()},
+                    account=account,
                 ),
-            )
-            sent_page = await send_request(
-                kernel,
-                page_template,
                 case_id=state.case_id,
                 arm_probe=False,
                 trace_targets=build_trace_targets(
@@ -975,67 +979,66 @@ async def _stage_p2_page(state: _TriggerState) -> TriggerResult | None:
                 ),
                 notes=state.notes,
             )
-            state.page = sent_page.get("response") or {}
-            trace = sent_page.get("trace") or {}
+            state.page = sent.get("response") or {}
+            trace = sent.get("trace") or {}
             if trace.get("entries"):
                 state.notes["page_trace"] = trace
                 state.notes["read_trace_slice"] = trace
         except (ToolCallError, ToolError) as exc:
             state.page = {"status": 599, "body": "", "error": f"{exc.code.value}: {exc.message}"}
         status = int(state.page.get("status", 0))
-        body = str(state.page.get("body", ""))
-        if status < 400 and body:
-            break
-        page_attempts += 1
-        if page_attempts > 2:
-            break
-        feedback_text = page_feedback(
-            url=read_url,
-            status=status,
-            body=body,
-            sink_file=state.sink_file,
-            problem=str(state.page.get("error") or "The page did not load."),
-            trace=executed_lines(state.notes.get("page_trace") or {}),
-        )
-        relocated = await locate_page(
-            LlmClient.from_env(),
-            role="read",
-            base_url=state.base_url,
-            sink_file=state.sink_file,
-            sink_line=state.sink_line,
-            sink_code=str(state.sink.get("code") or ""),
-            page_hint=(state.read_location.why if state.read_location else ""),
-            feedback=feedback_text,
-            accounts=public_catalog(get_runtime().settings.accounts_path),
-        )
-        if relocated is not None and relocated.give_up:
-            state.notes["p2_give_up"] = relocated.why
-            return await _abandon(state, "P2")
-        if relocated is None or relocated.url == read_url:
-            break
-        read_url = relocated.url
-        state.read_location = relocated
-        state.notes["read_url"] = read_url
-        state.notes["read_location"] = relocated.to_dict()
-    state.read_url = read_url
-    state.base_url = read_url
-    state.notes["base_url"] = read_url
-    form_action = _FORM_ACTION_RE.search(body)
-    form_method = _FORM_METHOD_RE.search(body)
-    form_fields = sorted(set(_INPUT_NAME_RE.findall(body)))
-    state.status, state.body = status, body
+        body_text = str(state.page.get("body", ""))
+        if status < 400 and body_text:
+            proven = await collect_slice_read_sql(
+                state.kernel.call,
+                case_id=state.case_id,
+                url=location.url,
+                slice_doc=state.slice_doc,
+                trace=state.notes.get("page_trace") or {},
+                account=account,
+            )
+            if proven.get("statements"):
+                break
+            feedback = (
+                "the read point did not execute on this page: "
+                + str(proven.get("error") or "the probe produced no output")
+            )
+        else:
+            feedback = f"the page did not load: status {status}"
+        state.stages.append(StageRecord("P1", False, feedback[:200]))
+    else:
+        state.stages.append(StageRecord("P1", False, "the read point never executed"))
+        state.notes["explanation"] = "the read point never executed on any located page"
+        return await _early(state, "READ_PATH_NOT_PROVEN")
+    state.read_url = state.read_location.url if state.read_location else state.base_url
+    state.base_url = state.read_url
+    state.notes["base_url"] = state.read_url
+    state.notes["read_url"] = state.read_url
+    state.notes["read_location"] = state.read_location.to_dict() if state.read_location else {}
+    state.notes["post_vars"] = post_vars
+    statements = [str(item) for item in proven.get("statements") or []]
+    if statements:
+        state.notes["read_sql"] = statements
+        state.notes["read_evidence"] = {
+            "reads": [{"sql": sql, "rows": []} for sql in statements],
+            "statements": statements,
+            "trace_id": proven.get("trace_id"),
+            "points": proven.get("points"),
+        }
+    state.status = int(state.page.get("status", 0))
+    state.body = str(state.page.get("body", ""))
+    form_action = _FORM_ACTION_RE.search(state.body)
+    form_method = _FORM_METHOD_RE.search(state.body)
+    form_fields = sorted(set(_INPUT_NAME_RE.findall(state.body)))
     state.notes.update(
         {
-            "page_status": status,
+            "page_status": state.status,
             "form_action": form_action.group(1) if form_action else None,
             "form_method": form_method.group(1).upper() if form_method else None,
             "form_fields": form_fields,
         }
     )
-    if status >= 400:
-        state.stages.append(StageRecord("P2", False, f"Page returned {status}"))
-        return await _early(state, "READ_EMPTY")
-    state.stages.append(StageRecord("P2", True, f"HTTP {status}, form fields {form_fields}"))
+    state.stages.append(StageRecord("P1", True, f"read page {state.read_url} ran the read point"))
     return None
 
 
@@ -1583,11 +1586,11 @@ async def _run_trigger(
         case=case,
     )
     kernel.slice_id = slice_id
-    for stage_fn in (_stage_p0_open, _stage_p1_locate, _stage_p2_page, _stage_p2b_storage):
+    for stage_fn in (_stage_p0_open, _stage_p1_read_page, _stage_p2b_storage):
         early = await stage_fn(state)
         if early is not None:
             return done(early)
-        for key, label in (("p1_give_up", "P1"), ("p2_give_up", "P2"), ("p2b_give_up", "P2b")):
+        for key, label in (("p1_give_up", "P1"), ("p2b_give_up", "P2b")):
             if state.notes.get(key):
                 return await _abandon(state, label)
     case_id = state.case_id

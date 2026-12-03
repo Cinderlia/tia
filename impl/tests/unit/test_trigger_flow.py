@@ -131,6 +131,10 @@ def _slice() -> dict[str, Any]:
         "kind": "SQL",
         "sink": "home.php:5  $stmt->bindParam(\":comment\",$comment)",
         "params": ["msg"],
+        "nodes": [
+            {"id": "n1", "at": "home.php:4", "code": "$stmt = $conn1->prepare($sql);"},
+            {"id": "n2", "at": "home.php:5", "code": "$stmt->bindParam(\":comment\", $comment);"},
+        ],
     }
 
 
@@ -140,7 +144,7 @@ async def test_trigger_stage_order_and_verdict(runtime: Any) -> None:
     assert result.verdict == "EXECUTED"
     assert result.residue == 0
     assert [stage.stage for stage in result.stages] == [
-        "P0", "P1", "P2", "P2b", "P3", "P4", "P5", "P6", "P6",
+        "P0", "P1", "P2b", "P3", "P4", "P5", "P6", "P6",
     ]
     assert result.notes["table"] == "comments"
     assert result.notes["inference_source"] == "model"
@@ -174,32 +178,3 @@ async def test_trigger_reflected_encoded_is_not_executed(runtime: Any) -> None:
 async def test_trigger_not_reflected(runtime: Any) -> None:
     result = await run_trigger(_slice(), base_url="http://127.0.0.1/xvwa/", client=FakeClient(verify_found=False))
     assert result.verdict == "READ_NOT_REFLECTED"
-
-
-async def _fake_investigation(model: Any, call: Any, **kwargs: Any) -> dict[str, Any] | None:
-    """Deterministic stand-in for the model-driven stages in offline tests."""
-    stage = str(kwargs.get("stage") or "")
-    context = str(kwargs.get("context") or "")
-    if stage.startswith("P1"):
-        site = ""
-        for line in context.splitlines():
-            if line.startswith("site root: "):
-                site = line.split(": ", 1)[1]
-        return {"url": site, "method": "GET", "params": {}, "confidence": 80, "why": "test"}
-    if stage.startswith("P2b"):
-        return {"table": "comments", "columns": ["comment"], "read_point": "home.php:55"}
-    if stage.startswith("P4"):
-        return {
-            "sql": "UPDATE `comments` SET `comment` = 'tia-tag-slot' WHERE `id` = 9",
-            "payload": "tia-tag-slot",
-            "column": "comment",
-            "reason": "offline test",
-        }
-    if stage.startswith("P5"):
-        return {"method": "GET", "url": "", "params": {}, "why": "test"}
-    return None
-
-
-@pytest.fixture(autouse=True)
-def _install_investigation(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(trigger_module, "run_investigation", _fake_investigation)

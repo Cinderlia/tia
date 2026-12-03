@@ -13,6 +13,10 @@ import pytest
 from tia.cap import endpoint_map
 from tia.dom import direct, trigger
 
+
+class _Stop(Exception):
+    pass
+
 SINK = "vulnerabilities/stored_xss/home.php"
 URL = "http://127.0.0.1/xvwa/vulnerabilities/stored_xss/home.php"
 
@@ -74,12 +78,14 @@ def test_p1_prompt_carries_a_hint_from_another_line(
 
     async def capture(*args: Any, **kwargs: Any) -> None:
         seen.append(str(kwargs.get("context") or ""))
+        raise _Stop()
 
     monkeypatch.setattr(trigger, "run_investigation", capture)
     monkeypatch.setattr(trigger, "get_runtime", _runtime)
     monkeypatch.setattr(trigger, "public_catalog", lambda _path: [])
 
-    asyncio.run(trigger._stage_p1_locate(_trigger_state()))
+    with pytest.raises(_Stop):
+        asyncio.run(trigger._stage_p1_read_page(_trigger_state()))
 
     assert seen, "P1 never called the model"
     assert "were observed reaching the file" in seen[0]
