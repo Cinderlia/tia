@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import os
+import signal
 import sys
 import time
 from pathlib import Path
@@ -248,6 +250,11 @@ def _parser() -> argparse.ArgumentParser:
         "--db-snapshot",
         default=None,
         help="Dump the target database to this file before the run and restore it afterwards",
+    )
+    pipeline.add_argument(
+        "--resume",
+        action="store_true",
+        help="Take the scored slices and pending injection items already in the store",
     )
     pipeline.add_argument("--json", action="store_true")
 
@@ -739,6 +746,11 @@ def _run_pipeline(args: argparse.Namespace) -> int:
             )
         snapshot_database(get_runtime().settings.db, snapshot_path)
         print(f"[db] snapshot {snapshot_path}", file=sys.stderr)
+    def _on_signal(signum: int, _frame: object) -> None:
+        # Park the queues synchronously; the snapshot keeps the database safe.
+        raise SystemExit(128 + signum)
+
+    previous_term = signal.signal(signal.SIGTERM, _on_signal)
     try:
         result = asyncio.run(
             run_pipeline(
@@ -757,9 +769,13 @@ def _run_pipeline(args: argparse.Namespace) -> int:
                 inject_workers=args.inject_workers,
                 trigger_workers=args.trigger_workers,
                 queue_log=args.queue_log,
+                resume=args.resume,
             )
         )
     finally:
+        signal.signal(signal.SIGTERM, previous_term)
+        with contextlib.suppress(Exception):
+            store.suspend_run(run_id, "stopped")
         if snapshot_path is not None:
             from tia.inf.snapshot import restore_database
 

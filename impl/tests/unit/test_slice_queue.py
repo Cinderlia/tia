@@ -340,3 +340,28 @@ def test_seed_queue_scores_a_direct_copy_of_a_second_order_sink(store: Store) ->
     rows = store.list_slice_rows(run_id="run-1", limit=10)
     assert len(rows) == 2
     assert all(int(row["score"]) > 0 for row in rows)
+
+
+def test_suspend_run_parks_a_leased_slice(store: Store) -> None:
+    """A shutdown must return leased work to the queue, score intact."""
+
+    store.enqueue_slice(
+        "run-1",
+        SLICE_A,
+        order_mode="second",
+        score=80,
+        reasons=["80 (likely)"],
+        digest={"nodes": 1},
+        scored_by="llm",
+    )
+    leased = store.next_slice(run_id="run-1")
+    assert leased is not None
+
+    parked = store.suspend_run("run-1", "deadline")
+
+    assert parked["slices"] == 1
+    again = store.next_slice(run_id="run-1")
+    assert again is not None
+    assert again["id"] == leased["id"]
+    assert again["score"] == 80
+    assert again["scored_by"] == "llm"

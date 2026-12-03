@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import sys
 import time
 import uuid
 from collections.abc import Iterator
@@ -1179,6 +1180,33 @@ class Store:
                     )
                     requeued += 1
         return requeued
+
+    def suspend_run(self, run_id: str, reason: str) -> dict[str, int]:
+        """Park every leased item so a later run resumes from these two queues.
+
+        The score and the evidence stay on the row: a resume never re-scores
+        what was already scored, it just starts taking slices again.
+        """
+
+        stamp = now_iso()
+        with self._conn() as conn:
+            slices = conn.execute(
+                "UPDATE slice SET status='pending', updated_at=? "
+                "WHERE run_id=? AND status='running'",
+                (stamp, run_id),
+            ).rowcount
+            items = conn.execute(
+                "UPDATE injection_queue SET status='pending', updated_at=? "
+                "WHERE run_id=? AND status='running'",
+                (stamp, run_id),
+            ).rowcount
+        if slices or items:
+            print(
+                f"[pipeline] parked {slices} slices and {items} injection items ({reason})",
+                file=sys.stderr,
+                flush=True,
+            )
+        return {"slices": slices, "injections": items}
 
     def archive_slice(self, slice_id: str, verdict: str, *, case_id: str = "", notes: str = "") -> bool:
         with self._conn() as conn:

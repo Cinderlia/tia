@@ -866,6 +866,8 @@ async def run_pipeline(
     trigger_workers: int = 1,
     queue_log: str = "",
     scorer: Any | None = None,
+    grace_sec: float = 300.0,
+    resume: bool = False,
 ) -> PipelineResult:
     """Loop over trigger/direct slices until the queue is empty or the timeout expires."""
     if mode not in MODES:
@@ -880,7 +882,11 @@ async def run_pipeline(
     scorer = scorer if scorer is not None else _default_scorer()
     # The queue starts empty; the producer enqueues a batch only after scoring it.
     producer_done = asyncio.Event()
-    if scorer is None:
+    if resume:
+        # The store already holds scored slices and pending injection items: take
+        # them first and never score the same row twice.
+        producer_done.set()
+    elif scorer is None:
         # No model: enqueue the input order as a debug queue, not a scored one.
         for position, (raw, order_mode) in enumerate(sources):
             store.enqueue_slice(
@@ -894,6 +900,10 @@ async def run_pipeline(
             )
         producer_done.set()
     deadline = time.monotonic() + max(timeout_sec, 0.0)
+    # Stop taking new work this much before the wall clock, so whatever is in
+    # flight has time to reach a stage boundary and close itself.
+    grace = min(max(grace_sec, 0.0), max(timeout_sec, 0.0) * 0.1)
+    soft_deadline = deadline - grace
     reader = _reader()
     published: dict[str, str] = {}
 
@@ -909,7 +919,7 @@ async def run_pipeline(
             budget=budget,
             queue_cap=queue_cap,
             trigger_client=trigger_client,
-            deadline=deadline,
+            deadline=soft_deadline,
             max_slices=max_slices,
             mode=mode,
             published=published,
@@ -932,7 +942,7 @@ async def run_pipeline(
         store,
         trigger_run_id,
         workers=inject_workers,
-        deadline=deadline,
+        deadline=soft_deadline,
         base_url=base_url,
         payload_base=payload_base,
         budget=budget,
@@ -963,7 +973,7 @@ async def run_pipeline(
                 budget=budget,
                 queue_cap=queue_cap,
                 trigger_client=trigger_client,
-                deadline=deadline,
+                deadline=soft_deadline,
                 max_slices=max_slices,
                 mode=mode,
                 published=published,
@@ -986,18 +996,29 @@ async def run_pipeline(
             sources,
             scorer=scorer,
             stop=score_stop,
-            deadline=deadline,
+            deadline=soft_deadline,
             window=max(25, 8 * max(1, trigger_workers)),
             done=producer_done,
         )
-    )
-    for outcome in await asyncio.gather(*consumers, return_exceptions=True):
-        if isinstance(outcome, BaseException):
-            print(
-                f"[pipeline] consumer stopped: {type(outcome).__name__}: {outcome}",
-                file=sys.stderr,
-                flush=True,
-            )
+    ) if not resume else None
+    drained = False
+    if consumers:
+        _done, still = await asyncio.wait(consumers, timeout=max(grace, 1.0))
+        for task in still:
+            drained = True
+            task.cancel()
+        outcomes = await asyncio.gather(*consumers, return_exceptions=True)
+        for outcome in outcomes:
+            if isinstance(outcome, BaseException) and not isinstance(
+                outcome, asyncio.CancelledError
+            ):
+                print(
+                    f"[pipeline] consumer stopped: {type(outcome).__name__}: {outcome}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+    if drained:
+        result.stop_reason = "DRAINED"
     pool_stop.set()
     await asyncio.gather(pool_task)
     await pool.close()
@@ -1007,7 +1028,8 @@ async def run_pipeline(
         await asyncio.gather(probe_task)
 
     score_stop.set()
-    await asyncio.gather(score_task)
+    if score_task is not None:
+        await asyncio.gather(score_task)
     stop_lane.set()
     for outcome in await asyncio.gather(*tasks, return_exceptions=True):
         if isinstance(outcome, BaseException):
@@ -1016,7 +1038,9 @@ async def run_pipeline(
                 file=sys.stderr,
                 flush=True,
             )
-    _close_unproven_tasks(store, trigger_run_id, published)
+    store.suspend_run(trigger_run_id, result.stop_reason or "finished")
+    if not resume:
+        _close_unproven_tasks(store, trigger_run_id, published)
 
     index = reports.finish(result.stop_reason, len(result.rounds), len(result.outcomes))
     result.report_path = str(index)
