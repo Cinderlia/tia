@@ -88,7 +88,11 @@ def candidate_lines(
 ) -> str:
     """A prompt fragment with observed endpoints, or ``""`` when there is no evidence."""
 
-    found = candidates(mapping, file=file, line=line, limit=limit)
+    if not file or not line:
+        return ""
+    raw = mapping.get("sinks")
+    sinks: dict[str, Any] = raw if isinstance(raw, dict) else {}
+    found = [item for item in sinks.get(f"{file}:{line}") or [] if isinstance(item, dict)][:limit]
     if not found:
         return ""
     rows = [

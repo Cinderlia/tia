@@ -32,6 +32,10 @@ def test_a_missing_map_yields_no_hint() -> None:
     assert candidate_lines({}, file="app/home.php", line=61) == ""
 
 
+def test_a_sink_without_evidence_gets_no_hint() -> None:
+    assert candidate_lines(MAP, file="app/home.php", line=99) == ""
+
+
 def test_the_hint_is_marked_as_a_reference() -> None:
     hint = candidate_lines(MAP, file="app/home.php", line=61)
     assert "reference only" in hint
