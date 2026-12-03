@@ -44,3 +44,18 @@ def test_executed_lines_lists_each_point_once() -> None:
 
 def test_executed_lines_is_empty_without_a_trace() -> None:
     assert executed_lines({}) == ""
+
+
+def test_trace_targets_read_both_the_file_and_at_forms() -> None:
+    targets = trace_targets(
+        "wp-includes/post-template.php",
+        [
+            {"id": "n1", "at": "wp-includes/class-wp.php:333"},
+            {"id": "n2", "file": "wp-includes/class-wp-query.php"},
+            {"id": "n3", "at": "wp-includes/class-wp-query.php:3351"},
+        ],
+    )
+    files = [item["file"] for item in targets]
+    assert files[0] == "wp-includes/post-template.php"
+    assert "wp-includes/class-wp-query.php" in files
+    assert "wp-includes/class-wp.php" in files

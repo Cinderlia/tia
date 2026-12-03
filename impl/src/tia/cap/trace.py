@@ -534,11 +534,26 @@ class TraceProbe:
             self._adapter = None
 
 
+def _node_file(node: Any) -> str:
+    """A navi node names its file either as ``file`` or as ``at`` (``file:line``)."""
+
+    if not isinstance(node, dict):
+        return ""
+    name = str(node.get("file") or "")
+    if name:
+        return name
+    at = str(node.get("at") or "")
+    head, _, tail = at.rpartition(":")
+    if head and tail.isdigit():
+        return head
+    return at
+
+
 def trace_targets(sink_file: str, nodes: list[Any], *, window: int = 60, max_files: int = 5) -> list[dict[str, Any]]:
     """Sink file plus the files the slice repeats most often."""
     counts: dict[str, int] = {}
     for node in nodes:
-        file_name = str((node or {}).get("file") or "") if isinstance(node, dict) else ""
+        file_name = _node_file(node)
         if file_name and file_name != sink_file:
             counts[file_name] = counts.get(file_name, 0) + 1
     ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
