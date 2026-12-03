@@ -82,6 +82,12 @@ def _settle_slice(
     return True
 
 
+def _should_retry_direct(verdict: str, *, writes_database: bool) -> bool:
+    """An impossible path is a decision, not a failed attempt; never replay it."""
+
+    return writes_database and verdict not in {"EXECUTED", "INFEASIBLE"}
+
+
 def _default_scorer() -> Any | None:
     """The LLM that scores slices before they enter the queue; off with TIA_SLICE_SCORING=0."""
     if os.environ.get("TIA_SLICE_SCORING", "1").strip().lower() in {"0", "off", "false", "no"}:
@@ -1112,7 +1118,7 @@ async def _run_first_order_round(
         )
         return
     rollback_note: dict[str, Any] | None = None
-    if direct.verdict != "EXECUTED" and sink_class.writes_database():
+    if _should_retry_direct(direct.verdict, writes_database=sink_class.writes_database()):
         failure = classify_direct(direct)
         if failure is not None:
             try:

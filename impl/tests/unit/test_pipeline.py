@@ -293,3 +293,11 @@ def test_drain_timeout_covers_the_soft_deadline() -> None:
     assert _drain_timeout(now + 100.0, 5.0) >= 100.0
     parked = _drain_timeout(now - 50.0, 5.0)
     assert 5.0 <= parked < 6.5
+
+
+def test_an_impossible_path_is_never_retried() -> None:
+    from tia.dom.pipeline import _should_retry_direct
+
+    assert _should_retry_direct("INFEASIBLE", writes_database=True) is False
+    assert _should_retry_direct("REFLECTED_INERT", writes_database=True) is True
+    assert _should_retry_direct("REFLECTED_INERT", writes_database=False) is False
