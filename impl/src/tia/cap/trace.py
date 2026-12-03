@@ -570,7 +570,7 @@ def trace_targets(
     """The sink file plus the exact line each slice node names.
 
     Watching a whole file lets one busy include eat the entry budget before the
-    read point runs, so every node becomes a narrow window around its own line.
+    read point runs, so only the line each node names is watched.
     """
     targets: list[dict[str, Any]] = []
     seen: set[tuple[str, int, int]] = set()
@@ -586,21 +586,13 @@ def trace_targets(
         seen.add(key)
         targets.append({"file": file_name, "line_from": line_from, "line_to": line_to})
 
-    if sink_file:
-        add(sink_file, 0)
-    counts: dict[str, int] = {}
-    for node in nodes:
-        file_name = _node_file(node)
-        if file_name:
-            counts[file_name] = counts.get(file_name, 0) + 1
-    ranked = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
-    for file_name, _count in ranked[: max(0, max_files - 1)]:
-        add(file_name, 0)
     for node in nodes:
         file_name = _node_file(node)
         line = _node_line(node)
         if file_name and line:
             add(file_name, line)
+    if not targets and sink_file:
+        add(sink_file, 0)
     return targets
 
 def _load_trace_entries(trace_id: str) -> tuple[dict[str, Any], list[TraceEntry]]:
