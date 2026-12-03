@@ -190,3 +190,131 @@ async def collect_read_sql(
             if result["statements"]:
                 return result
     return result
+
+
+def _node_point(node: Any) -> tuple[str, int]:
+    """A slice node names its location as ``at`` (``file:line``) or as ``file``."""
+
+    if not isinstance(node, dict):
+        return "", 0
+    name = str(node.get("file") or "")
+    line = int(_line_number(node.get("line")))
+    at = str(node.get("at") or "")
+    if at:
+        head, _, tail = at.rpartition(":")
+        if head and tail.isdigit():
+            name = name or head
+            line = line or int(tail)
+        elif not name:
+            name = at
+    return name, line
+
+
+def slice_read_points(slice_doc: dict[str, Any]) -> list[tuple[str, int]]:
+    seen: set[tuple[str, int]] = set()
+    points: list[tuple[str, int]] = []
+    for node in slice_doc.get("nodes") or []:
+        name, line = _node_point(node)
+        if name and line and (name, line) not in seen:
+            seen.add((name, line))
+            points.append((name, line))
+    return points
+
+
+def _executed_points(
+    points: list[tuple[str, int]], trace: dict[str, Any]
+) -> list[tuple[str, int]]:
+    executed = {
+        (str(entry.get("file") or ""), int(_line_number(entry.get("line"))))
+        for entry in trace.get("entries") or []
+    }
+    if not executed:
+        return points
+    kept: list[tuple[str, int]] = []
+    for name, line in points:
+        for hit_file, hit_line in executed:
+            if hit_line == line and _same_file(hit_file, name):
+                kept.append((name, line))
+                break
+    return kept
+
+
+async def collect_slice_read_sql(
+    call: Call,
+    *,
+    case_id: str,
+    url: str,
+    slice_doc: dict[str, Any],
+    trace: dict[str, Any] | None = None,
+    account: str = "",
+) -> dict[str, Any]:
+    """Arm the SQL probe on the slice's own read points and keep what the engine ran."""
+
+    points = slice_read_points(slice_doc)
+    kept = _executed_points(points, trace or {})
+    result: dict[str, Any] = {
+        "files": sorted({name for name, _ in points}),
+        "points": [{"file": name, "line": line} for name, line in points],
+        "executed_points": [{"file": name, "line": line} for name, line in kept],
+        "trace_id": str((trace or {}).get("trace_id") or ""),
+        "probes": [],
+        "queries": [],
+        "statements": [],
+        "error": "",
+    }
+    if not kept:
+        result["error"] = (
+            "the slice's read points did not execute on this page" if points else "the slice has no read points"
+        )
+        return result
+    output = "slice-" + hashlib.sha1(f"{case_id}|{kept}".encode()).hexdigest()[:10] + ".json"
+    armed = await call(
+        "probe_arm",
+        {
+            "case_id": case_id,
+            "targets": [{"file": name, "line": line} for name, line in kept[:16]],
+            "output": output,
+        },
+    )
+    try:
+        run = await call(
+            "probe_run",
+            {
+                "case_id": case_id,
+                "url": url,
+                "method": "GET",
+                "output": output,
+                "account_label": account,
+                "capture_html": True,
+            },
+        )
+    finally:
+        with contextlib.suppress(Exception):
+            await call("probe_disarm", {"case_id": case_id})
+    queries = [
+        {
+            "sql": str(query.get("sql") or "").strip(),
+            "rows": list(query.get("rows") or [])[:8],
+            "file": str(query.get("file") or ""),
+            "line": int(_line_number(query.get("line"))),
+        }
+        for query in run.get("queries") or []
+        if str(query.get("sql") or "").strip()
+    ]
+    result.update(
+        {
+            "queries": queries,
+            "statements": [item["sql"] for item in queries],
+            "probes": [
+                {
+                    "file": item["file"],
+                    "line": item["line"],
+                    "status": (run.get("http") or {}).get("status"),
+                    "queries": [q for q in queries if q["file"] == item["file"]],
+                }
+                for item in result["executed_points"]
+            ],
+        }
+    )
+    result["arm"] = armed
+    return result

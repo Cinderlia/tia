@@ -31,7 +31,7 @@ from tia.cap.entry import (
 from tia.cap.investigate import prior_facts, run_investigation
 from tia.cap.locks import TableLocks
 from tia.cap.navigation import accept_location, executed_lines, locate_page, page_feedback
-from tia.cap.read_evidence import collect_read_sql
+from tia.cap.read_evidence import collect_slice_read_sql
 from tia.cap.schema import fetch_brief, render_brief
 from tia.cap.send import RequestTemplate, TemplateError, parse_template, send_request
 from tia.cap.session import renew_session
@@ -173,16 +173,18 @@ async def _resolve_storage(
     params: list[str],
     flow: dict[str, Any] | None,
     notes: dict[str, Any],
+    slice_doc: dict[str, Any] | None = None,
+    trace: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Capture the SQL the read path really executed; the model names the storage."""
+    """Capture the SQL the slice's own read points really executed."""
     evidence: dict[str, Any] = {}
     try:
-        evidence = await collect_read_sql(
+        evidence = await collect_slice_read_sql(
             kernel.call,
             case_id=case_id,
             url=base_url,
-            sink_file=sink_file,
-            sink_line=sink_line,
+            slice_doc=dict(slice_doc or {}),
+            trace=dict(trace or {}),
             account=str(notes.get("account") or ""),
         )
     except Exception as exc:  # noqa: BLE001 - evidence capture is best effort
@@ -1048,6 +1050,8 @@ async def _stage_p2b_storage(state: _TriggerState) -> TriggerResult | None:
             params=state.params,
             flow=state.flow,
             notes=state.notes,
+            slice_doc=state.slice_doc,
+            trace=state.notes.get("page_trace") or {},
         )
         decision = await _decide_storage(
             kernel,
