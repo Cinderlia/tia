@@ -61,7 +61,7 @@ from tia.cap.requests import (
 from tia.cap.schema import fetch_brief, render_brief
 from tia.cap.send import RequestTemplate, TemplateError, parse_template, send_request
 from tia.cap.session import looks_like_login, renew_session
-from tia.cap.sql_escape import BOOLEAN_RULES
+from tia.cap.sql_escape import BOOLEAN_RULES, compare_arms
 from tia.cap.tags import TAG_CHARS, TAG_SLOT, roll_tag
 from tia.cap.trace import trace_targets as build_trace_targets
 from tia.dom.hops import bind_step_ids, build_hops
@@ -1471,6 +1471,69 @@ async def _stage_i6_accept(
                     },
                 )
                 read_armed = True
+        # Boolean differential on the read page's own input: the two arms
+        # differ only in the truth of an injected predicate, so a different
+        # number of rows is the engine saying the value left the literal.
+        if sql_fields:
+            field = sql_fields[0]
+            arms: list[dict[str, Any]] = []
+            for arm_value in (f"{tag}' OR 1=1 -- ", f"{tag}' OR 1=2 -- "):
+                arm_args: dict[str, Any] = {
+                    "case_id": case_id,
+                    "url": verify_url,
+                    "method": sql_method,
+                }
+                if sql_method == "POST":
+                    arm_args["body"] = urlencode({field: arm_value})
+                    arm_args["headers"] = {"Content-Type": "application/x-www-form-urlencoded"}
+                else:
+                    arm_args["params"] = {field: arm_value}
+                try:
+                    arms.append(await call("probe_run", arm_args))
+                except ToolCallError as exc:
+                    arms.append({"error": exc.code.value})
+            escape = compare_arms(arms[0], arms[1], marker=tag)
+            notes["read_boolean_arms"] = escape
+            if escape.get("level") in {"CONFIRMED", "ERROR_DIFFERENTIAL"}:
+                statements = [
+                    str(item.get("sql") or "")
+                    for arm in arms
+                    for item in (arm.get("queries") or [])
+                    if isinstance(item, dict)
+                ]
+                sql_observation = Observation(
+                    channel="sql_probe",
+                    request={"url": verify_url, "method": sql_method, "values": {field: "boolean pair"}},
+                    payload=tag,
+                    marker_seen=any(tag in statement for statement in statements),
+                    facts={
+                        "sql_probe": {
+                            "executed": bool(statements),
+                            "error": "",
+                            "statements": statements[:3],
+                            "level": "SQLI_ESCAPE_CONFIRMED",
+                        }
+                    },
+                )
+                sql_outcome = read_class.accept(sql_observation, "sql_probe")
+                sql_attempts.append(
+                    {
+                        "values": {field: "boolean pair"},
+                        "level": escape.get("level"),
+                        "escape": escape.get("detail"),
+                    }
+                )
+                notes["verify_attempts"] = sql_attempts
+                notes["verify_on"] = "sql_probe"
+                notes["sql_probe_verdict"] = sql_outcome.level
+                sql_confirmed = bool(sql_outcome.confirmed)
+                verify = {
+                    "found": sql_confirmed,
+                    "best": {"executable": sql_confirmed, "context_kind": "sql_probe"},
+                    "channel": "sql_probe",
+                }
+                stage("I6", sql_confirmed, f"sql_probe boolean level={escape.get('level')}")
+                return "" if sql_confirmed else "NOT_CONFIRMED"
         try:
             for values in seeds[:VERIFY_ATTEMPTS]:
                 arguments: dict[str, Any] = {

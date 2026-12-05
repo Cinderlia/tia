@@ -35,6 +35,7 @@ from tia.cap.read_evidence import collect_slice_read_sql
 from tia.cap.schema import fetch_brief, render_brief
 from tia.cap.send import RequestTemplate, TemplateError, parse_template, send_request
 from tia.cap.session import renew_session
+from tia.cap.sql_escape import compare_arms
 from tia.cap.tags import TAG_CHARS, TAG_SLOT, attach_tag, roll_tag
 from tia.cap.trace import trace_targets as build_trace_targets
 from tia.dom.state_probe import StateProbeRequest, constant_review, run_state_probe
@@ -369,30 +370,55 @@ async def _sql_probe_verify(
     sink_class: Any,
     context: str,
 ) -> dict[str, Any]:
-    """Read a stored value back and let the SQL probe judge the read page."""
+    """Read a stored value back and let the SQL probe judge the read page.
+
+    The judgement is a boolean differential: the two arms differ only in the
+    truth of a predicate appended to the value that carries the stored attack,
+    and the engine's own row/affected count decides whether it escaped.
+    """
+
     with contextlib.suppress(ToolCallError):
         await kernel.call(
             "probe_arm",
             {"case_id": case_id, "file": file, "line": line, "output": f"trigger-read-{tag}.json"},
         )
-    arguments: dict[str, Any] = {"case_id": case_id, "url": url, "method": method.upper()}
-    if method.upper() == "POST":
-        arguments["body"] = urlencode(values)
-        arguments["headers"] = {"Content-Type": "application/x-www-form-urlencoded"}
-    else:
-        arguments["params"] = values
-    try:
-        run = await kernel.call("probe_run", arguments)
-    finally:
-        with contextlib.suppress(ToolCallError):
-            await kernel.call("probe_disarm", {"case_id": case_id})
-    queries = run.get("queries") or []
-    statements = [str(item.get("sql") or "") for item in queries if isinstance(item, dict)]
+    method = method.upper()
+    field = next((name for name, value in values.items() if value), "")
+    runs: list[dict[str, Any]] = []
+    arm_values: list[dict[str, str]] = []
+    if field:
+        arm_values = [
+            {**values, field: values[field] + "' OR 1=1 -- "},
+            {**values, field: values[field] + "' OR 1=2 -- "},
+        ]
+    for arm in arm_values or [dict(values)]:
+        arguments: dict[str, Any] = {"case_id": case_id, "url": url, "method": method}
+        if method == "POST":
+            arguments["body"] = urlencode(arm)
+            arguments["headers"] = {"Content-Type": "application/x-www-form-urlencoded"}
+        else:
+            arguments["params"] = arm
+        try:
+            runs.append(await kernel.call("probe_run", arguments))
+        except ToolCallError:
+            runs.append({})
+    with contextlib.suppress(ToolCallError):
+        await kernel.call("probe_disarm", {"case_id": case_id})
+    statements = [
+        str(item.get("sql") or "")
+        for run in runs
+        for item in (run.get("queries") or [])
+        if isinstance(item, dict)
+    ]
     marker = any(tag in statement for statement in statements)
+    escape = compare_arms(runs[0], runs[-1], marker=tag) if len(runs) == 2 else {"level": "NO_OBSERVATION"}
+    level = str(escape.get("level") or "")
     facts = {
-        "executed": bool(queries),
-        "error": str(run.get("error") or ""),
+        "executed": any(run.get("queries") for run in runs),
+        "error": str(runs[0].get("error") or ""),
         "statements": statements[:3],
+        "level": "SQLI_ESCAPE_CONFIRMED" if level == "CONFIRMED" else "SQLI_VALUE_IN_SQL",
+        "boolean": escape.get("detail"),
     }
     outcome = sink_class.accept(
         Observation(
