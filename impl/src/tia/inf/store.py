@@ -1528,6 +1528,26 @@ class Store:
             row = conn.execute(sql, args).fetchone()
         return int(row["n"])
 
+    def task_has_open_items(self, task_id: str) -> bool:
+        """True while one of the task's injection items is still queued or running."""
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM injection_queue WHERE task_id=? "
+                "AND status IN ('pending','running') LIMIT 1",
+                (task_id,),
+            ).fetchone()
+        return row is not None
+
+    def task_has_success(self, task_id: str) -> bool:
+        """True when any of the task's injection items reached EXECUTABLE/EXECUTED."""
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM injection_queue WHERE task_id=? "
+                "AND verdict IN ('EXECUTABLE','EXECUTED') LIMIT 1",
+                (task_id,),
+            ).fetchone()
+        return row is not None
+
     def list_injection_queue(
         self, run_id: str | None = None, *, status: str | None = None, limit: int = 100
     ) -> list[dict[str, Any]]:

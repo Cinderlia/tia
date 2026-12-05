@@ -34,7 +34,7 @@ from tia.dom.lanes import publish_pairing, start_workers
 from tia.dom.pairing_agent import PairingConfig, build_pairing_queue, respond
 from tia.dom.rollback import classify_direct, classify_trigger, escalate
 from tia.dom.trigger import normalize_slice, run_trigger
-from tia.inf.findings import finding_db_only, finding_first_order
+from tia.inf.findings import finding_db_only, finding_first_order, finding_second_order
 from tia.inf.queue_probe import QUEUE_LOG_ENV, QueueProbe
 from tia.inf.reports import RunReports
 from tia.inf.runtime import get_runtime
@@ -1451,6 +1451,7 @@ async def _run_injection_item(
         store.merge_case_notes(inject.case_id, extra)
     store.archive_injection_item(str(item["item_id"]), inject.verdict, case_id=inject.case_id)
     store.archive_slice(str(item["write_slice_id"]), inject.verdict, case_id=inject.case_id)
+    _finalize_task_finding(store, item, inject)
     read_identity = str(item.get("read_identity") or "")
     write_identity = str(item.get("write_identity") or "")
     if inject.verdict in ("EXECUTABLE", "EXECUTED") and read_identity and write_identity:
@@ -1512,6 +1513,26 @@ def _report(result: PipelineResult) -> str:
     for item in result.outcomes:
         lines.append(f"| {item.notes.get('stage', '')} | {item.slice_id} | {item.verdict} |")
     return "\n".join(lines)
+
+
+def _finalize_task_finding(store: Any, item: dict[str, Any], inject: Any) -> None:
+    """Write the finding as soon as the task's last injection item is archived.
+
+    A run that is killed at the wall clock never reaches the end-of-run sweep,
+    so a trigger that was proven but whose injections were still queued would
+    otherwise leave no report at all.
+    """
+    task_id = str(item.get("task_id") or "")
+    if not task_id or store.task_has_open_items(task_id):
+        return
+    if store.task_has_success(task_id):
+        case_id = str(item.get("case_id") or getattr(inject, "case_id", "") or "")
+        if case_id:
+            finding_second_order(store, case_id)
+        return
+    trigger_case = str(item.get("trigger_case") or "")
+    if trigger_case:
+        finding_db_only(store, trigger_case)
 
 
 def _close_unproven_tasks(store: Any, run_id: str, published: dict[str, str]) -> None:

@@ -12,7 +12,7 @@ import hashlib
 import os
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import parse_qsl, quote, urlencode
 
 from tia.cap.placeholders import fill
 from tia.inf.reports import _safe, reports_root
@@ -66,6 +66,19 @@ def _sink(notes: dict[str, Any]) -> str:
 def _request(notes: dict[str, Any]) -> tuple[str, str]:
     """Return (short label, markdown detail) for the request that stores the value."""
 
+    request = notes.get("request")
+    if isinstance(request, dict) and request.get("action"):
+        method = str(request.get("method") or "POST").upper()
+        url = str(request["action"])
+        carrier = str(request.get("carrier") or "")
+        payload = _payload(notes)
+        detail = f"{method} {url}"
+        if carrier:
+            detail += f" — parameter `{carrier}` = `{payload}`"
+        extras = request.get("extras")
+        if isinstance(extras, dict) and extras:
+            detail += f" (other parameters: {', '.join(f'`{name}`' for name in extras)})"
+        return f"{method} {url} parameter {carrier}".strip(), detail
     entry = notes.get("entry")
     if isinstance(entry, dict) and entry.get("url"):
         method = str(entry.get("method") or "post").upper()
@@ -90,7 +103,7 @@ def _request(notes: dict[str, Any]) -> tuple[str, str]:
         if fields:
             detail += f" (form fields: {', '.join(f'`{name}`' for name in fields)})"
         return f"{method} {url} field {field}", detail
-    template = notes.get("payload_request")
+    template = notes.get("payload_request") or notes.get("request_template")
     if isinstance(template, dict) and template.get("url"):
         method = str(template.get("method") or "POST").upper()
         url = str(template["url"])
@@ -121,6 +134,10 @@ def _request(notes: dict[str, Any]) -> tuple[str, str]:
 def _request_key(notes: dict[str, Any]) -> str:
     """Stable identity of the request endpoint, without the payload or the tag."""
 
+    request = notes.get("request")
+    if isinstance(request, dict) and request.get("action"):
+        method = str(request.get("method") or "POST").upper()
+        return f"{method} {str(request['action']).split('?', 1)[0]}"
     for name in ("payload_request", "request_template"):
         raw = notes.get(name)
         if isinstance(raw, dict) and raw.get("url"):
@@ -182,10 +199,18 @@ def _sql(notes: dict[str, Any]) -> str:
         if probe.get("sql"):
             return str(probe["sql"])
     attempts = [item for item in notes.get("attempts") or [] if isinstance(item, dict)]
+    payload = _payload(notes)
+    first: list[str] = []
     for attempt in attempts:
         statements = [str(sql) for sql in attempt.get("statements") or [] if sql]
-        if statements:
+        if not statements:
+            continue
+        if payload and any(payload in sql for sql in statements):
             return ";\n".join(statements)
+        if not first:
+            first = statements
+    if first:
+        return ";\n".join(first)
     blind = notes.get("blind")
     if isinstance(blind, dict):
         detail = blind.get("detail") or {}
@@ -201,7 +226,17 @@ def _sql(notes: dict[str, Any]) -> str:
 
 
 def _injection_point(notes: dict[str, Any]) -> str:
+    request = notes.get("request")
+    if isinstance(request, dict) and request.get("action"):
+        method = str(request.get("method") or "POST").upper()
+        carrier = str(request.get("carrier") or "")
+        url = str(request["action"])
+        if carrier:
+            return f"`{carrier}` parameter of {method} {url}"
     field = str(notes.get("param") or notes.get("source_param") or "")
+    params = [str(name) for name in notes.get("params") or [] if name]
+    if not field and params:
+        field = params[0]
     context = str(notes.get("context") or "")
     if field and context:
         return f"parameter `{field}` ({context} context)"
@@ -395,6 +430,12 @@ def _payload(notes: dict[str, Any]) -> str:
     for attempt in reversed(attempts):
         if attempt.get("payload"):
             return str(attempt["payload"])
+    blind = notes.get("blind")
+    if isinstance(blind, dict):
+        detail = blind.get("detail") or {}
+        for value in detail.values():
+            if isinstance(value, dict) and value.get("true_payload"):
+                return str(value["true_payload"])
     return ""
 
 
@@ -558,30 +599,51 @@ def _verify_section(notes: dict[str, Any], kind: str) -> list[str]:
     """Steps a human can execute in a browser (URL, plus a form for POST)."""
 
     if kind == "first_order_sqli":
-        raw_form = notes.get("form")
-        form: dict[str, Any] = raw_form if isinstance(raw_form, dict) else {}
-        url = str(form.get("action") or notes.get("base_url") or "")
-        method = str(form.get("method") or "post").lower()
-        field = str(notes.get("param") or "")
-        payload = str(notes.get("payload") or "")
+        request = notes.get("request")
+        request = request if isinstance(request, dict) else {}
+        url = str(request.get("action") or notes.get("base_url") or "")
+        method = str(request.get("method") or "POST").lower()
+        carrier = str(request.get("carrier") or "")
+        payload = _payload(notes)
+        raw_extras = request.get("extras")
+        values = (
+            {str(name): str(value) for name, value in raw_extras.items()}
+            if isinstance(raw_extras, dict)
+            else {}
+        )
         lines = ["", "## Verify in a browser", ""]
-        if not url:
-            return lines + ["- No URL recorded for this finding."]
-        step = 1
+        if not url or not carrier:
+            return lines + ["- No request recorded for this finding."]
         if method == "get":
-            target = f"{url}{'&' if '?' in url else '?'}{quote(field)}={quote(payload, safe='')}"
-            lines.append(f"{step}. Open: {target}")
+            base, _, query = url.partition("?")
+            pairs = parse_qsl(query, keep_blank_values=True)
+            replay: list[tuple[str, str]] = []
+            replaced = False
+            for name, value in pairs:
+                if name == carrier:
+                    replay.append((name, payload))
+                    replaced = True
+                else:
+                    replay.append((name, value))
+            if not replaced:
+                replay.append((carrier, payload))
+            for name, value in values.items():
+                if name != carrier and not any(key == name for key, _ in replay):
+                    replay.append((name, value))
+            target = f"{base}?{urlencode(replay)}"
+            lines.append(f"1. Open: {target}")
+            step = 2
         else:
             lines += [
-                f"{step}. Open: {url}",
-                f"{step + 1}. POST the form with:",
+                "1. Open: " + url,
+                "2. Submit this POST body:",
                 "",
                 "| Field | Value |",
                 "| --- | --- |",
-                f"| `{field}` | `{payload}` |",
             ]
-            step += 1
-        step += 1
+            lines += [f"| `{name}` | `{value}` |" for name, value in values.items()]
+            lines.append(f"| `{carrier}` | `{payload}` |")
+            step = 3
         lines.append(
             f"{step}. The payload becomes part of the SQL the page executes "
             "(see the statements above); the page itself may only show a database "
@@ -592,6 +654,23 @@ def _verify_section(notes: dict[str, Any], kind: str) -> list[str]:
     payload = _payload(notes)
     raw_entry = notes.get("entry")
     entry: dict[str, Any] = raw_entry if isinstance(raw_entry, dict) else {}
+    if not entry:
+        template = notes.get("payload_request") or notes.get("request_template")
+        if isinstance(template, dict) and template.get("url"):
+            values = {
+                str(name): value
+                for part in ("query", "params")
+                for name, value in (template.get(part) or {}).items()
+            }
+            carrier = next(
+                (name for name, value in values.items() if "{{PAYLOAD" in str(value)), ""
+            )
+            entry = {
+                "url": template["url"],
+                "method": template.get("method") or "get",
+                "field": carrier,
+                "fields": list(values),
+            }
     verify_probe = notes.get("i0_5_read_probe")
     verify_probe_url = (
         str(verify_probe.get("url") or "") if isinstance(verify_probe, dict) else ""
@@ -651,7 +730,12 @@ def _verify_section(notes: dict[str, Any], kind: str) -> list[str]:
                 f"`{item.get('value')}`: {target}"
             )
         target = url
-        if method == "get" and pairs:
+        read_url = str(notes.get("read_url") or "")
+        if read_url:
+            # A second-order finding ends on the page that renders the value,
+            # not on the endpoint that accepted the write.
+            target = read_url
+        elif method == "get" and pairs:
             query = "&".join(
                 f"{quote(name)}={quote(value, safe='')}" for name, value in pairs
             )
@@ -730,6 +814,18 @@ def _evidence(notes: dict[str, Any]) -> str:
         parts.append(f"tag_in_db={notes['tag_in_db']}")
     if notes.get("sql_probe_level"):
         parts.append(f"level={notes['sql_probe_level']}")
+    blind = notes.get("blind")
+    if isinstance(blind, dict) and blind.get("confirmed"):
+        kind = str(blind.get("kind") or "differential")
+        detail = blind.get("detail") or {}
+        for value in detail.values():
+            if not isinstance(value, dict):
+                continue
+            boolean = value.get("boolean")
+            probe = boolean if isinstance(boolean, dict) else value
+            if "bytes_delta" in probe:
+                parts.append(f"blind {kind} differential (bytes_delta={probe['bytes_delta']})")
+                break
     return ", ".join(parts) or "(see case report)"
 
 
