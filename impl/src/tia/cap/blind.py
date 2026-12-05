@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlencode
 
+from tia.cap.sql_escape import compare_arms
 from tia.orch.kernel import Kernel, ToolCallError
 
 #: A boolean pair must move the response by at least this many bytes, or change
@@ -134,16 +135,14 @@ async def blind_check(
         armed = True
         for kind, true_payload, false_payload in pairs:
             try:
-                truthy = _response(
-                    await _send(
-                        kernel, case_id, url, method, {**base_values, field: true_payload}
-                    )
+                truthy_run = await _send(
+                    kernel, case_id, url, method, {**base_values, field: true_payload}
                 )
-                falsy = _response(
-                    await _send(
-                        kernel, case_id, url, method, {**base_values, field: false_payload}
-                    )
+                falsy_run = await _send(
+                    kernel, case_id, url, method, {**base_values, field: false_payload}
                 )
+                truthy = _response(truthy_run)
+                falsy = _response(falsy_run)
             except ToolCallError as exc:
                 result.detail.setdefault("errors", []).append(exc.code.value)
                 continue
@@ -166,9 +165,17 @@ async def blind_check(
             else:
                 bytes_delta = abs(truthy["bytes"] - falsy["bytes"])
                 status_delta = truthy["status"] != falsy["status"]
-                error_delta = bool(truthy["error"]) != bool(falsy["error"])
+                escape = compare_arms(truthy_run, falsy_run, marker=tag)
+                level = str(escape.get("level") or "")
+                # The probe's rows/affected rows are the engine's own answer and
+                # win over page heuristics; the response delta only covers apps
+                # whose result set the probe cannot see.
                 confirmed = diagnosis and (
-                    bytes_delta >= BLIND_BOOLEAN_DELTA or status_delta or error_delta
+                    level in {"CONFIRMED", "ERROR_DIFFERENTIAL"}
+                    or (
+                        level == "NO_DIFFERENTIAL"
+                        and (bytes_delta >= BLIND_BOOLEAN_DELTA or status_delta)
+                    )
                 )
                 result.detail["boolean"] = {
                     "bytes": [truthy["bytes"], falsy["bytes"]],
@@ -176,6 +183,7 @@ async def blind_check(
                     "bytes_delta": bytes_delta,
                     "diagnosis": diagnosis,
                     "confirmed": confirmed,
+                    "escape": escape,
                     "true_payload": true_payload,
                     "statements": truthy["statements"][:2],
                 }

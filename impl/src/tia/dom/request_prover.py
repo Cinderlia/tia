@@ -19,6 +19,7 @@ from urllib.parse import urlencode, urlparse
 from tia.ad.llm import LlmClient
 from tia.cap.blind import blind_check
 from tia.cap.investigate import run_investigation
+from tia.cap.sql_escape import BOOLEAN_RULES
 from tia.dom.trigger import StageRecord, TriggerResult, normalize_slice
 from tia.inf.reports import write_case_report
 from tia.inf.runtime import get_runtime
@@ -305,6 +306,7 @@ async def run_request_prover(
                     "the marker; the framework replaces that token with a random string. "
                     "If you also want a blind fallback, give blind_true and blind_false "
                     "values that differ only in whether the predicate is true."
+                    + chr(10) + BOOLEAN_RULES
                 ),
                 context="\n".join(
                     [
@@ -370,6 +372,8 @@ async def run_request_prover(
             sql_texts = [str(q.get("sql") or "") for q in queries if isinstance(q, dict)]
             marker_seen = any(marker in sql for sql in sql_texts)
             error = str(run.get("error") or "")
+            escaped = any("\\'" in text for text in sql_texts)
+            level = "ESCAPED" if escaped else ("SQLI_VALUE_IN_SQL" if marker_seen else "NOT_CONFIRMED")
             observation = Observation(
                 channel="sql_probe",
                 request={"url": action, "method": method, "values": values},
@@ -380,6 +384,7 @@ async def run_request_prover(
                         "executed": bool(queries),
                         "error": error,
                         "statements": sql_texts[:3],
+                        "level": level,
                     }
                 },
             )

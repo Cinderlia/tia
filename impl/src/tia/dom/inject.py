@@ -61,6 +61,7 @@ from tia.cap.requests import (
 from tia.cap.schema import fetch_brief, render_brief
 from tia.cap.send import RequestTemplate, TemplateError, parse_template, send_request
 from tia.cap.session import looks_like_login, renew_session
+from tia.cap.sql_escape import BOOLEAN_RULES
 from tia.cap.tags import TAG_CHARS, TAG_SLOT, roll_tag
 from tia.cap.trace import trace_targets as build_trace_targets
 from tia.dom.hops import bind_step_ids, build_hops
@@ -724,17 +725,26 @@ async def _stage_i3_payload(
         agent="inject",
         stage="I3 rebuild payload" if feedback else "I3 payload",
         task=(
-            "Craft the attack vector that will be stored in the target column "
-            "and executed by the read page. It must run script in a browser: "
-            "any mechanism is fine (an element with an event handler, a script "
-            "block, a javascript: url, template syntax that the app evaluates). "
-            "Do not assume a particular function is allowed to run; execution "
-            "is what the harness detects, not a dialog. Do not add any tag or "
-            "placeholder: the request shape already marks where the value goes. "
-            "Stay within the column length budget. Read the sink "
-            "and its filters before answering. If input-side filtering cannot be "
-            "escaped, submit {\"give_up\": true, \"why\": \"<the evidence>\"}. "
-            "Reachability is decided at execution time, not by how the source looks."
+            (
+                "Craft the SQL fragment that will be stored in the target column "
+                "and reach the read page's statement. It must escape the literal "
+                "the read page builds; give the attack value only, the framework "
+                "appends its own tag. " + BOOLEAN_RULES
+            )
+            if sink_class.name == "sqli"
+            else (
+                "Craft the attack vector that will be stored in the target column "
+                "and executed by the read page. It must run script in a browser: "
+                "any mechanism is fine (an element with an event handler, a script "
+                "block, a javascript: url, template syntax that the app evaluates). "
+                "Do not assume a particular function is allowed to run; execution "
+                "is what the harness detects, not a dialog. Do not add any tag or "
+                "placeholder: the request shape already marks where the value goes. "
+                "Stay within the column length budget. Read the sink "
+                "and its filters before answering. If input-side filtering cannot be "
+                "escaped, submit {\"give_up\": true, \"why\": \"<the evidence>\"}. "
+                "Reachability is decided at execution time, not by how the source looks."
+            )
         ),
         context=chr(10).join(context),
         tools=[

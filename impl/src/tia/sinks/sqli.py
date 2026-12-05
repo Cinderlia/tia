@@ -30,7 +30,17 @@ class SqliSinkClass:
         blind = observation.facts.get("blind")
         if observation.channel == "blind" and isinstance(blind, dict):
             evidence = [str(ref) for ref in observation.evidence_refs]
+            escape = blind.get("detail", {}).get("boolean", {}).get("escape")
+            level = str((escape or {}).get("level") or "")
             if bool(blind.get("confirmed")) and bool(blind.get("diagnosis")):
+                if level == "CONFIRMED":
+                    return Outcome(
+                        True,
+                        "SQLI_ESCAPE_CONFIRMED",
+                        "the two boolean arms changed a different number of rows",
+                        85,
+                        evidence,
+                    )
                 return Outcome(
                     True,
                     "SQLI_BLIND",
@@ -51,6 +61,24 @@ class SqliSinkClass:
             return Outcome(False, "NO_DB_OBSERVATION", "no database probe evidence", 0, evidence)
         executed = bool(sql.get("executed"))
         error = str(sql.get("error") or "")
+        level = str(sql.get("level") or "")
+        if level in {"ESCAPED", "VALUE_IN_LITERAL", "VALUE_BOUND"}:
+            return Outcome(
+                False,
+                "NOT_CONFIRMED",
+                f"the value stayed a literal ({level}); quoting was neutralized",
+                15,
+                evidence,
+            )
+        if level == "SQLI_VALUE_IN_SQL":
+            return Outcome(
+                False,
+                "NOT_CONFIRMED",
+                "the value reached the statement but did not change what it returns; "
+                "a boolean pair must prove it",
+                20,
+                evidence,
+            )
         if executed and observation.marker_seen:
             return Outcome(True, "SQLI_CONFIRMED", "marker entered an executed statement", 80, evidence)
         if error and observation.marker_seen:
