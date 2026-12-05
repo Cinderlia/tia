@@ -53,12 +53,14 @@ def _arguments(url: str, method: str, values: dict[str, str]) -> dict[str, Any]:
 async def _send(
     kernel: Kernel,
     case_id: str,
+    probe_id: str,
     url: str,
     method: str,
     values: dict[str, str],
 ) -> dict[str, Any]:
     arguments = _arguments(url, method, values)
     arguments["case_id"] = case_id
+    arguments["probe_id"] = probe_id
     run: dict[str, Any] = await kernel.call("probe_run", arguments)
     return run
 
@@ -122,8 +124,9 @@ async def blind_check(
     if not field or not file or not line or not pairs:
         return result
     armed = False
+    probe_id = ""
     try:
-        await kernel.call(
+        armed_reply = await kernel.call(
             "probe_arm",
             {
                 "case_id": case_id,
@@ -131,14 +134,15 @@ async def blind_check(
                 "line": line,
             },
         )
+        probe_id = str(armed_reply.get("probe_id") or "")
         armed = True
         for kind, true_payload, false_payload in pairs:
             try:
                 truthy_run = await _send(
-                    kernel, case_id, url, method, {**base_values, field: true_payload}
+                    kernel, case_id, probe_id, url, method, {**base_values, field: true_payload}
                 )
                 falsy_run = await _send(
-                    kernel, case_id, url, method, {**base_values, field: false_payload}
+                    kernel, case_id, probe_id, url, method, {**base_values, field: false_payload}
                 )
                 truthy = _response(truthy_run)
                 falsy = _response(falsy_run)
@@ -194,5 +198,5 @@ async def blind_check(
     finally:
         if armed:
             with contextlib.suppress(ToolCallError):
-                await kernel.call("probe_disarm", {"case_id": case_id})
+                await kernel.call("probe_disarm", {"case_id": case_id, "probe_id": probe_id})
     return result

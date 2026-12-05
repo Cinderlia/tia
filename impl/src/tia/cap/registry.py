@@ -266,7 +266,6 @@ _PROBE_ARM_SCHEMA = {
                 "additionalProperties": False,
             },
         },
-        "output": {"type": "string", "description": "Plain .json file name; defaults to <case_id>-<line>.json"},
         "match": {
             "type": "string",
             "enum": ["line", "origin", "fetch", "prepare"],
@@ -281,12 +280,12 @@ _PROBE_RUN_SCHEMA = {
     "type": "object",
     "properties": {
         "case_id": {"type": "string"},
+        "probe_id": {"type": "string", "description": "The value probe_arm returned"},
         "url": {"type": "string"},
         "method": {"type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "HEAD"]},
         "params": {"type": "object"},
         "body": {"type": "string", "description": "Raw request body, e.g. a form-encoded POST"},
         "headers": {"type": "object"},
-        "output": {"type": "string", "description": "Read this capture instead of the armed one"},
         "wait_ms": {"type": "integer", "minimum": 0, "maximum": 2000},
         "capture_html": {"type": "boolean"},
         "files": {
@@ -294,8 +293,14 @@ _PROBE_RUN_SCHEMA = {
             "description": "Multipart fields: field name -> upload filename",
             "additionalProperties": {"type": "string"},
         },
+        "session_id": {"type": "string"},
+        "account_label": {"type": "string"},
+        "allow_miss": {
+            "type": "boolean",
+            "description": "Return an empty capture instead of NOT_FOUND when nothing matched",
+        },
     },
-    "required": ["case_id", "url"],
+    "required": ["case_id", "probe_id", "url"],
     "additionalProperties": False,
 }
 
@@ -303,8 +308,9 @@ _PROBE_DISARM_SCHEMA = {
     "type": "object",
     "properties": {
         "case_id": {"type": "string"},
-        "remove_output": {"type": "boolean"},
+        "probe_id": {"type": "string"},
     },
+    "required": ["case_id", "probe_id"],
     "additionalProperties": False,
 }
 

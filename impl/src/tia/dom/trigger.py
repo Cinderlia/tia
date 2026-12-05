@@ -31,6 +31,7 @@ from tia.cap.entry import (
 from tia.cap.investigate import prior_facts, run_investigation
 from tia.cap.locks import TableLocks
 from tia.cap.navigation import accept_location
+from tia.cap.probe import cleanup_case_probes
 from tia.cap.read_evidence import collect_slice_read_sql
 from tia.cap.schema import fetch_brief, render_brief
 from tia.cap.send import RequestTemplate, TemplateError, parse_template, send_request
@@ -377,11 +378,13 @@ async def _sql_probe_verify(
     and the engine's own row/affected count decides whether it escaped.
     """
 
+    probe_id = ""
     with contextlib.suppress(ToolCallError):
-        await kernel.call(
+        armed = await kernel.call(
             "probe_arm",
-            {"case_id": case_id, "file": file, "line": line, "output": f"trigger-read-{tag}.json"},
+            {"case_id": case_id, "file": file, "line": line},
         )
+        probe_id = str(armed.get("probe_id") or "")
     method = method.upper()
     field = next((name for name, value in values.items() if value), "")
     runs: list[dict[str, Any]] = []
@@ -392,7 +395,12 @@ async def _sql_probe_verify(
             {**values, field: values[field] + "' OR 1=2 -- "},
         ]
     for arm in arm_values or [dict(values)]:
-        arguments: dict[str, Any] = {"case_id": case_id, "url": url, "method": method}
+        arguments: dict[str, Any] = {
+            "case_id": case_id,
+            "probe_id": probe_id,
+            "url": url,
+            "method": method,
+        }
         if method == "POST":
             arguments["body"] = urlencode(arm)
             arguments["headers"] = {"Content-Type": "application/x-www-form-urlencoded"}
@@ -403,7 +411,7 @@ async def _sql_probe_verify(
         except ToolCallError:
             runs.append({})
     with contextlib.suppress(ToolCallError):
-        await kernel.call("probe_disarm", {"case_id": case_id})
+        await kernel.call("probe_disarm", {"case_id": case_id, "probe_id": probe_id})
     statements = [
         str(item.get("sql") or "")
         for run in runs
@@ -605,6 +613,8 @@ async def _early(state: _TriggerState, verdict: str) -> TriggerResult:
     rt = get_runtime()
     if state.case_id:
         residue = await _stage_p6_cleanup(state)
+        with contextlib.suppress(Exception):
+            cleanup_case_probes(state.case_id)
         if state.release is not None:
             await state.release()
         rt.store.set_case_verdict(state.case_id, verdict, ceiling="EXECUTABLE")
@@ -1930,6 +1940,8 @@ async def _run_trigger(
         residue = await _stage_p6_cleanup(state)
     finally:
         await release_lock()
+    with contextlib.suppress(Exception):
+        cleanup_case_probes(case_id)
 
     rt.store.set_case_verdict(case_id, str(verdict), ceiling="EXECUTABLE")
     notes["usage"] = kernel.usage_report()

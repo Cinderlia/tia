@@ -17,7 +17,6 @@ predicate (or its table) is needed.
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import re
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -51,30 +50,29 @@ async def _probe_statement(
     line: int,
     account: str,
 ) -> dict[str, Any]:
-    output = "read-" + hashlib.sha1(f"{case_id}|{file}|{line}".encode()).hexdigest()[:10] + ".json"
     armed = await call(
         "probe_arm",
         {
             "case_id": case_id,
             "file": file,
             "line": line,
-            "output": output,
         },
     )
+    probe_id = str(armed.get("probe_id") or "")
     try:
         run = await call(
             "probe_run",
             {
                 "case_id": case_id,
+                "probe_id": probe_id,
                 "url": url,
                 "method": "GET",
-                "output": output,
                 "account_label": account,
             },
         )
     finally:
         with contextlib.suppress(Exception):
-            await call("probe_disarm", {"case_id": case_id})
+            await call("probe_disarm", {"case_id": case_id, "probe_id": probe_id})
     return {
         "file": file,
         "line": line,
@@ -267,30 +265,29 @@ async def collect_slice_read_sql(
             "the slice's read points did not execute on this page" if points else "the slice has no read points"
         )
         return result
-    output = "slice-" + hashlib.sha1(f"{case_id}|{kept}".encode()).hexdigest()[:10] + ".json"
     armed = await call(
         "probe_arm",
         {
             "case_id": case_id,
             "targets": [{"file": name, "line": line} for name, line in kept[:16]],
-            "output": output,
         },
     )
+    probe_id = str(armed.get("probe_id") or "")
     try:
         run = await call(
             "probe_run",
             {
                 "case_id": case_id,
+                "probe_id": probe_id,
                 "url": url,
                 "method": "GET",
-                "output": output,
                 "account_label": account,
                 "capture_html": True,
             },
         )
     finally:
         with contextlib.suppress(Exception):
-            await call("probe_disarm", {"case_id": case_id})
+            await call("probe_disarm", {"case_id": case_id, "probe_id": probe_id})
     queries = [
         {
             "sql": str(query.get("sql") or "").strip(),

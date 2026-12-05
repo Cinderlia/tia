@@ -2,11 +2,11 @@
 
 The probe itself lives in the target PHP runtime (the ``sqlquery`` extension).
 This module is the only place that knows the extension's file contract: a
-configuration file that selects a file and line, the captured result of the last
-request, and a flat debug log that states how many queries matched.
+per-request header ``X-TIA-Probe: <probe_id>`` selects one arm, and every
+matching request writes its own result file under that arm's directory.
 
 Composition lives here, not in another tool (H7): ``probe_run`` issues the HTTP
-request and reads the captured result in one step.
+request and reads the captured results in one step.
 """
 
 from __future__ import annotations
@@ -18,7 +18,11 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from tia.ad.http import HttpClient
-from tia.ad.sqlprobe import ProbeConfigError, SqlProbeAdapter
+from tia.ad.sqlprobe import (
+    ProbeConfigError,
+    SqlProbeAdapter,
+    roll_probe_id,
+)
 from tia.cap.http import _file_fields
 from tia.cap.policy import require_case
 from tia.cap.registry import ToolOutput
@@ -28,6 +32,8 @@ from tia.inf.store import now_iso
 from tia.schemas.envelope import ErrorCode, ToolError
 
 MAX_WAIT_MS = 2000
+PROBE_HEADER = "X-TIA-Probe"
+ARM_ATTEMPTS = 5
 
 
 def _bad(message: str, hint: str = "") -> ToolError:
@@ -62,7 +68,6 @@ def _target_file(raw: str) -> str:
     return str(resolved)
 
 
-
 _SQL_ERROR_HINTS = (
     "sql syntax",
     "sqlstate[",
@@ -87,22 +92,6 @@ def _sql_error(body: str) -> str:
             return snippet[:400]
     return ""
 
-def _matched_at(query: dict[str, Any]) -> str:
-    if query.get("matched_at_prepare"):
-        return "prepare"
-    if query.get("matched_at_origin"):
-        return "origin"
-    if query.get("matched_at_fetch"):
-        return "fetch"
-    return "stack"
-
-
-class ProbeTargetInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    file: str
-    line: int = Field(ge=1)
-
 
 def _by_target(queries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Group captures by the target that matched them."""
@@ -123,6 +112,45 @@ def _by_target(queries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [groups[key] for key in sorted(groups)]
 
 
+def _merge_queries(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merge the queries of every request result, one entry per target.
+
+    A redirect chain can hit the same target more than once; the first capture
+    is the one that describes how the request reached the line.
+    """
+
+    merged: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for result in results:
+        for query in result.get("queries") or []:
+            if not isinstance(query, dict):
+                continue
+            raw = query.get("target_index")
+            key = int(raw) if isinstance(raw, int) else -1
+            if key >= 0:
+                if key in seen:
+                    continue
+                seen.add(key)
+            merged.append(query)
+    return merged
+
+
+def cleanup_case_probes(case_id: str) -> int:
+    """Remove every probe directory of a case (best effort, never raises)."""
+
+    try:
+        return SqlProbeAdapter().cleanup_case(case_id)
+    except OSError:
+        return 0
+
+
+class ProbeTargetInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    file: str
+    line: int = Field(ge=1)
+
+
 class ProbeArmInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -130,7 +158,6 @@ class ProbeArmInput(BaseModel):
     file: str | None = None
     line: int | None = Field(default=None, ge=1)
     targets: list[ProbeTargetInput] = Field(default_factory=list)
-    output: str | None = None
     match: str = "line"
 
 
@@ -155,16 +182,22 @@ async def probe_arm(arguments: dict[str, Any]) -> ToolOutput:
         seen.add(key)
         targets.append(key)
     adapter = SqlProbeAdapter()
-    output = params.output or f"{params.case_id}-{targets[0][1]}.json"
-    previous = adapter.read_config()
-    try:
-        config = adapter.arm(targets, output)
-    except ProbeConfigError as exc:
-        raise _bad(str(exc), "Use a plain .json file name without path separators") from exc
-    warnings: list[str] = []
-    if previous is not None and previous != config:
-        warnings.append("PROBE_SLOT_REUSED")
-    probe_id = f"probe-{params.case_id}-{targets[0][1]}"
+    probe_id = ""
+    spec_path: Path | None = None
+    for _ in range(ARM_ATTEMPTS):
+        candidate = roll_probe_id()
+        try:
+            spec_path = adapter.arm(candidate, params.case_id, targets, now_iso())
+        except ProbeConfigError:
+            continue
+        probe_id = candidate
+        break
+    if spec_path is None:
+        raise ToolError(
+            ErrorCode.CONFLICT,
+            "Could not allocate a probe id",
+            hint=f"Every rolled id already existed under {adapter.base}",
+        )
     target_list = [
         {"file": file_name, "line": line, "match": params.match}
         for file_name, line in targets
@@ -175,18 +208,16 @@ async def probe_arm(arguments: dict[str, Any]) -> ToolOutput:
         mode="read",
         target={"targets": target_list},
         status="armed",
-        body=config,
+        body={"probe_id": probe_id, "targets": target_list},
     )
     return ToolOutput(
         data={
             "probe_id": probe_id,
             "targets": target_list,
             "target": target_list[0],
-            "output": config["output"],
-            "config_path": str(adapter.config_path),
+            "spec_path": str(spec_path),
             "armed_at": now_iso(),
-        },
-        warnings=warnings,
+        }
     )
 
 
@@ -194,12 +225,12 @@ class ProbeRunInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     case_id: str
+    probe_id: str
     url: str
     method: str = "GET"
     params: dict[str, Any] = Field(default_factory=dict)
     body: str | None = None
     headers: dict[str, str] = Field(default_factory=dict)
-    output: str | None = None
     wait_ms: int = Field(default=0, ge=0, le=MAX_WAIT_MS)
     capture_html: bool = False
     files: dict[str, Any] = Field(default_factory=dict)
@@ -215,18 +246,25 @@ async def probe_run(arguments: dict[str, Any]) -> ToolOutput:
     if not params.url.startswith(("http://", "https://")):
         raise _bad("url must be an absolute http(s) address")
     adapter = SqlProbeAdapter()
-    config = adapter.read_config()
-    if config is None:
+    spec = adapter.read_spec(params.probe_id)
+    if spec is None:
         raise ToolError(
             ErrorCode.CONFLICT,
-            "No probe is armed",
-            hint="Call probe_arm before probe_run",
+            "The probe is not armed",
+            hint="Call probe_arm, then pass its probe_id to probe_run",
         )
-    output = params.output or str(config.get("output") or "")
-    if not output:
-        raise ToolError(ErrorCode.CONFLICT, "The armed probe has no output file")
+    raw_targets = spec.get("targets") or []
+    config_targets = [
+        {"file": str(item.get("file") or ""), "line": int(item.get("line") or 0)}
+        for item in raw_targets
+        if isinstance(item, dict)
+    ]
+    if not config_targets:
+        raise ToolError(ErrorCode.CONFLICT, "The armed probe has no targets")
 
     headers = dict(params.headers)
+    headers = {key: value for key, value in headers.items() if key.lower() != PROBE_HEADER.lower()}
+    headers[PROBE_HEADER] = params.probe_id
     if params.method.upper() != "GET" and params.body and not any(
         key.lower() == "content-type" for key in headers
     ):
@@ -234,7 +272,7 @@ async def probe_run(arguments: dict[str, Any]) -> ToolOutput:
     session_id, cookies, warnings = await resolve_session(
         params.session_id, params.url, params.account_label
     )
-    started = time.perf_counter()
+    started = time.time()
     result = HttpClient().fetch(
         params.method,
         params.url,
@@ -256,40 +294,26 @@ async def probe_run(arguments: dict[str, Any]) -> ToolOutput:
             body=params.body,
             headers=headers,
             cookies=cookies,
-            )
+        )
     if params.wait_ms:
         time.sleep(params.wait_ms / 1000)
-    http_ms = round((time.perf_counter() - started) * 1000.0, 1)
+    http_ms = round(float(getattr(result, "elapsed_ms", 0.0)), 2)
     capture_started = time.perf_counter()
-    snapshot = adapter.snapshot(output)
+    results = adapter.read_results(params.probe_id, since=started - 0.5)
     capture_ms = round((time.perf_counter() - capture_started) * 1000.0, 1)
-    missed = snapshot.output is None
+    missed = not results
     if missed and not params.allow_miss:
         raise ToolError(
             ErrorCode.NOT_FOUND,
             "The probe produced no output for this request",
             hint=(
-                "The configured line did not execute, or the runtime is not loaded with "
-                "the probe; check the debug log of the same request"
+                "The configured line did not execute, the header was not forwarded, "
+                "or the spec was already removed; check that the probe id is still armed"
             ),
         )
-    queries = [
-        query for query in (snapshot.output or {}).get("queries") or [] if isinstance(query, dict)
-    ]
+    queries = _merge_queries(results)
     if missed:
         warnings.append("PROBE_NO_MATCH")
-    raw_targets = config.get("targets") or []
-    config_targets = [
-        {"file": str(item.get("file") or ""), "line": int(item.get("line") or 0)}
-        for item in raw_targets
-        if isinstance(item, dict)
-    ]
-    if not config_targets:
-        config_targets = [{"file": str(config.get("file") or ""),
-                           "line": int(config.get("line") or 0)}]
-    first_line = config_targets[0]["line"] if config_targets else 0
-
-    mode = "write" if any(query.get("affected_rows") or query.get("write") for query in queries) else "read"
     if not queries:
         warnings.append("PROBE_NO_MATCH")
     elif len(config_targets) > 1:
@@ -298,15 +322,16 @@ async def probe_run(arguments: dict[str, Any]) -> ToolOutput:
         missing = [index for index in range(len(config_targets)) if index not in matched]
         if missing:
             warnings.append("PROBE_TARGET_UNMATCHED")
-    if snapshot.debug.get("matched_queries") == "0":
-        warnings.append("PROBE_NO_MATCH")
+
+    mode = "write" if any(query.get("affected_rows") or query.get("write") for query in queries) else "read"
+    first_line = config_targets[0]["line"] if config_targets else 0
     return ToolOutput(
         data={
-            "probe_id": f"probe-{params.case_id}-{first_line}",
+            "probe_id": params.probe_id,
             "session_id": session_id,
             "mode": mode,
             "targets": config_targets,
-            "target": config_targets[0] if config_targets else {"file": "", "line": 0},
+            "target": config_targets[0] if config_targets else {"file": "", "line": first_line},
             "hit": bool(queries),
             "by_target": _by_target(queries),
             "queries": queries,
@@ -324,7 +349,6 @@ async def probe_run(arguments: dict[str, Any]) -> ToolOutput:
                 "total_ms": round(http_ms + capture_ms, 1),
             },
             "error": _sql_error(result.body),
-            "debug": snapshot.debug,
             "observed_at": now_iso(),
         },
         warnings=sorted(set(warnings)),
@@ -334,23 +358,20 @@ async def probe_run(arguments: dict[str, Any]) -> ToolOutput:
 class ProbeDisarmInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    case_id: str | None = None
-    remove_output: bool = True
+    case_id: str
+    probe_id: str
 
 
 async def probe_disarm(arguments: dict[str, Any]) -> ToolOutput:
     params = _validate(ProbeDisarmInput, arguments)
+    require_case(get_runtime().store, params.case_id)
     adapter = SqlProbeAdapter()
-    config = adapter.read_config() or {}
-    disarmed = adapter.disarm()
-    removed_output = False
-    output = config.get("output")
-    if params.remove_output and isinstance(output, str):
-        removed_output = adapter.remove_output(output)
+    existing = adapter.read_spec(params.probe_id)
+    disarmed = adapter.disarm(params.probe_id)
     return ToolOutput(
         data={
+            "probe_id": params.probe_id,
             "disarmed": disarmed,
-            "removed_output": removed_output,
-            "output": output if isinstance(output, str) else "",
+            "existed": existing is not None,
         }
     )

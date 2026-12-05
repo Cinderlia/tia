@@ -280,10 +280,10 @@ async def send_request(
     if trace_targets and case_id:
         probe = TraceProbe(case_id=case_id, targets=list(trace_targets))
         await probe.arm()
-    armed = False
+    probe_id = ""
     if arm_probe and target:
         try:
-            await kernel.call(
+            armed_reply = await kernel.call(
                 "probe_arm",
                 {
                     "case_id": case_id,
@@ -291,12 +291,33 @@ async def send_request(
                     "line": int(target.get("line") or 0),
                 },
             )
+            probe_id = str(armed_reply.get("probe_id") or "")
             armed = True
         except (ToolCallError, ToolError) as exc:
             evidence["error"] = f"probe_arm: {getattr(exc, 'message', exc)}"
     try:
         try:
-            response = await kernel.call("http_request", request)
+            if armed:
+                # The probe run is the request: it carries the probe header, so
+                # the page executes once and the SQL it ran comes back with it.
+                run = await kernel.call(
+                    "probe_run",
+                    {
+                        "case_id": case_id,
+                        "probe_id": probe_id,
+                        "url": final_url,
+                        "method": template.method,
+                        "params": request.get("params") or {},
+                        "body": request.get("body") or "",
+                        "headers": request.get("headers") or {},
+                        "account_label": account,
+                        "allow_miss": True,
+                        "capture_html": True,
+                    },
+                )
+                response = (run or {}).get("http") or {}
+            else:
+                response = await kernel.call("http_request", request)
         except (ToolCallError, ToolError) as exc:
             evidence["error"] = (
                 f"{getattr(exc, 'code', exc)}: {getattr(exc, 'message', exc)}"
@@ -305,19 +326,6 @@ async def send_request(
             return evidence
         evidence["response"] = response or {}
         if armed:
-            run = await kernel.call(
-                "probe_run",
-                {
-                    "case_id": case_id,
-                    "url": final_url,
-                    "method": template.method,
-                    "params": request.get("params") or {},
-                    "body": request.get("body") or "",
-                    "account_label": account,
-                    "allow_miss": True,
-                    "capture_html": True,
-                },
-            )
             evidence["queries"] = (run or {}).get("queries") or []
             evidence["executed"] = bool(evidence["queries"])
             if not evidence["executed"]:
@@ -327,7 +335,7 @@ async def send_request(
     finally:
         if armed:
             with contextlib.suppress(ToolCallError, ToolError):
-                await kernel.call("probe_disarm", {"case_id": case_id})
+                await kernel.call("probe_disarm", {"case_id": case_id, "probe_id": probe_id})
         if probe is not None:
             with contextlib.suppress(Exception):
                 evidence["trace"] = await probe.finish()

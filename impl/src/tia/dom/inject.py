@@ -51,6 +51,7 @@ from tia.cap.placeholders import (
 from tia.cap.placeholders import (
     fill as fill_mark,
 )
+from tia.cap.probe import cleanup_case_probes
 from tia.cap.request_plan import PlannedRequest, plan_request
 from tia.cap.requests import (
     endpoints_from_html,
@@ -1582,16 +1583,17 @@ async def _stage_i6_accept(
                 read_targets.append(
                     {"file": str(extra["file"]), "line": int(extra.get("line") or 0)}
                 )
+        read_probe_id = ""
         if read_targets:
             with contextlib.suppress(ToolCallError):
-                await call(
+                armed = await call(
                     "probe_arm",
                     {
                         "case_id": case_id,
                         "targets": read_targets,
-                        "output": f"inject-read-{tag}.json",
                     },
                 )
+                read_probe_id = str(armed.get("probe_id") or "")
                 read_armed = True
         queue: list[dict[str, str]] = [dict(seed) for seed in attempt_values]
         used_plans = 0
@@ -1609,6 +1611,7 @@ async def _stage_i6_accept(
                             "probe_run",
                             {
                                 "case_id": case_id,
+                                "probe_id": read_probe_id,
                                 "url": verify_url,
                                 "method": entry_method,
                                 "params": values if entry_method == "GET" else {},
@@ -1775,7 +1778,7 @@ async def _stage_i6_accept(
                     queue.append(dict(again.values))
         if read_armed:
             with contextlib.suppress(ToolCallError):
-                await call("probe_disarm", {"case_id": case_id})
+                await call("probe_disarm", {"case_id": case_id, "probe_id": read_probe_id})
         notes["verify_attempts"] = attempts
         stage("I6", verify is not None, f"read page {verify_url} attempts={len(attempts)}")
         if verify is None:
@@ -1907,22 +1910,23 @@ async def _stage_i6_sql_boolean(
     async def read_round(label: str) -> dict[str, Any]:
         if not (verify_url and read_file and read_line):
             return {}
-        output = f"i6-bool-{label}.json"
         armed = False
+        probe_id = ""
         with contextlib.suppress(ToolCallError):
-            await call(
+            reply = await call(
                 "probe_arm",
                 {
                     "case_id": case_id,
                     "targets": [{"file": read_file, "line": read_line}],
-                    "output": output,
                 },
             )
+            probe_id = str(reply.get("probe_id") or "")
             armed = True
         run: dict[str, Any] = {}
         try:
             arguments: dict[str, Any] = {
                 "case_id": case_id,
+                "probe_id": probe_id,
                 "url": verify_url,
                 "method": verify_method,
             }
@@ -1939,7 +1943,7 @@ async def _stage_i6_sql_boolean(
         finally:
             if armed:
                 with contextlib.suppress(ToolCallError):
-                    await call("probe_disarm", {"case_id": case_id, "output": output})
+                    await call("probe_disarm", {"case_id": case_id, "probe_id": probe_id})
         return run
 
     async def clean_round(round_tag: str) -> None:
@@ -2242,6 +2246,8 @@ async def _walk_hops(
             "url": sent.get("url"),
             "values": merged,
             "account": sent.get("account") or "",
+            "status": (sent.get("response") or {}).get("status"),
+            "queries": sent.get("queries") or [],
         }
         plan = PlannedRequest(
             url=str(sent.get("url") or ""),
@@ -2624,25 +2630,14 @@ async def _stage_i5_deliver(
         return None, dict(hop_walk.get("submitted") or {}), payload, str(hop_walk["failure"])
 
     delivery: Delivery | None = hop_walk.get("delivery")
-    armed = False
     submitted = dict(hop_walk.get("submitted") or {})
-    accepted = True
-    probed = True
     stored = int(hop_walk["stored"] or 0)
-    notes["write_signal"] = (
-        "probe" if probed else ("db_read" if stored > 0 else ("status" if not armed else "none"))
-    )
+    notes["write_signal"] = "probe"
     if delivery is not None and delivery.last is not None and not submitted:
         submitted = {"http": {"status": delivery.last.status, "html": delivery.last.html}}
-    if not accepted:
-        if armed:
-            with contextlib.suppress(ToolCallError):
-                await call("probe_disarm", {"case_id": case_id})
+    if not stored:
         stage("I5", False, "POST never reached the sink")
         return None, {}, payload, "WRITE_NOT_REACHED"
-    if armed:
-        with contextlib.suppress(ToolCallError):
-            await call("probe_disarm", {"case_id": case_id})
     state["pending"] = True
     state["column"] = str(target.get("column") or "")
     state["columns"] = [str(c) for c in target.get("columns") or [] if str(c)]
@@ -2660,12 +2655,12 @@ async def _stage_i5_deliver(
             extra_rows.append({"table": table, "id": insert_id})
     state["extra_tables"] = extra_tables
     state["extra_rows"] = extra_rows
-    status = submitted.get("http", {}).get("status") if armed else submitted.get("status")
+    status = submitted.get("status")
     stage("I5", True, f"sent the hop that reached its write point → {status}")
-    if armed and (submitted.get("queries") or []):
+    if submitted.get("queries"):
         query = (submitted.get("queries") or [{}])[0]
         notes["probe"] = {
-            "mode": submitted.get("mode"),
+            "mode": "write",
             "targets": submitted.get("targets"),
             "by_target": submitted.get("by_target"),
             "sql": query.get("sql"),
@@ -2851,19 +2846,26 @@ async def _probe_read_point(
         line = int(line_text)
     except ValueError:
         return {"error": f"read point {read_point!r} is not file:line"}
+    probe_id = ""
     try:
-        await kernel.call(
+        armed = await kernel.call(
             "probe_arm", {"case_id": case_id, "file": file, "line": line}
         )
+        probe_id = str(armed.get("probe_id") or "")
         page = await kernel.call(
             "probe_run",
-            {"case_id": case_id, "url": url, **({"account_label": account} if account else {})},
+            {
+                "case_id": case_id,
+                "probe_id": probe_id,
+                "url": url,
+                **({"account_label": account} if account else {}),
+            },
         )
         page = page if isinstance(page, dict) else {}
-        await kernel.call("probe_disarm", {})
+        await kernel.call("probe_disarm", {"case_id": case_id, "probe_id": probe_id})
     except ToolCallError as exc:
         with contextlib.suppress(ToolCallError):
-            await kernel.call("probe_disarm", {})
+            await kernel.call("probe_disarm", {"case_id": case_id, "probe_id": probe_id})
         return {"error": str(exc)}
     queries = page.get("queries") or []
     rows: list[dict[str, Any]] = []
@@ -2908,20 +2910,21 @@ async def _run_constraint_action(
     The probe turns "the page answered 200" into "this statement executed or
     not", which is what the next I3 round needs to see.
     """
-    output = f"constraint-{case_id[-8:]}.json"
     armed = False
+    probe_id = ""
     try:
-        await kernel.call(
+        armed_reply = await kernel.call(
             "probe_arm",
             {
                 "case_id": case_id,
                 "targets": [{"file": point["file"], "line": int(point.get("line") or 0)}],
-                "output": output,
             },
         )
+        probe_id = str(armed_reply.get("probe_id") or "")
         armed = True
         arguments: dict[str, Any] = {
             "case_id": case_id,
+            "probe_id": probe_id,
             "url": request["url"],
             "method": str(request.get("method") or "GET"),
             "params": dict(request.get("params") or {}),
@@ -2944,7 +2947,7 @@ async def _run_constraint_action(
     finally:
         if armed:
             with contextlib.suppress(ToolCallError, ToolError):
-                await kernel.call("probe_disarm", {"case_id": case_id})
+                await kernel.call("probe_disarm", {"case_id": case_id, "probe_id": probe_id})
     response = response if isinstance(response, dict) else {}
     queries = [item for item in response.get("queries") or [] if isinstance(item, dict)]
     return {"response": response, "queries": queries, "executed": bool(queries), "error": ""}
@@ -3326,22 +3329,23 @@ async def _try_sql_injection_once(
         return
     payload = "'" + tag + "'"
     values[parameter] = payload
-    probe_output = f"sqli-{tag}.json"
     armed = False
+    probe_id = ""
     try:
-        await kernel.call(
+        armed_reply = await kernel.call(
             "probe_arm",
             {
                 "case_id": case_id,
                 "targets": [{"file": point["file"], "line": int(point.get("line") or 0)}],
-                "output": probe_output,
             },
         )
+        probe_id = str(armed_reply.get("probe_id") or "")
         armed = True
         response = await kernel.call(
             "probe_run",
             {
                 "case_id": case_id,
+                "probe_id": probe_id,
                 "url": action,
                 "method": "POST",
                 "body": urlencode(values),
@@ -3358,7 +3362,7 @@ async def _try_sql_injection_once(
     finally:
         if armed:
             with contextlib.suppress(ToolCallError):
-                await kernel.call("probe_disarm", {"case_id": case_id})
+                await kernel.call("probe_disarm", {"case_id": case_id, "probe_id": probe_id})
     response = response if isinstance(response, dict) else {}
     queries = response.get("queries") or []
     seen = any(tag in str(item.get("sql") or "") for item in queries)
@@ -4124,6 +4128,9 @@ async def _run_inject(
     )
 
     result.verdict = verdict
+    if result.case_id:
+        with contextlib.suppress(Exception):
+            cleanup_case_probes(result.case_id)
     return await _finish(kernel, result)
 
 

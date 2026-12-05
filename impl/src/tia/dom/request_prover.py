@@ -290,9 +290,10 @@ async def run_request_prover(
     blind_pairs: list[tuple[str, str, str]] = []
     feedback = ""
     try:
-        await kernel.call(
+        armed = await kernel.call(
             "probe_arm", {"case_id": case_id, "file": sink_file, "line": probe_line}
         )
+        probe_id = str(armed.get("probe_id") or "")
         for _round in range(REQUEST_ATTEMPTS):
             reply = await run_investigation(
                 _model(),
@@ -354,6 +355,7 @@ async def run_request_prover(
             values = {**extras, param: payload}
             arguments: dict[str, Any] = {
                 "case_id": case_id,
+                "probe_id": probe_id,
                 "url": action,
                 "method": method,
             }
@@ -415,7 +417,7 @@ async def run_request_prover(
             )
     finally:
         with contextlib.suppress(ToolCallError):
-            await kernel.call("probe_disarm", {"case_id": case_id})
+            await kernel.call("probe_disarm", {"case_id": case_id, "probe_id": probe_id})
 
     # P4.5 blind acceptance: once the in-band diagnosis has run, ask the class for
     # a true/false (or delayed) pair.  Blind evidence is the stricter verdict: it

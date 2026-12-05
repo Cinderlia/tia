@@ -14,6 +14,7 @@ import json
 import re
 from collections.abc import Awaitable, Callable
 from typing import Any
+from urllib.parse import urlencode
 
 from tia.cap.conditions import Condition
 
@@ -214,15 +215,16 @@ async def replay(
     for name in step.get("key_params") or []:
         base_params[str(name)] = key_value
     armed = False
+    probe_id = ""
     try:
-        await call(
+        armed_reply = await call(
             "probe_arm",
             {
                 "case_id": case_id,
                 "targets": [{"file": step.get("write_file"), "line": step.get("write_line")}],
-                "output": f"step-{step.get('constraint_id')}-{tag}.json",
             },
         )
+        probe_id = str(armed_reply.get("probe_id") or "")
         armed = True
     except Exception:  # noqa: BLE001 - replay still runs without probe evidence
         armed = False
@@ -255,9 +257,12 @@ async def replay(
                 "account_label": account,
             }
             if method == "POST":
-                request["values"] = params
+                request["body"] = urlencode(params)
+                request["headers"] = {"Content-Type": "application/x-www-form-urlencoded"}
             else:
                 request["params"] = params
+            if armed:
+                request["probe_id"] = probe_id
             try:
                 page = await call("probe_run" if armed else "http_request", request)
             except Exception as exc:  # noqa: BLE001 - a branch that did not run is a fact
@@ -298,7 +303,7 @@ async def replay(
             break
     if armed:
         with contextlib.suppress(Exception):
-            await call("probe_disarm", {"case_id": case_id})
+            await call("probe_disarm", {"case_id": case_id, "probe_id": probe_id})
     out["attempts"] = attempts
     out["confirmed"] = confirmed
     return out

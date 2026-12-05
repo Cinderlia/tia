@@ -13,6 +13,7 @@ inspecting slice features.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 from typing import Any
@@ -20,6 +21,7 @@ from typing import Any
 from tia.ad.llm import LlmClient
 from tia.cap.endpoint_map import candidate_lines, load_map
 from tia.cap.investigate import prior_facts, run_investigation
+from tia.cap.probe import cleanup_case_probes
 from tia.cap.send import RequestTemplate, TemplateError, parse_template, send_request
 from tia.cap.trace import trace_targets as build_trace_targets
 from tia.dom.trigger import StageRecord, TriggerResult, normalize_slice
@@ -299,6 +301,8 @@ async def _finish(
     store.set_case_report(case_id, report)
     write_case_report(store, case_id)
     stages.append(StageRecord("D6", True, "report generated"))
+    with contextlib.suppress(Exception):
+        cleanup_case_probes(case_id)
     return TriggerResult(
         case_id=case_id,
         verdict=verdict,
