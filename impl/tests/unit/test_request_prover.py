@@ -87,7 +87,14 @@ class FakeSqliClient:
             body = str(arguments.get("body") or "")
             payload = (parse_qs(body).get("item") or [""])[0]
             sql = f"select * from caffaine where itemid = {payload}"
-            return {"hit": True, "queries": [{"sql": sql}], "error": ""}
+            rows = [{"id": 1}] if "1=1" in payload else []
+            body_text = "row exists " * 40 if "1=1" in payload else "no row"
+            return {
+                "hit": True,
+                "queries": [{"sql": sql, "rows": rows, "row_count": len(rows)}],
+                "error": "",
+                "http": {"status": 200, "bytes": len(body_text), "body": body_text},
+            }
         if tool == "probe_disarm":
             return {"disarmed": True}
         if tool in {"case_note", "case_report"}:

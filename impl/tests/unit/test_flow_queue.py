@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import unquote
 
 import pytest
 
@@ -227,7 +228,13 @@ class ProvingSqliClient:
         elif tool == "probe_run":
             body = str(args.get("body") or "")
             payload = (body.split("=", 1)[1] if "=" in body else "").split("&", 1)[0]
-            data = {"hit": True, "queries": [{"sql": f"select * from caffaine where itemid = {payload}"}]}
+            payload = unquote(payload)
+            rows = [{"id": 1}] if "1=1" in payload else []
+            data = {
+                "hit": True,
+                "queries": [{"sql": f"select * from caffaine where itemid = {payload}", "rows": rows}],
+                "http": {"status": 200, "bytes": 400 if rows else 40},
+            }
         elif tool in {"case_note", "case_report", "case_verdict", "probe_disarm"}:
             data = {"ok": True}
         return Envelope.success(tool=tool, profile="trigger", data=data, cost_ms=1)

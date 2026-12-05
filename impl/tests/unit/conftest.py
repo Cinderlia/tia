@@ -128,6 +128,33 @@ class ScriptedModel:
                     "why": "scripted test model",
                 },
             }
+        if stage.startswith("P2 request"):
+            base = _field(user, "BASE URL: ") or "http://target/home.php"
+            params_line = _field(user, "SLICE PARAMETERS: ")
+            carrier = params_line.split(",")[0].strip() if params_line else "item"
+            return {
+                "action": "submit",
+                "result": {
+                    "method": "POST",
+                    "action": base,
+                    "carrier": carrier,
+                    "extras": {},
+                    "statement": "",
+                    "table": "",
+                    "why": "scripted test model posts the value to the page",
+                },
+            }
+        if stage.startswith("P4 value"):
+            return {
+                "action": "submit",
+                "result": {
+                    "payload": "1 AND 1=1 -- __TIA_MARKER__",
+                    "blind_pairs": [
+                        {"kind": "boolean", "true": "1 AND 1=1 -- __TIA_MARKER__", "false": "1 AND 1=2 -- __TIA_MARKER__"}
+                    ],
+                    "why": "scripted test model closes the numeric comparison",
+                },
+            }
         if stage.startswith("P4"):
             table = _field(user, "table: ") or "comments"
             columns = _field(user, "writable columns: ") or ""
@@ -209,6 +236,15 @@ class ScriptedModel:
         if stage.startswith("I0.5"):
             return {"action": "submit", "result": {"constraints": []}}
         if stage.startswith("I3"):
+            if "SQL payload rules" in user or "payload_false" in user:
+                return {
+                    "action": "submit",
+                    "result": {
+                        "payload": "1 AND 1=1 -- ",
+                        "payload_false": "1 AND 1=2 -- ",
+                        "why": "scripted boolean pair for the SQL channel",
+                    },
+                }
             return {
                 "action": "submit",
                 "result": {

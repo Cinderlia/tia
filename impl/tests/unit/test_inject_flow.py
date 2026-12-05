@@ -349,9 +349,12 @@ async def test_inject_sql_read_channel_uses_probe(runtime: Any) -> None:
         verify_values={"item": "abcd"},
         flow={"sink_class": "sqli", "flow_id": "flow-sql"},
     )
-    assert result.verdict == "EXECUTABLE"
+    # Two stored values with the same read page cannot differ: the probe must say
+    # so instead of falling back to the page text.
+    assert result.verdict == "NOT_CONFIRMED"
     assert result.notes["verify_on"] == "sql_probe"
-    assert client.read_probes >= 1
+    assert client.read_probes >= 2
+    assert result.notes["sql_boolean"]["level"] == "NO_DIFFERENTIAL"
     assert not [call for call in client.verify_calls if "list.php" in str(call.get("url") or "")]
 
 

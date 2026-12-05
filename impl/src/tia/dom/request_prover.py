@@ -330,8 +330,8 @@ async def run_request_prover(
                 for item in pairs_reply:
                     if not isinstance(item, dict):
                         continue
-                    true_value = str(item.get("true") or "").strip()
-                    false_value = str(item.get("false") or "").strip()
+                    true_value = str(item.get("true") or "")
+                    false_value = str(item.get("false") or "")
                     if true_value and false_value:
                         blind_pairs.append(
                             (
@@ -340,8 +340,8 @@ async def run_request_prover(
                                 false_value.replace(MARKER_SLOT, marker),
                             )
                         )
-            true_value = str(reply.get("blind_true") or "").strip()
-            false_value = str(reply.get("blind_false") or "").strip()
+            true_value = str(reply.get("blind_true") or "")
+            false_value = str(reply.get("blind_false") or "")
             if true_value and false_value:
                 blind_pairs = [
                     (
@@ -502,11 +502,15 @@ async def run_request_prover(
         "the payload reached an executed statement"
         if outcome_level == "SQLI_CONFIRMED"
         else "the engine evaluated the injected predicate (blind differential)"
-        if outcome_level == "SQLI_BLIND"
+        if outcome_level in {"SQLI_BLIND", "SQLI_ESCAPE_CONFIRMED"}
         else "the payload did not reach an executed statement"
     )
     stages.append(
-        StageRecord("P5", outcome_level in {"SQLI_CONFIRMED", "SQLI_BLIND"}, notes["explanation"])
+        StageRecord(
+            "P5",
+            outcome_level in {"SQLI_CONFIRMED", "SQLI_BLIND", "SQLI_ESCAPE_CONFIRMED"},
+            notes["explanation"],
+        )
     )
 
     # P6 report (no database write, so no undo) --------------------------------------

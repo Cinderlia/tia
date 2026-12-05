@@ -98,10 +98,11 @@ class FakeClient:
                 values[str(key)] = str(value)
             needle = "".join(values.values())
             sql = "SELECT * FROM caffaine WHERE itemname LIKE '%" + needle + "%'"
+            rows = [] if "1=2" in needle else [{"v": needle}]
             return {
-                "queries": [{"sql": sql, "rows": [{"v": needle}]}],
+                "queries": [{"sql": sql, "rows": rows, "row_count": len(rows)}],
                 "error": "",
-                "http": {"status": 200},
+                "http": {"status": 200, "bytes": 400 if "1=2" not in needle else 40},
                 "by_target": [],
             }
         if tool == "probe_disarm":

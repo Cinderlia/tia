@@ -129,7 +129,6 @@ async def blind_check(
                 "case_id": case_id,
                 "file": file,
                 "line": line,
-                "output": f"blind-{tag}.json",
             },
         )
         armed = True

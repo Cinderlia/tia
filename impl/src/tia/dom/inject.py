@@ -703,6 +703,25 @@ async def _stage_i3_payload(
                 f"payload is {len(candidate)} chars and the column accepts at "
                 f"most {budget_value}; the framework also appends a 5-char tag"
             )
+        if sink_class.name == "sqli":
+            false_candidate = str(reply.get("payload_false") or "")
+            if not false_candidate:
+                return False, (
+                    "give the same injection with its predicate made false as "
+                    "\"payload_false\"; the two stored values are what the "
+                    "boolean comparison needs"
+                )
+            if TAG_SLOT in false_candidate:
+                return False, "payload_false must not contain a tag"
+            if isinstance(budget_value, int) and len(false_candidate) + TAG_CHARS > budget_value:
+                return False, (
+                    f"payload_false is {len(false_candidate)} chars and the column "
+                    f"accepts at most {budget_value}; the framework also appends "
+                    "a 5-char tag"
+                )
+            if false_candidate == candidate:
+                return False, "payload_false must differ from payload: the predicate has to flip"
+            notes["payload_false"] = false_candidate
         accepted_payloads.append((candidate, str(reply.get("why") or "")))
         return True, ""
 
@@ -756,8 +775,16 @@ async def _stage_i3_payload(
             "trace_run",
         ],
         submit_schema=(
-            '{"payload": "<executable attack vector>", '
-            '"why": "<what in the sink proves it executes>"}'
+            (
+                '{"payload": "<the injection carrying a true predicate>", '
+                '"payload_false": "<the same injection with the predicate false>", '
+                '"why": "<what in the sink proves it executes>"}'
+            )
+            if sink_class.name == "sqli"
+            else (
+                '{"payload": "<executable attack vector>", '
+                '"why": "<what in the sink proves it executes>"}'
+            )
         ),
         validate=_accept_payload,
         notes=notes,
@@ -1402,6 +1429,7 @@ async def _stage_i6_accept(
     text: str,
     notes: dict[str, Any],
     stages: list[StageRecord],
+    state: dict[str, Any],
 ) -> str:
     """I6 Tri-state acceptance: in DB, on the read page, executable.
 
@@ -1432,7 +1460,6 @@ async def _stage_i6_accept(
     found_values: dict[str, str] = {}
     found_method = ""
     read_channel = read_class.observation_channel()
-    sql_outcome = None
     verify: dict[str, Any] | None = None
     if read_channel == "sql_probe" and verify_url:
         sql_entry = verify_entry or {}
@@ -1458,145 +1485,31 @@ async def _stage_i6_accept(
             combined = {name: tag for name in sql_fields}
             if combined not in seeds:
                 seeds.append(combined)
-        sql_attempts: list[dict[str, Any]] = []
-        read_armed = False
-        if read_file and read_line:
-            with contextlib.suppress(ToolCallError):
-                await call(
-                    "probe_arm",
-                    {
-                        "case_id": case_id,
-                        "targets": [{"file": read_file, "line": read_line}],
-                        "output": f"inject-sqlread-{tag}.json",
-                    },
-                )
-                read_armed = True
-        # Boolean differential on the read page's own input: the two arms
-        # differ only in the truth of an injected predicate, so a different
-        # number of rows is the engine saying the value left the literal.
-        if sql_fields:
-            field = sql_fields[0]
-            arms: list[dict[str, Any]] = []
-            for arm_value in (f"{tag}' OR 1=1 -- ", f"{tag}' OR 1=2 -- "):
-                arm_args: dict[str, Any] = {
-                    "case_id": case_id,
-                    "url": verify_url,
-                    "method": sql_method,
-                }
-                if sql_method == "POST":
-                    arm_args["body"] = urlencode({field: arm_value})
-                    arm_args["headers"] = {"Content-Type": "application/x-www-form-urlencoded"}
-                else:
-                    arm_args["params"] = {field: arm_value}
-                try:
-                    arms.append(await call("probe_run", arm_args))
-                except ToolCallError as exc:
-                    arms.append({"error": exc.code.value})
-            escape = compare_arms(arms[0], arms[1], marker=tag)
-            notes["read_boolean_arms"] = escape
-            if escape.get("level") in {"CONFIRMED", "ERROR_DIFFERENTIAL"}:
-                statements = [
-                    str(item.get("sql") or "")
-                    for arm in arms
-                    for item in (arm.get("queries") or [])
-                    if isinstance(item, dict)
-                ]
-                sql_observation = Observation(
-                    channel="sql_probe",
-                    request={"url": verify_url, "method": sql_method, "values": {field: "boolean pair"}},
-                    payload=tag,
-                    marker_seen=any(tag in statement for statement in statements),
-                    facts={
-                        "sql_probe": {
-                            "executed": bool(statements),
-                            "error": "",
-                            "statements": statements[:3],
-                            "level": "SQLI_ESCAPE_CONFIRMED",
-                        }
-                    },
-                )
-                sql_outcome = read_class.accept(sql_observation, "sql_probe")
-                sql_attempts.append(
-                    {
-                        "values": {field: "boolean pair"},
-                        "level": escape.get("level"),
-                        "escape": escape.get("detail"),
-                    }
-                )
-                notes["verify_attempts"] = sql_attempts
-                notes["verify_on"] = "sql_probe"
-                notes["sql_probe_verdict"] = sql_outcome.level
-                sql_confirmed = bool(sql_outcome.confirmed)
-                verify = {
-                    "found": sql_confirmed,
-                    "best": {"executable": sql_confirmed, "context_kind": "sql_probe"},
-                    "channel": "sql_probe",
-                }
-                stage("I6", sql_confirmed, f"sql_probe boolean level={escape.get('level')}")
-                return "" if sql_confirmed else "NOT_CONFIRMED"
-        try:
-            for values in seeds[:VERIFY_ATTEMPTS]:
-                arguments: dict[str, Any] = {
-                    "case_id": case_id,
-                    "url": verify_url,
-                    "method": sql_method,
-                }
-                if sql_method == "POST":
-                    arguments["body"] = urlencode(values)
-                    arguments["headers"] = {"Content-Type": "application/x-www-form-urlencoded"}
-                else:
-                    arguments["params"] = values
-                try:
-                    run = await call("probe_run", arguments)
-                except ToolCallError as exc:
-                    sql_attempts.append({"values": values, "error": exc.code.value})
-                    continue
-                queries = run.get("queries") or []
-                statements = [
-                    str(item.get("sql") or "") for item in queries if isinstance(item, dict)
-                ]
-                marker_seen = any(tag in statement for statement in statements)
-                sql_observation = Observation(
-                    channel="sql_probe",
-                    request={"url": verify_url, "method": sql_method, "values": values},
-                    payload=tag,
-                    marker_seen=marker_seen,
-                    facts={
-                        "sql_probe": {
-                            "executed": bool(queries),
-                            "error": str(run.get("error") or ""),
-                            "statements": statements[:3],
-                        }
-                    },
-                )
-                outcome = read_class.accept(sql_observation, "sql_probe")
-                sql_outcome = outcome
-                sql_attempts.append(
-                    {
-                        "values": values,
-                        "marker_seen": marker_seen,
-                        "executed": bool(queries),
-                        "level": outcome.level,
-                        "statements": statements[:2],
-                    }
-                )
-                if outcome.confirmed:
-                    break
-        finally:
-            if read_armed:
-                with contextlib.suppress(ToolCallError):
-                    await call("probe_disarm", {"case_id": case_id})
-        notes["verify_attempts"] = sql_attempts
-        notes["verify_on"] = "sql_probe"
-        if sql_outcome is not None:
-            notes["sql_probe_verdict"] = sql_outcome.level
-        sql_confirmed = bool(sql_outcome is not None and sql_outcome.confirmed)
-        verify = {
-            "found": sql_confirmed,
-            "best": {"executable": sql_confirmed, "context_kind": "sql_probe"},
-            "channel": "sql_probe",
-        }
-        stage("I6", sql_confirmed, f"sql_probe attempts={len(sql_attempts)}")
+        # Two delivery rounds: the true value is already in the database (I5
+        # wrote it); the false predicate goes through the same request in the
+        # second round.  Each round is read through the read point and cleaned
+        # up before the next one, so the comparison sees only the stored value.
+        return await _stage_i6_sql_boolean(
+            kernel=kernel,
+            case_id=case_id,
+            target=target,
+            tag=tag,
+            payload=payload,
+            false_payload=str(notes.get("payload_false") or ""),
+            sink_file=str(raw_slice.get("sinkFile") or ""),
+            sink_line=int(raw_slice.get("sinkLine") or 0),
+            template=notes.get("request_template"),
+            base_url=verify_url or "",
+            verify_url=verify_url,
+            verify_method=sql_method,
+            verify_values=verify_values,
+            read_file=read_file,
+            read_line=read_line,
+            read_class=read_class,
+            notes=notes,
+            stages=stages,
+            state=state,
+        )
 
     # Second-order XSS: the write entry and the read page differ. Fetch the read
     # page with its own entry parameters before classifying the tag context.
@@ -1912,22 +1825,19 @@ async def _stage_i6_accept(
         except ToolCallError:
             notes["execution"] = None
 
-    if sql_outcome is not None:
-        outcome = sql_outcome
-    else:
-        outcome = sink_class.accept(
-            Observation(
-                channel="inject",
-                marker_seen=found,
-                facts={
-                    "tag_in_db": in_db,
-                    "tag_in_page": found,
-                    "executable": executable,
-                    "execution": notes.get("execution"),
-                },
-            ),
-            context=str(constraints.get("context_kind") or ""),
-        )
+    outcome = sink_class.accept(
+        Observation(
+            channel="inject",
+            marker_seen=found,
+            facts={
+                "tag_in_db": in_db,
+                "tag_in_page": found,
+                "executable": executable,
+                "execution": notes.get("execution"),
+            },
+        ),
+        context=str(constraints.get("context_kind") or ""),
+    )
     verdict = inject_verdict(outcome)
     notes["explanation"] = outcome.reason
     if verdict == "WRITTEN_NOT_VISIBLE" and isinstance(notes.get("request_template"), dict):
@@ -1947,6 +1857,216 @@ async def _stage_i6_accept(
             mode="hidden",
         )
     return verdict
+
+
+async def _stage_i6_sql_boolean(
+    *,
+    kernel: Kernel,
+    case_id: str,
+    target: dict[str, Any],
+    tag: str,
+    payload: str,
+    false_payload: str,
+    sink_file: str,
+    sink_line: int,
+    template: dict[str, Any] | None,
+    base_url: str,
+    verify_url: str | None,
+    verify_method: str,
+    verify_values: dict[str, str] | None,
+    read_file: str,
+    read_line: int,
+    read_class: Any,
+    notes: dict[str, Any],
+    stages: list[StageRecord],
+    state: dict[str, Any],
+) -> str:
+    """I6 for a stored SQL value: two write/read rounds and one comparison.
+
+    The true value is already in the database (I5 sent it).  This function reads
+    the page once, deletes that row, delivers the false predicate through the
+    same request, reads again, deletes it, and compares the two probe runs.
+    The two arms therefore differ only in the stored value's predicate truth.
+    """
+
+    async def call(
+        tool: str, arguments: dict[str, Any], **kwargs: Any
+    ) -> dict[str, Any]:
+        data = await kernel.call(tool, arguments, **kwargs)
+        return data if isinstance(data, dict) else {}
+
+    def stage(name: str, ok: bool, note: str) -> None:
+        stages.append(StageRecord(stage=name, ok=ok, note=note))
+
+    table = str(target.get("table") or "")
+    columns = [str(item) for item in target.get("columns") or [] if item]
+    column = str(target.get("column") or "")
+    if column and column not in columns:
+        columns.append(column)
+
+    async def read_round(label: str) -> dict[str, Any]:
+        if not (verify_url and read_file and read_line):
+            return {}
+        output = f"i6-bool-{label}.json"
+        armed = False
+        with contextlib.suppress(ToolCallError):
+            await call(
+                "probe_arm",
+                {
+                    "case_id": case_id,
+                    "targets": [{"file": read_file, "line": read_line}],
+                    "output": output,
+                },
+            )
+            armed = True
+        run: dict[str, Any] = {}
+        try:
+            arguments: dict[str, Any] = {
+                "case_id": case_id,
+                "url": verify_url,
+                "method": verify_method,
+            }
+            if verify_method == "POST":
+                arguments["body"] = urlencode(dict(verify_values or {}))
+                arguments["headers"] = {
+                    "Content-Type": "application/x-www-form-urlencoded"
+                }
+            elif verify_values:
+                arguments["params"] = dict(verify_values)
+            run = await call("probe_run", arguments)
+        except ToolCallError as exc:
+            run = {"error": f"{exc.code.value}: {exc.message}"}
+        finally:
+            if armed:
+                with contextlib.suppress(ToolCallError):
+                    await call("probe_disarm", {"case_id": case_id, "output": output})
+        return run
+
+    async def clean_round(round_tag: str) -> None:
+        if not round_tag:
+            return
+        if table and columns:
+            with contextlib.suppress(ToolCallError):
+                await cleanup_tagged_rows(
+                    kernel,
+                    case_id=case_id,
+                    table=table,
+                    columns=columns,
+                    tag=round_tag,
+                )
+        tags = state.setdefault("tags", [])
+        if round_tag not in tags:
+            tags.append(round_tag)
+
+    def probe_facts(run: dict[str, Any], marker: str) -> dict[str, Any]:
+        queries = [item for item in run.get("queries") or [] if isinstance(item, dict)]
+        statements = [str(item.get("sql") or "") for item in queries][:3]
+        row_text = json.dumps([item.get("rows") or [] for item in queries], default=str)
+        return {
+            "statements": statements,
+            "rows": sum(len(item.get("rows") or []) for item in queries),
+            "error": str(run.get("error") or ""),
+            "seen": bool(marker) and (any(marker in item for item in statements) or marker in row_text),
+        }
+
+    rounds: list[dict[str, Any]] = []
+    runs: list[dict[str, Any]] = []
+
+    first = await read_round(f"{tag}-true")
+    runs.append(first)
+    rounds.append({"arm": "true", "tag": tag, "probe": probe_facts(first, tag)})
+    await clean_round(tag)
+
+    second_tag = ""
+    second_error = ""
+    if false_payload and isinstance(template, dict):
+        try:
+            request_template = parse_template(template, base_url=base_url)
+            sent = await send_request(
+                kernel,
+                request_template,
+                payload=false_payload,
+                target={"file": sink_file, "line": sink_line},
+                case_id=case_id,
+                notes=notes,
+            )
+            second_tag = str(sent.get("tag") or "")
+            notes["payload_second_request"] = {
+                "method": sent.get("method"),
+                "url": sent.get("url"),
+                "field": sent.get("field"),
+                "tag": second_tag,
+                "error": str(sent.get("error") or ""),
+            }
+        except (TemplateError, ToolCallError) as exc:
+            second_error = f"{type(exc).__name__}: {exc}"
+    else:
+        second_error = "no false payload" if not false_payload else "no request template"
+    if second_tag:
+        second = await read_round(f"{second_tag}-false")
+        runs.append(second)
+        rounds.append(
+            {"arm": "false", "tag": second_tag, "probe": probe_facts(second, second_tag)}
+        )
+        await clean_round(second_tag)
+    if second_error:
+        notes["i6_second_round_error"] = second_error
+
+    if len(runs) < 2:
+        notes["verify_on"] = "sql_probe"
+        notes["sql_boolean"] = {
+            "rounds": rounds,
+            "level": "NO_SECOND_ROUND",
+            "error": second_error,
+        }
+        stage("I6", False, "the false-predicate round did not run")
+        return "NOT_CONFIRMED"
+
+    escape = compare_arms(runs[0], runs[1], marker=tag)
+    first_seen = bool(rounds[0]["probe"].get("seen"))
+    second_seen = bool(rounds[1]["probe"].get("seen"))
+    level = str(escape.get("level") or "")
+    confirmed = (
+        level in {"CONFIRMED", "ERROR_DIFFERENTIAL"} and first_seen and second_seen
+    )
+    notes["sql_boolean"] = {
+        "rounds": rounds,
+        "level": level,
+        "first_seen": first_seen,
+        "second_seen": second_seen,
+        "detail": escape.get("detail"),
+    }
+    statements = [item for row in rounds for item in row["probe"]["statements"]]
+    observation = Observation(
+        channel="sql_probe",
+        request={
+            "url": verify_url or "",
+            "method": verify_method,
+            "values": dict(verify_values or {}),
+        },
+        payload=tag,
+        marker_seen=first_seen,
+        facts={
+            "sql_probe": {
+                "executed": bool(statements),
+                "error": str(rounds[0]["probe"].get("error") or ""),
+                "statements": statements[:3],
+                "level": (
+                    "SQLI_ESCAPE_CONFIRMED" if confirmed else "SQLI_VALUE_IN_SQL"
+                ),
+                "boolean": escape.get("detail"),
+            }
+        },
+    )
+    outcome = read_class.accept(observation, "sql_probe")
+    notes["verify_on"] = "sql_probe"
+    notes["sql_probe_verdict"] = outcome.level
+    notes["verify_attempts"] = [
+        {"arm": row["arm"], "tag": row["tag"], "probe": row["probe"]}
+        for row in rounds
+    ]
+    stage("I6", confirmed, f"sql_probe two rounds level={level}")
+    return "EXECUTABLE" if confirmed else "NOT_CONFIRMED"
 
 
 async def _canary_request(
@@ -3795,6 +3915,7 @@ async def _run_inject(
         text=text,
         notes=notes,
         stages=stages,
+        state=state,
     )
 
     _stage_trace(notes, "I6", f"tag_in_db={notes.get('tag_in_db')} tag_in_page={notes.get('tag_in_page')} executable={notes.get('executable')}", verdict)
@@ -3987,6 +4108,7 @@ async def _run_inject(
             text=text,
             notes=notes,
             stages=stages,
+            state=state,
         )
 
     # ---- I7 cleanup: delete self-generated data, keep change record for rollback ----

@@ -379,7 +379,7 @@ async def run_flow_queue(
                         base_url=read_url,
                         payload_base=payload_base,
                         budget=budget,
-                        client=inject_client,
+                        client=trigger_client,
                         slice_id=str(flow["target_slice_id"]),
                     )
                 else:
