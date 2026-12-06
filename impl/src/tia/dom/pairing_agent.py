@@ -964,7 +964,7 @@ def _db_read_packet(raw: dict[str, Any]) -> dict[str, Any]:
 
 def _pair_key(read_raw: dict[str, Any], write_raw: dict[str, Any], depth: int) -> str:
     return fingerprint(
-        "llm-pair-v1",
+        "llm-pair-v2",
         depth,
         identity_of(read_raw, "second"),
         identity_of(write_raw, "second"),

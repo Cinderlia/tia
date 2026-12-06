@@ -299,18 +299,37 @@ Treat a request-to-write slice and a database-read-to-write slice the same way: 
 application write. A database-read-to-write slice copies data from another table first, so it can
 feed the read only if that source table is populated by some other write.
 
+A write reaches the read in two equally valid shapes:
+  UPDATE an existing row the read selects, setting the rendered column;
+  INSERT a new row into the read table that sets the rendered column.
+The trigger usually proves reachability with an UPDATE on a row it can edit; the injection agent
+may instead INSERT a new row. Both count as a direct write. Never lower a score because a
+candidate creates a new row, or because it does not modify the exact row the read proved. Judge
+reachability of the rendered column, not identity of the row.
+
 For every candidate reply with JSON only:
 {"candidates":[{"slice_id":"...","decision":"keep|exclude","score":0,"reason":"one short sentence"}]}
 
-Exclude only when it is clearly wrong:
-- it writes a different table and nothing in the slice or the read path links the two tables;
-- it writes a column the read never returns or filters on, and no copy step exists;
-- it has no controllable input and no way to be triggered through the application.
-When unsure, keep it.
+Score is the feasibility of this write reaching the read's rendered column:
+90-100 UPDATE of a row the read selects, setting the rendered column
+80-95  INSERT into the read table that sets the rendered column, and the read's WHERE/ORDER
+       can plausibly select the new row
+65-80  INSERT into the read table setting the rendered column, but the row's visibility depends
+       on columns the candidate does not set (status, autoload, term relationship, publish state)
+45-65  writes a child, description or meta table of the read table
+30-44  writes the read table but only a column the sink does not render
+0-29   writes a different table, or only a constant or counter value
 
-Score is the feasibility of this write reaching the read's columns, not whether it will be tried:
-90-100 the write stores exactly what the read renders; 70-89 likely; 50-69 possible;
-30-49 weak; 0-29 unlikely. Do not favour a candidate because of its order in the list.
+Exclude a candidate only when the statement provably:
+- writes a different table than the read renders from;
+- writes only columns that cannot reach the rendered column (for example it writes
+  users.password while the sink renders comments.comment);
+- writes a value that cannot carry the payload (a constant, a numeric counter).
+Do not exclude, and do not score below 45, for: INSERT instead of UPDATE, a new row instead of
+the proved row, an unknown autoload/status/term link the candidate does not set, a missing SQL
+line, dynamic table names, or columns assembled at runtime. Keep those and score them lower; the
+injection agent verifies for real. When unsure, keep it. Do not favour a candidate because of its
+order in the list.
 """
 
 
@@ -377,11 +396,11 @@ async def judge_records(
                 by_id[item_id] = value
         for record in chunk:
             record_id = str(record.get("id") or "")
-            value = by_id.get(record_id)
-            if value is None:
+            found = by_id.get(record_id)
+            if found is None:
                 continue
-            results[record_id] = value
+            results[record_id] = found
             key = str(record.get("_key") or "")
             if cache is not None and key:
-                cache.put("judge", key, value)
+                cache.put("judge", key, found)
     return results

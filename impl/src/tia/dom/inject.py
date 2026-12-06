@@ -4241,8 +4241,9 @@ def _failure_record(result: InjectResult) -> dict[str, Any] | None:
     failed = next((item for item in reversed(stages) if not item.ok), None)
     stage = failed.stage if failed is not None else (stages[-1].stage if stages else "")
     note = failed.note if failed is not None else ""
-    notes = result.notes
-    request = notes.get("request") if isinstance(notes.get("request"), dict) else {}
+    notes = result.notes or {}
+    request_raw = notes.get("request")
+    request: dict[str, Any] = request_raw if isinstance(request_raw, dict) else {}
     request_sent = bool(
         request.get("action")
         or notes.get("request_template")
