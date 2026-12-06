@@ -17,7 +17,12 @@ from pathlib import Path
 from typing import Any
 
 from tia.dom.lanes import publish_pairing, start_workers
-from tia.dom.pairing_agent import PairingConfig, build_pairing_queue
+from tia.dom.pairing_agent import (
+    LlmPairingConfig,
+    PairingConfig,
+    build_llm_queue,
+    build_pairing_queue,
+)
 from tia.inf.navi import split_sink_ref
 from tia.inf.reports import RunReports
 
@@ -57,7 +62,7 @@ async def run_saved_trigger(
 ) -> dict[str, Any]:
     """Pair every saved proof with the write slices, then drain the inject queue."""
 
-    from tia.dom.pipeline import _reader, _score_pairing_candidates  # noqa: PLC0415
+    from tia.dom.pipeline import _reader  # noqa: PLC0415
 
     reader = reader if reader is not None else _reader()
     reports = RunReports(store, run_id)
@@ -84,17 +89,26 @@ async def run_saved_trigger(
         store.archive_slice(slice_id, "EXECUTED", case_id=case_id)
         proven = store.get_slice(slice_id)
         pair_run_id = f"{run_id}-pair-{index}"
-        pairing = build_pairing_queue(
-            store,
-            pair_run_id,
-            write_slices,
-            [proven] if proven is not None else [],
-            reader=reader,
-            config=PairingConfig(queue_cap=queue_cap),
-        )
-        if pairing.queue:
-            await _score_pairing_candidates(store, pairing, raw, scorer=scorer)
         notes = dict(item.get("notes") or {})
+        if scorer is not None:
+            pairing = await build_llm_queue(
+                store,
+                pair_run_id,
+                write_slices,
+                [proven] if proven is not None else [],
+                model=scorer,
+                notes=notes,
+                config=LlmPairingConfig(queue_cap=queue_cap),
+            )
+        else:
+            pairing = build_pairing_queue(
+                store,
+                pair_run_id,
+                write_slices,
+                [proven] if proven is not None else [],
+                reader=reader,
+                config=PairingConfig(queue_cap=queue_cap),
+            )
         queued += publish_pairing(
             store,
             run_id=run_id,

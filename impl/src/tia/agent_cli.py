@@ -706,7 +706,7 @@ def _run_pipeline(args: argparse.Namespace) -> int:
 
     if args.trigger_result:
         from tia.dom.chain import load_saved, run_saved_trigger
-        from tia.dom.pipeline import _reader
+        from tia.dom.pipeline import _default_scorer, _reader
 
         saved = load_saved(args.trigger_result)
         write_slices = _load_write_slices(args.write_slices)
@@ -724,6 +724,7 @@ def _run_pipeline(args: argparse.Namespace) -> int:
                 inject_workers=args.inject_workers,
                 timeout_sec=args.timeout,
                 reader=_reader(),
+                scorer=_default_scorer(),
             )
         )
         chain_summary = {

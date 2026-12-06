@@ -29,6 +29,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
 from tia.ad.llm import LlmClient
+from tia.cap.scoring import PAIRING_PROMPT, judge_records
 from tia.inf.pair_cache import PairCache, fingerprint
 from tia.orch.identity import identity_of
 from tia.orch.identity import write_identity as write_identity_of
@@ -797,4 +798,325 @@ def build_pairing_queue(
         "pair_cache": cache.stats(),
         "copy_paths": len(result.paths),
     }
+    return result
+
+
+# ---------------------------------------------------------------------------
+# LLM pairing: one call decides "exclude or score" for every write candidate.
+#
+# The static stages above remain as the no-model fallback.  When a model is
+# available this is the whole pairing step: the model reads the proven read
+# evidence and each candidate write slice, drops the ones that clearly cannot
+# carry the payload, and scores the rest.  Pairing stays a prior: the inject
+# agent verifies every candidate for real, so a false positive costs a retry.
+
+
+@dataclass(frozen=True)
+class LlmPairingConfig:
+    """Bounds for the model-driven queue; one call per proven read, plus recursion."""
+
+    queue_cap: int = 10
+    max_candidates: int = 60
+    max_depth: int = 1
+    max_chains: int = 2
+    min_keep_score: int = 20
+
+
+def _declared_sql(raw: dict[str, Any]) -> list[dict[str, str]]:
+    """The SQL-ish lines a slice declares (sqlText / sqlRead), kept as evidence."""
+    lines: list[dict[str, str]] = []
+    for node in raw.get("nodes") or []:
+        if not isinstance(node, dict):
+            continue
+        role = str(node.get("role") or "")
+        if role not in {"sqlText", "sqlRead"}:
+            continue
+        lines.append(
+            {
+                "role": role,
+                "at": str(node.get("at") or ""),
+                "code": str(node.get("code") or "")[:300],
+            }
+        )
+    return lines[:8]
+
+
+def _candidate_packet(raw: dict[str, Any], slice_id: str = "") -> dict[str, Any]:
+    """The evidence one candidate write slice shows the model."""
+    return {
+        "slice_id": slice_id or str(raw.get("id") or ""),
+        "chain": str(raw.get("chain") or ""),
+        "kind": str(raw.get("kind") or ""),
+        "sink": str(raw.get("sinkCode") or raw.get("sink") or "")[:400],
+        "params": list(raw.get("params") or [])[:8],
+        "sql_lines": _declared_sql(raw),
+    }
+
+
+def _read_packet(raw: dict[str, Any], notes: dict[str, Any] | None) -> dict[str, Any]:
+    """What the trigger proved: the executed SQL, the columns, a few real rows."""
+    notes = notes or {}
+    reads = list((notes.get("read_evidence") or {}).get("reads") or [])
+    sql: list[str] = []
+    columns: list[str] = []
+    samples: list[list[Any]] = []
+    for read in reads[:6]:
+        if not isinstance(read, dict):
+            continue
+        text = str(read.get("sql") or "")
+        if text:
+            sql.append(text[:600])
+        for column in read.get("columns") or []:
+            name = str(column)
+            if name and name not in columns:
+                columns.append(name)
+        rows = read.get("rows")
+        if isinstance(rows, list) and not samples:
+            samples = [list(row)[:8] for row in rows[:2] if isinstance(row, (list, dict))]
+    packet: dict[str, Any] = {
+        "read_slice": {
+            "chain": str(raw.get("chain") or ""),
+            "kind": str(raw.get("kind") or ""),
+            "sink": str(raw.get("sinkCode") or raw.get("sink") or "")[:400],
+        },
+        "executed_sql": sql,
+        "returned_columns": columns[:24],
+        "row_samples": samples,
+        "read_notes": str(notes.get("read_url") or "")[:200],
+    }
+    if not sql:
+        packet["declared_sql"] = _declared_sql(raw)
+    return packet
+
+
+def _reads_from_database(raw: dict[str, Any]) -> bool:
+    """A slice whose write value comes from a database read (needs a predecessor)."""
+    if str(raw.get("chain") or "") == "read-to-write":
+        return True
+    return any(
+        isinstance(node, dict) and str(node.get("role") or "") == "sqlRead"
+        for node in raw.get("nodes") or []
+    )
+
+
+def _db_read_packet(raw: dict[str, Any]) -> dict[str, Any]:
+    """The read side of a database-read-to-write slice, for the recursive call."""
+    lines = _declared_sql(raw)
+    sql = [line["code"] for line in lines if line["role"] == "sqlRead"]
+    return {
+        "read_slice": {
+            "chain": str(raw.get("chain") or ""),
+            "kind": str(raw.get("kind") or ""),
+            "sink": str(raw.get("sinkCode") or raw.get("sink") or "")[:400],
+        },
+        "executed_sql": [text[:600] for text in sql[:4]],
+        "declared_sql": lines,
+        "returned_columns": [],
+        "row_samples": [],
+        "note": "this write slice copies data read from the database; find the write that fills that source table",
+    }
+
+
+def _pair_key(read_raw: dict[str, Any], write_raw: dict[str, Any], depth: int) -> str:
+    return fingerprint(
+        "llm-pair-v1",
+        depth,
+        identity_of(read_raw, "second"),
+        identity_of(write_raw, "second"),
+    )
+
+
+def _chain_step(raw: dict[str, Any], *, payload: bool) -> dict[str, Any]:
+    return {
+        "write_slice_id": str(raw.get("id") or ""),
+        "payload": payload,
+        "needs": {},
+    }
+
+
+async def build_llm_queue(
+    store: Any,
+    run_id: str,
+    write_slices: list[dict[str, Any]],
+    proven_reads: list[dict[str, Any]],
+    *,
+    model: Any,
+    notes: dict[str, Any] | None = None,
+    read_packet: dict[str, Any] | None = None,
+    config: LlmPairingConfig | None = None,
+    cache: PairCache | None = None,
+    depth: int = 0,
+    seen: set[str] | None = None,
+) -> PairingResult:
+    """Ask the model to exclude or score every write candidate for one proven read.
+
+    One call (batched by the scoring module's token limits) covers all
+    candidates; a database-read-to-write candidate triggers one recursive
+    call so its source table gets its own write candidate, producing a chain.
+    Nothing is built ahead of time: a read that was never proven costs zero.
+    """
+    cfg = config or LlmPairingConfig()
+    cache = cache or PairCache(store)
+    seen = seen if seen is not None else set()
+    result = PairingResult(run_id=run_id)
+
+    if not proven_reads or model is None:
+        store.replace_injection_queue(run_id, [])
+        result.stages.append(PairingStage("R0", False, "no proven read or no model; queue left empty"))
+        return result
+
+    usable_all = [raw for raw in write_slices if _has_sink(raw)]
+    usable = usable_all[: cfg.max_candidates]
+    seeded_ids = store.seed_slices(run_id, usable)
+    proven_row = proven_reads[0]
+    read_raw = dict(proven_row.get("slice") or {})
+    read_id = str(proven_row.get("id") or "")
+    if not read_id:
+        store.replace_injection_queue(run_id, [])
+        result.stages.append(PairingStage("R0", False, "the proven read carries no id"))
+        return result
+    packet = read_packet or _read_packet(read_raw, notes)
+    result.n_slices = len(seeded_ids)
+
+    records: list[dict[str, Any]] = []
+    rows_by_id: dict[str, dict[str, Any]] = {}
+    for slice_id, raw in zip(seeded_ids, usable, strict=False):
+        key = _pair_key(read_raw, raw, depth)
+        cached = cache.get("judge", key)
+        if isinstance(cached, dict) and cached.get("decision") == "exclude":
+            continue
+        rows_by_id[slice_id] = raw
+        records.append(
+            {
+                "id": slice_id,
+                "prompt": {
+                    "proven_read": packet,
+                    "candidate_write": _candidate_packet(raw, slice_id),
+                    "depth": depth,
+                },
+                "_key": key,
+            }
+        )
+
+    judged = await judge_records(model, records, prompt=PAIRING_PROMPT, cache=cache)
+    kept: list[tuple[int, str, dict[str, Any]]] = []
+    excluded = 0
+    for record in records:
+        slice_id = str(record["id"])
+        value = judged.get(slice_id)
+        if value is None or value.get("decision") != "keep":
+            excluded += 1
+            continue
+        score = int(value.get("score") or 0)
+        if score < cfg.min_keep_score:
+            excluded += 1
+            continue
+        kept.append((score, slice_id, value))
+    kept.sort(key=lambda item: -item[0])
+
+    queue: list[dict[str, Any]] = []
+    for score, slice_id, value in kept[: cfg.queue_cap]:
+        raw = rows_by_id.get(slice_id, {})
+        digest = hashlib.sha1(f"{run_id}|{read_id}|{slice_id}".encode()).hexdigest()[:10]
+        queue.append(
+            {
+                "item_id": f"iq-{digest}",
+                "kind": "direct",
+                "write_slice_id": slice_id,
+                "read_slice_id": read_id,
+                "pair_id": f"llm-{digest}",
+                "table": "",
+                "columns": [],
+                "score": score,
+                "direction": str(raw.get("chain") or ""),
+                "reasons": [str(value.get("reason") or "")],
+                "read_identity": identity_of(read_raw, "second"),
+                "write_identity": identity_of(raw, "second"),
+                "copy_paths": [],
+                "alternates": [],
+            }
+        )
+
+    # One recursion step: a write that itself reads from the database needs a
+    # predecessor write that fills its source table.  Breadth is capped; the
+    # recursion is the only place a chain is built.
+    if depth < cfg.max_depth and usable_all:
+        chains = 0
+        for score, slice_id, _value in kept:
+            if chains >= cfg.max_chains:
+                break
+            raw = rows_by_id.get(slice_id, {})
+            if not _reads_from_database(raw):
+                continue
+            seen_key = f"{depth}:{slice_id}"
+            if seen_key in seen:
+                continue
+            seen.add(seen_key)
+            child = await build_llm_queue(
+                store,
+                run_id,
+                [item for item in usable_all if item is not raw],
+                [{"id": slice_id, "slice": raw}],
+                model=model,
+                read_packet=_db_read_packet(raw),
+                config=cfg,
+                cache=cache,
+                depth=depth + 1,
+                seen=seen,
+            )
+            for item in (child.queue or [])[:1]:
+                predecessor = str(item.get("write_slice_id") or "")
+                if not predecessor:
+                    continue
+                digest = hashlib.sha1(
+                    f"{run_id}|chain|{read_id}|{predecessor}|{slice_id}".encode()
+                ).hexdigest()[:10]
+                pred_row = store.get_slice(predecessor)
+                pred_raw = dict(pred_row["slice"]) if pred_row is not None else {"id": predecessor}
+                queue.append(
+                    {
+                        "item_id": f"iq-cp-{digest}",
+                        "kind": "chain",
+                        "write_slice_id": predecessor,
+                        "read_slice_id": read_id,
+                        "pair_id": f"llm-chain-{digest}",
+                        "table": "",
+                        "columns": [],
+                        "score": max(1, score - 5),
+                        "direction": "chain",
+                        "reasons": [
+                            f"write {predecessor} fills the source table, then {slice_id} writes the read table",
+                            str(item.get("reasons") and item["reasons"][0] or ""),
+                        ],
+                        "chain": [
+                            _chain_step(pred_raw, payload=True),
+                            _chain_step(raw, payload=False),
+                        ],
+                        "read_identity": identity_of(read_raw, "second"),
+                        "write_identity": identity_of(raw, "second"),
+                        "copy_paths": [],
+                        "alternates": [],
+                    }
+                )
+                chains += 1
+
+    queue.sort(key=lambda item: -int(item.get("score") or 0))
+    store.replace_injection_queue(run_id, queue[: cfg.queue_cap])
+    result.queue = queue[: cfg.queue_cap]
+    result.notes = {
+        "llm_candidates": len(records),
+        "llm_excluded": excluded,
+        "llm_kept": len(kept),
+        "llm_chains": sum(1 for item in result.queue if item.get("kind") == "chain"),
+        "depth": depth,
+        "pair_cache": cache.stats(),
+    }
+    result.stages.append(
+        PairingStage(
+            "R-LLM",
+            True,
+            f"model kept {len(kept)}/{len(records)} candidates, excluded {excluded},"
+            f" queued {len(result.queue)}",
+        )
+    )
     return result

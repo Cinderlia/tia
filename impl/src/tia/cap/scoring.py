@@ -287,3 +287,101 @@ def confirmed_result() -> dict[str, Any]:
         "reason": "this site already executed in an earlier run",
         "source": "confirmed",
     }
+
+
+PAIRING_PROMPT = """You are pairing one proven database read with candidate write slices of a PHP
+web application. The read side was already proven: the page loads, the read statements ran, and
+the rows below are what they returned. A candidate is a write slice the injection agent could
+perform. The injection agent verifies every candidate for real, so a wrong keep only costs a
+retry; a wrongly excluded candidate is lost.
+
+Treat a request-to-write slice and a database-read-to-write slice the same way: both perform an
+application write. A database-read-to-write slice copies data from another table first, so it can
+feed the read only if that source table is populated by some other write.
+
+For every candidate reply with JSON only:
+{"candidates":[{"slice_id":"...","decision":"keep|exclude","score":0,"reason":"one short sentence"}]}
+
+Exclude only when it is clearly wrong:
+- it writes a different table and nothing in the slice or the read path links the two tables;
+- it writes a column the read never returns or filters on, and no copy step exists;
+- it has no controllable input and no way to be triggered through the application.
+When unsure, keep it.
+
+Score is the feasibility of this write reaching the read's columns, not whether it will be tried:
+90-100 the write stores exactly what the read renders; 70-89 likely; 50-69 possible;
+30-49 weak; 0-29 unlikely. Do not favour a candidate because of its order in the list.
+"""
+
+
+async def judge_records(
+    model: Any,
+    records: list[dict[str, Any]],
+    *,
+    prompt: str,
+    cache: Any | None = None,
+) -> dict[str, dict[str, Any]]:
+    """One call (per batch) that excludes or scores each pairing candidate.
+
+    ``records`` carry ``id``, ``prompt`` (the evidence shown to the model) and
+    an optional ``_key`` for the cache.  A record the model leaves out is not
+    invented: it stays missing so the caller can decide, and an excluded
+    candidate is never turned back into a keep here.
+    """
+
+    results: dict[str, dict[str, Any]] = {}
+    pending: list[dict[str, Any]] = []
+    for record in records:
+        record_id = str(record.get("id") or "")
+        if not record_id:
+            continue
+        key = str(record.get("_key") or "")
+        if cache is not None and key:
+            cached = cache.get("judge", key)
+            if isinstance(cached, dict) and "decision" in cached:
+                results[record_id] = dict(cached)
+                continue
+        pending.append(record)
+
+    for chunk in batches(pending):
+        payload = {
+            "rubric_version": RUBRIC_VERSION,
+            "candidates": [record["prompt"] for record in chunk],
+        }
+        try:
+            data = await model.complete_json(
+                prompt, json.dumps(payload, ensure_ascii=False)
+            )
+        except Exception:  # noqa: BLE001 - a silent model keeps the caller's default
+            data = {}
+        raw_items = data.get("candidates") if isinstance(data, dict) else None
+        by_id: dict[str, dict[str, Any]] = {}
+        if isinstance(raw_items, list):
+            for item in raw_items:
+                if not isinstance(item, dict):
+                    continue
+                item_id = str(item.get("slice_id") or item.get("candidate_id") or "")
+                decision = str(item.get("decision") or "").strip().lower()
+                if decision not in {"keep", "exclude"}:
+                    decision = "keep" if (clamp_score(item.get("score")) or 0) >= 30 else "exclude"
+                score = clamp_score(item.get("score"))
+                if not item_id or score is None:
+                    continue
+                value = {
+                    "decision": decision,
+                    "score": score,
+                    "band": band_of(score),
+                    "reason": str(item.get("reason") or "")[:MAX_REASON],
+                    "source": "llm",
+                }
+                by_id[item_id] = value
+        for record in chunk:
+            record_id = str(record.get("id") or "")
+            value = by_id.get(record_id)
+            if value is None:
+                continue
+            results[record_id] = value
+            key = str(record.get("_key") or "")
+            if cache is not None and key:
+                cache.put("judge", key, value)
+    return results

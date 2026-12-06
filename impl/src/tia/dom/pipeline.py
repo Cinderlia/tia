@@ -31,7 +31,13 @@ from tia.cap.scoring import (
 from tia.dom.direct import run_direct
 from tia.dom.inject import run_inject
 from tia.dom.lanes import publish_pairing, start_workers
-from tia.dom.pairing_agent import PairingConfig, build_pairing_queue, respond
+from tia.dom.pairing_agent import (
+    LlmPairingConfig,
+    PairingConfig,
+    build_llm_queue,
+    build_pairing_queue,
+    respond,
+)
 from tia.dom.rollback import classify_direct, classify_trigger, escalate
 from tia.dom.trigger import normalize_slice, run_trigger
 from tia.inf.findings import finding_db_only, finding_first_order, finding_second_order
@@ -567,16 +573,27 @@ async def _run_second_order_round(
 
     pair_run_id = f"{trigger_run_id}-pair-{round_index}"
     proven = store.get_slice(str(leased["id"]))
-    pairing = build_pairing_queue(
-        store,
-        pair_run_id,
-        write_slices,
-        [proven] if proven is not None else [],
-        reader=reader,
-        config=PairingConfig(queue_cap=queue_cap),
-    )
+    if scorer is not None:
+        pairing = await build_llm_queue(
+            store,
+            pair_run_id,
+            write_slices,
+            [proven] if proven is not None else [],
+            model=scorer,
+            notes=trigger.notes,
+            config=LlmPairingConfig(queue_cap=queue_cap),
+        )
+    else:
+        pairing = build_pairing_queue(
+            store,
+            pair_run_id,
+            write_slices,
+            [proven] if proven is not None else [],
+            reader=reader,
+            config=PairingConfig(queue_cap=queue_cap),
+        )
     record["queue_items"] = len(pairing.queue)
-    if pairing.queue:
+    if pairing.queue and scorer is None:
         proven_raw = dict((proven or {}).get("slice") or raw)
         await _score_pairing_candidates(store, pairing, proven_raw, scorer=scorer)
     if not pairing.queue:
