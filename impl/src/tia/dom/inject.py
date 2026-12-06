@@ -4285,19 +4285,21 @@ async def _finish(kernel: Kernel, result: InjectResult, cleanup: bool = True) ->
         )
     if result.case_id:
         get_runtime().store.set_case_verdict(result.case_id, str(result.verdict), ceiling="EXECUTABLE")
-    report = ""
-    try:
-        data = await kernel.call(
-            "case_report",
-            {"case_id": result.case_id, "format": "markdown"},
-        )
-        report = str(data.get("markdown", "")) if isinstance(data, dict) else ""
-    except ToolCallError:
-        report = ""
     result.notes["account"] = os.environ.get("TIA_ACCOUNT") or "anonymous (no login)"
     result.notes["usage"] = kernel.usage_report()
+    report = ""
     if result.case_id:
         get_runtime().store.merge_case_notes(result.case_id, result.notes)
+        # Render the report only after the notes are stored: the failure
+        # record (and the usage) live in the notes the report prints.
+        try:
+            data = await kernel.call(
+                "case_report",
+                {"case_id": result.case_id, "format": "markdown"},
+            )
+            report = str(data.get("markdown", "")) if isinstance(data, dict) else ""
+        except ToolCallError:
+            report = ""
     result.report = report
     if result.case_id and report:
         get_runtime().store.set_case_report(result.case_id, report)

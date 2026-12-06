@@ -153,6 +153,22 @@ async def case_report(arguments: dict[str, Any]) -> ToolOutput:
         lines.append("")
 
     if notes:
+        failure = notes.get("failure") if isinstance(notes, dict) else None
+        if isinstance(failure, dict) and failure:
+            kind = str(failure.get("kind") or "")
+            label = (
+                "configuration problem (no attempt could be formed)"
+                if kind == "configuration"
+                else "attempt failed (the request was sent and did not reach the sink)"
+            )
+            lines.append("## Failure")
+            lines.append(f"- where: `{failure.get('stage') or 'unknown'}`")
+            lines.append(f"- kind: {label}")
+            lines.append(f"- verdict: `{failure.get('verdict') or ''}`")
+            reason = str(failure.get("reason") or "").strip()
+            if reason:
+                lines.append(f"- reason: {reason}")
+            lines.append("")
         lines.append("## Notes")
         for key, value in notes.items():
             lines.append(f"- {key}: `{json.dumps(value, ensure_ascii=False, default=str)[:500]}`")
