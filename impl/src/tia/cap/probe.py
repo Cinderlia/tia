@@ -299,7 +299,7 @@ async def probe_run(arguments: dict[str, Any]) -> ToolOutput:
         time.sleep(params.wait_ms / 1000)
     http_ms = round(float(getattr(result, "elapsed_ms", 0.0)), 2)
     capture_started = time.perf_counter()
-    results = adapter.read_results(params.probe_id, since=started - 0.5)
+    results = adapter.read_results(params.probe_id, since=started)
     capture_ms = round((time.perf_counter() - capture_started) * 1000.0, 1)
     missed = not results
     if missed and not params.allow_miss:
