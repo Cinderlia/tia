@@ -129,9 +129,9 @@ async def inject_worker(
         else:
             # Park the slice back at a lower score; a payload that cannot carry
             # the marker abandons its whole task so the worker takes a new one.
-            if item.get("is_payload"):
-                # The payload slice itself failed: the task cannot prove this
-                # read path, so drop its siblings and let the worker take a new one.
+            if item.get("is_payload") and outcome.verdict == "NOT_EXECUTABLE":
+                # The tag did reach the rendered output but cannot run: no other
+                # write slice can fix that, so drop the siblings and move on.
                 store.abandon_injection_task(str(item.get("task_id") or ""))
                 store.archive_injection_item(str(item["item_id"]), "ABANDONED_PAYLOAD")
             else:

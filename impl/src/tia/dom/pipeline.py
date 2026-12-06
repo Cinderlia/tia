@@ -1370,6 +1370,7 @@ async def _run_injection_item(
         read_url,
     )
     copy_paths = _copy_paths_with_raw(store, item)
+    read_payload = str((read_notes or {}).get("payload") or "")
     hint = {
         "pair_id": item["pair_id"],
         "table": item["table"],
@@ -1403,6 +1404,7 @@ async def _run_injection_item(
         verify_values=read_values,
         payload_constraints=payload_constraints,
         slice_id=str(item["write_slice_id"]),
+        read_payload=read_payload,
         learning=hints_for(store, read_raw or write_raw),
         read_target=_read_target(read_raw, read_notes),
         constraint_plan=constraint_plan,
@@ -1434,6 +1436,7 @@ async def _run_injection_item(
                 verify_values=read_values,
                 payload_constraints=payload_constraints,
                 slice_id=str(hints[1]["alternate_write_slice_id"]),
+                read_payload=read_payload,
                 learning=hints_for(store, read_raw or write_raw),
                 read_target=_read_target(read_raw, read_notes),
                 constraint_plan=constraint_plan,
