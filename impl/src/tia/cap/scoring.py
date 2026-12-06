@@ -333,6 +333,30 @@ order in the list.
 """
 
 
+PAIRING_TIE_PROMPT = """You are re-examining candidates that the first pass scored the same, because a tie
+hides real differences. Each candidate below carries the exact SQL it executes when the slice has
+one, a source window around its sink, and the proven read statement with the rows it returned.
+
+Distinguish the candidates by evidence that the write actually reaches the column the read page
+renders, and that the write path can carry a payload. Look at:
+- which table and columns the statement writes, including prepared statements and bound values;
+- how the values reach the statement (request input straight into SQL vs. escaped, cast, or bound
+  as a parameter) as the source window shows it;
+- whether the written row can be selected by the read's WHERE/ORDER, including columns the slice
+  leaves unset;
+- whether the same application page, module, or code path performs the write the slice names.
+
+Reply with JSON only:
+{"candidates":[{"slice_id":"...","decision":"keep|exclude","score":0,"reason":"one short sentence"}]}
+
+Give different scores where the evidence differs, staying inside the same bands as the first pass.
+A gap of a few points is enough; do not invent a difference that the evidence does not show.
+Never lower a score because a candidate INSERTs a new row instead of UPDATEing the proved row.
+Do not exclude a candidate that is merely less likely; exclude only when its statement provably
+cannot reach the rendered column.
+"""
+
+
 async def judge_records(
     model: Any,
     records: list[dict[str, Any]],

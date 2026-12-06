@@ -29,7 +29,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
 from tia.ad.llm import LlmClient
-from tia.cap.scoring import PAIRING_PROMPT, judge_records
+from tia.cap.scoring import PAIRING_PROMPT, PAIRING_TIE_PROMPT, judge_records
 from tia.inf.pair_cache import PairCache, fingerprint
 from tia.orch.identity import identity_of
 from tia.orch.identity import write_identity as write_identity_of
@@ -853,6 +853,10 @@ def _sink_location(raw: dict[str, Any]) -> tuple[str, int]:
                 return path, int(number)
             except ValueError:
                 continue
+    file_ = str(raw.get("sinkFile") or "")
+    line = int(raw.get("sinkLine") or 0)
+    if file_ and line:
+        return file_, line
     head = str(raw.get("sink") or raw.get("sinkFile") or "").strip().split("  ")[0]
     if ":" in head:
         path, _, number = head.rpartition(":")
@@ -979,6 +983,76 @@ def _chain_step(raw: dict[str, Any], *, payload: bool) -> dict[str, Any]:
     }
 
 
+async def _refine_ties(
+    model: Any,
+    kept: list[tuple[int, str, dict[str, Any]]],
+    records: list[dict[str, Any]],
+    read_packet: dict[str, Any] | None,
+    reader: Reader | None = None,
+) -> list[tuple[int, str, dict[str, Any]]]:
+    """Ask the model once more only when several candidates scored the same.
+
+    A tie is not evidence of equality: the second pass gets each tied slice's
+    own statement and its source window, so the model can tell an escaped or
+    bound write apart from one that concatenates the request value.
+    """
+
+    if model is None:
+        return kept
+    by_id = {str(record.get("id") or ""): record for record in records}
+    groups: dict[int, list[tuple[int, str, dict[str, Any]]]] = {}
+    for item in kept:
+        groups.setdefault(item[0], []).append(item)
+    refined: list[tuple[int, str, dict[str, Any]]] = []
+    for score, items in groups.items():
+        if len(items) < 2:
+            refined.extend(items)
+            continue
+        lines: list[dict[str, Any]] = []
+        for _score, slice_id, value in items:
+            record = by_id.get(slice_id) or {}
+            raw = record.get("raw") or {}
+            lines.append(
+                {
+                    "candidate_id": slice_id,
+                    "read": read_packet or {},
+                    "candidate": record.get("candidate_write") or {},
+                    "source_window": _slice_source_window(reader, raw),
+                    "first_score": score,
+                    "first_reason": str(value.get("reason") or ""),
+                }
+            )
+        judged = await judge_records(
+            model,
+            [
+                {"id": str(line["candidate_id"]), "prompt": line}
+                for line in lines
+            ],
+            prompt=PAIRING_TIE_PROMPT,
+            cache=None,
+        )
+        for _score, slice_id, value in items:
+            new = judged.get(slice_id)
+            if new is None or new.get("decision") != "keep":
+                refined.append((_score, slice_id, value))
+                continue
+            new_score = int(new.get("score") or _score)
+            reason = str(value.get("reason") or "")
+            extra = str(new.get("reason") or "")
+            refined.append(
+                (
+                    new_score,
+                    slice_id,
+                    {
+                        **value,
+                        "reason": (reason + " | tie-break: " + extra).strip(" |"),
+                    },
+                )
+            )
+    refined.sort(key=lambda item: -item[0])
+    return refined
+
+
 async def build_llm_queue(
     store: Any,
     run_id: str,
@@ -1040,6 +1114,7 @@ async def build_llm_queue(
                     "candidate_write": _candidate_packet(raw, slice_id, reader),
                     "depth": depth,
                 },
+                "raw": raw,
                 "_key": key,
             }
         )
@@ -1059,6 +1134,7 @@ async def build_llm_queue(
             continue
         kept.append((score, slice_id, value))
     kept.sort(key=lambda item: -item[0])
+    kept = await _refine_ties(model, kept, records, read_packet, reader)
 
     queue: list[dict[str, Any]] = []
     for score, slice_id, value in kept[: cfg.queue_cap]:
