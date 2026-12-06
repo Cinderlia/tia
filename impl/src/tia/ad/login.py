@@ -116,6 +116,13 @@ def login(
             def _merge(source: Any) -> None:
                 if source is None:
                     return
+                jar_obj = getattr(source, "jar", None)
+                if jar_obj is not None:
+                    # A cookie jar may hold the same name under several paths;
+                    # iterating it as a mapping would raise CookieConflict.
+                    for morsel in jar_obj:
+                        jar[morsel.name] = morsel.value
+                    return
                 for cookie_name, cookie_value in dict(source).items():
                     jar[cookie_name] = cookie_value
 

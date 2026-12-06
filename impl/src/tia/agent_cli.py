@@ -64,6 +64,11 @@ def _parser() -> argparse.ArgumentParser:
 
     trigger = sub.add_parser("trigger", help="Execute P0–P6 trigger forensics on the slice")
     _add_common(trigger, base_url_required=True)
+    trigger.add_argument(
+        "--result-out",
+        default=None,
+        help="Write the proof (slice, verdict, notes) to this JSON file for 'pipeline --trigger-result'",
+    )
 
     inject = sub.add_parser("inject", help="Execute I0–I7 injection forensics on the slice")
     _add_common(inject, base_url_required=True)
@@ -257,6 +262,11 @@ def _parser() -> argparse.ArgumentParser:
         help="Take the scored slices and pending injection items already in the store",
     )
     pipeline.add_argument("--json", action="store_true")
+    pipeline.add_argument(
+        "--trigger-result",
+        default=None,
+        help="Skip trigger: replay a proof JSON written by 'trigger --result-out' into pairing/inject",
+    )
 
     db_restore = sub.add_parser(
         "db-restore",
@@ -335,6 +345,22 @@ def _load_slices(path: str, family: str | None = None) -> list[dict[str, Any]]:
     raise SystemExit("Slice file must be an object or array")
 
 
+def _load_write_slices(path: str) -> list[dict[str, Any]]:
+    """Load write slices from one path or a comma-separated list of paths.
+
+    A replay run often takes hand-written slices that live in separate chain
+    directories; a live run still uses the NAVI chain tree.
+    """
+
+    slices: list[dict[str, Any]] = []
+    for part in (item.strip() for item in str(path).split(",")):
+        if part:
+            slices.extend(_load_slices(part, family="write"))
+    if not slices:
+        raise SystemExit(f"no write slices in {path}")
+    return slices
+
+
 def _print_stages(stages: list[Any]) -> None:
     for stage in stages:
         mark = "ok" if stage.ok else "!!"
@@ -373,6 +399,25 @@ def _run_trigger(args: argparse.Namespace) -> int:
     except ToolCallError as exc:
         return _fail(exc)
     _print_stages(result.stages)
+    if getattr(args, "result_out", None):
+        payload = {
+            "run_id": f"trigger-{result.case_id}",
+            "base_url": args.base_url,
+            "payload_base": args.payload,
+            "results": [
+                {
+                    "slice": slice_doc,
+                    "slice_id": str(args.slice),
+                    "case_id": result.case_id,
+                    "verdict": result.verdict,
+                    "residue": result.residue,
+                    "notes": result.notes,
+                }
+            ],
+        }
+        Path(args.result_out).expanduser().write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
     summary = {
         "ok": True,
         "agent": "trigger",
@@ -645,7 +690,7 @@ def _run_pipeline(args: argparse.Namespace) -> int:
 
     if args.mode == "direct" and not args.direct_slices:
         raise SystemExit("--mode direct needs --direct-slices")
-    if args.mode != "direct" and not args.slices:
+    if args.mode != "direct" and not args.slices and not args.trigger_result:
         raise SystemExit(f"--mode {args.mode} needs --slices (second-order trigger slices)")
     if args.mode != "direct" and not args.write_slices:
         raise SystemExit(f"--mode {args.mode} needs --write-slices (injection slices)")
@@ -658,6 +703,41 @@ def _run_pipeline(args: argparse.Namespace) -> int:
     write_slices = _load_slices(args.write_slices, family="write") if args.write_slices else []
     direct_slices = _load_slices(args.direct_slices, family="direct") if args.direct_slices else []
     run_id = args.run_id or f"pipe-{int(time.time())}"
+
+    if args.trigger_result:
+        from tia.dom.chain import load_saved, run_saved_trigger
+        from tia.dom.pipeline import _reader
+
+        saved = load_saved(args.trigger_result)
+        write_slices = _load_write_slices(args.write_slices)
+        run_id = args.run_id or f"chain-{int(time.time())}"
+        chain_result = asyncio.run(
+            run_saved_trigger(
+                store,
+                saved,
+                write_slices,
+                run_id=run_id,
+                base_url=args.base_url,
+                payload_base=args.payload,
+                budget=args.budget,
+                queue_cap=args.cap,
+                inject_workers=args.inject_workers,
+                timeout_sec=args.timeout,
+                reader=_reader(),
+            )
+        )
+        chain_summary = {
+            "ok": True,
+            "agent": "chain",
+            "run_id": run_id,
+            "stop_reason": chain_result["stop_reason"],
+            "queue_items": chain_result["queue_items"],
+            "outcomes": [item.model_dump() for item in chain_result["outcomes"]],
+        }
+        print(json.dumps(chain_summary, ensure_ascii=False, indent=2))
+        for item in chain_result["outcomes"]:
+            print(f"[chain] [{item.slice_id}] {item.verdict}", file=sys.stderr)
+        return 0
 
     if args.flow_queue:
         from tia.dom.flow_main import SiteProducer, run_flow_queue

@@ -10,7 +10,9 @@ request, and (when a write point is known) arming its probe around the request.
 from __future__ import annotations
 
 import contextlib
+import os
 import re
+import sys
 from dataclasses import dataclass, field
 from html import unescape
 from typing import Any
@@ -22,6 +24,14 @@ from tia.cap.trace import TraceProbe
 from tia.inf.runtime import get_runtime
 from tia.orch.kernel import Kernel, ToolCallError
 from tia.schemas.envelope import ToolError
+
+
+def _debug(message: str) -> None:
+    """Write send diagnostics to stderr when TIA_DEBUG is set."""
+
+    if os.environ.get("TIA_DEBUG"):
+        print(f"[send] {message}", file=sys.stderr, flush=True)
+
 
 TOKEN_NAMES = frozenset(
     {
@@ -281,6 +291,7 @@ async def send_request(
         probe = TraceProbe(case_id=case_id, targets=list(trace_targets))
         await probe.arm()
     probe_id = ""
+    armed = False
     if arm_probe and target:
         try:
             armed_reply = await kernel.call(
@@ -293,8 +304,10 @@ async def send_request(
             )
             probe_id = str(armed_reply.get("probe_id") or "")
             armed = True
+            _debug(f"armed probe={probe_id} target={target}")
         except (ToolCallError, ToolError) as exc:
             evidence["error"] = f"probe_arm: {getattr(exc, 'message', exc)}"
+            _debug(f"probe_arm failed: {evidence['error']}")
     try:
         try:
             if armed:
@@ -323,8 +336,13 @@ async def send_request(
                 f"{getattr(exc, 'code', exc)}: {getattr(exc, 'message', exc)}"
             )
             evidence["feedback"] = evidence["error"]
+            _debug(f"request failed: {evidence['error']}")
             return evidence
         evidence["response"] = response or {}
+        _debug(
+            f"response status={evidence['response'].get('status')} "
+            f"queries={len((run or {}).get('queries') or []) if armed else 0}"
+        )
         if armed:
             evidence["queries"] = (run or {}).get("queries") or []
             evidence["executed"] = bool(evidence["queries"])
