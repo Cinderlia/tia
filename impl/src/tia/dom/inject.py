@@ -4226,12 +4226,48 @@ async def run_inject(
         _ACTIVE_CLEANUP.reset(token)
 
 
+def _failure_record(result: InjectResult) -> dict[str, Any] | None:
+    """Say where a negative verdict was produced and on what evidence.
+
+    Two different things look alike in a report: the attempt that was sent and
+    simply did not reach the sink, and the inputs that made the attempt
+    impossible (no entry template, no account, no write target).  The first is
+    a result, the second is a configuration problem, and the fix differs.
+    """
+    verdict = str(result.verdict)
+    if verdict in {"EXECUTABLE", "EXECUTED", ""}:
+        return None
+    stages = list(result.stages)
+    failed = next((item for item in reversed(stages) if not item.ok), None)
+    stage = failed.stage if failed is not None else (stages[-1].stage if stages else "")
+    note = failed.note if failed is not None else ""
+    notes = result.notes
+    request = notes.get("request") if isinstance(notes.get("request"), dict) else {}
+    request_sent = bool(
+        request.get("action")
+        or notes.get("request_template")
+        or notes.get("payload_write_sql")
+        or notes.get("tag_in_page")
+    )
+    kind = "attempt" if request_sent else "configuration"
+    return {
+        "stage": stage or "unknown",
+        "kind": kind,
+        "verdict": verdict,
+        "reason": str(notes.get("explanation") or note or ""),
+        "request_sent": request_sent,
+    }
+
+
 async def _finish(kernel: Kernel, result: InjectResult, cleanup: bool = True) -> InjectResult:
     give_up = result.notes.get("inject_give_up")
     if isinstance(give_up, dict) and give_up and str(result.verdict) != "EXECUTABLE":
         result.verdict = "INFEASIBLE"
         result.notes["abandoned"] = give_up
         result.notes.setdefault("explanation", f"abandoned at {give_up.get('stage')}: {give_up.get('why')}")
+    failure = _failure_record(result)
+    if failure is not None:
+        result.notes["failure"] = failure
     state = _ACTIVE_CLEANUP.get()
     if cleanup and state and state.get("pending") and state.get("kernel") is kernel:
         result.residue = await _cleanup_tagged_rows(kernel, state)

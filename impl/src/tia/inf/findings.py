@@ -546,6 +546,32 @@ def _constraint_section(notes: dict[str, Any], kind: str) -> list[str]:
     return lines
 
 
+def _failure_section(notes: dict[str, Any]) -> list[str]:
+    """Where the attempt stopped, and whether it was the attempt or the setup."""
+
+    failure = notes.get("failure")
+    if not isinstance(failure, dict) or not failure:
+        return []
+    kind = str(failure.get("kind") or "")
+    label = (
+        "configuration problem (no attempt could be formed)"
+        if kind == "configuration"
+        else "attempt failed (the request was sent and did not reach the sink)"
+    )
+    lines = [
+        "",
+        "## Failure",
+        "",
+        f"- Where: {failure.get('stage') or 'unknown'}",
+        f"- Kind: {label}",
+        f"- Verdict: `{failure.get('verdict') or ''}`",
+    ]
+    reason = str(failure.get("reason") or "").strip()
+    if reason:
+        lines.append(f"- Reason: {reason}")
+    return lines
+
+
 def _state_section(notes: dict[str, Any]) -> list[str]:
     """Rows and values the write path needed before it accepted the payload."""
     plan = notes.get("state_plan")
@@ -892,6 +918,7 @@ def write_finding(
             "This value was written to the database directly (no HTTP request was confirmed to store it).",
         ]
     lines += _reproduction_section(notes, kind)
+    lines += _failure_section(notes)
     lines += _constraint_section(notes, kind)
     lines += _state_section(notes)
     lines += _verify_section(notes, kind)
