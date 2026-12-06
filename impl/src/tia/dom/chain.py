@@ -98,6 +98,7 @@ async def run_saved_trigger(
                 [proven] if proven is not None else [],
                 model=scorer,
                 notes=notes,
+                reader=reader,
                 config=LlmPairingConfig(queue_cap=queue_cap),
             )
         else:

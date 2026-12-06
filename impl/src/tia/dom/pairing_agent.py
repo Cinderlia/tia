@@ -841,9 +841,49 @@ def _declared_sql(raw: dict[str, Any]) -> list[dict[str, str]]:
     return lines[:8]
 
 
-def _candidate_packet(raw: dict[str, Any], slice_id: str = "") -> dict[str, Any]:
+def _sink_location(raw: dict[str, Any]) -> tuple[str, int]:
+    """The file and line of the slice sink, from the role tag or the sink text."""
+    for node in raw.get("nodes") or []:
+        if not isinstance(node, dict) or str(node.get("role") or "") != "sink":
+            continue
+        at = str(node.get("at") or "")
+        if ":" in at:
+            path, _, number = at.rpartition(":")
+            try:
+                return path, int(number)
+            except ValueError:
+                continue
+    head = str(raw.get("sink") or raw.get("sinkFile") or "").strip().split("  ")[0]
+    if ":" in head:
+        path, _, number = head.rpartition(":")
+        try:
+            return path, int(number)
+        except ValueError:
+            return "", 0
+    return "", 0
+
+
+def _slice_source_window(
+    reader: Reader | None, raw: dict[str, Any], *, above: int = 10, below: int = 5
+) -> str:
+    """The source around the sink, for a slice that declares no SQL."""
+    if reader is None:
+        return ""
+    path, line = _sink_location(raw)
+    if not path or line <= 0:
+        return ""
+    try:
+        rows = reader(path, max(1, line - above), line + below)
+    except Exception:  # noqa: BLE001 - a missing window only leaves the packet smaller
+        return ""
+    return "\n".join(f"{number}: {text}" for number, text in rows)[:2000]
+
+
+def _candidate_packet(
+    raw: dict[str, Any], slice_id: str = "", reader: Reader | None = None
+) -> dict[str, Any]:
     """The evidence one candidate write slice shows the model."""
-    return {
+    packet: dict[str, Any] = {
         "slice_id": slice_id or str(raw.get("id") or ""),
         "chain": str(raw.get("chain") or ""),
         "kind": str(raw.get("kind") or ""),
@@ -851,6 +891,11 @@ def _candidate_packet(raw: dict[str, Any], slice_id: str = "") -> dict[str, Any]
         "params": list(raw.get("params") or [])[:8],
         "sql_lines": _declared_sql(raw),
     }
+    if not packet["sql_lines"]:
+        window = _slice_source_window(reader, raw)
+        if window:
+            packet["source_window"] = window
+    return packet
 
 
 def _read_packet(raw: dict[str, Any], notes: dict[str, Any] | None) -> dict[str, Any]:
@@ -943,6 +988,7 @@ async def build_llm_queue(
     model: Any,
     notes: dict[str, Any] | None = None,
     read_packet: dict[str, Any] | None = None,
+    reader: Reader | None = None,
     config: LlmPairingConfig | None = None,
     cache: PairCache | None = None,
     depth: int = 0,
@@ -991,7 +1037,7 @@ async def build_llm_queue(
                 "id": slice_id,
                 "prompt": {
                     "proven_read": packet,
-                    "candidate_write": _candidate_packet(raw, slice_id),
+                    "candidate_write": _candidate_packet(raw, slice_id, reader),
                     "depth": depth,
                 },
                 "_key": key,
@@ -1059,6 +1105,7 @@ async def build_llm_queue(
                 [{"id": slice_id, "slice": raw}],
                 model=model,
                 read_packet=_db_read_packet(raw),
+                reader=reader,
                 config=cfg,
                 cache=cache,
                 depth=depth + 1,

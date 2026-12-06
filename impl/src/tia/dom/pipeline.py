@@ -581,6 +581,7 @@ async def _run_second_order_round(
             [proven] if proven is not None else [],
             model=scorer,
             notes=trigger.notes,
+            reader=reader,
             config=LlmPairingConfig(queue_cap=queue_cap),
         )
     else:
