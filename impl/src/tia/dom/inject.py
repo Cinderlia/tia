@@ -68,6 +68,7 @@ from tia.cap.trace import trace_targets as build_trace_targets
 from tia.dom.hops import bind_step_ids, build_hops
 from tia.dom.trigger import StageRecord
 from tia.inf.accounts import public_catalog
+from tia.inf.navi import sql_text_points
 from tia.inf.reports import write_case_report
 from tia.inf.runtime import get_runtime
 from tia.inf.settings import attempt_limit
@@ -1060,6 +1061,15 @@ async def _stage_i2_entry(
     observed = candidate_lines(load_map(), file=sink_file, line=sink_line)
     if observed:
         context_parts.append(observed)
+    statements = sql_text_points(raw_slice)
+    if statements:
+        context_parts.append(
+            "slice sql statements (declared):"
+            + chr(10)
+            + chr(10).join(
+                f"{item['file']}:{item['line']}  {item['code']}" for item in statements
+            )[:3000]
+        )
     if verify_url:
         context_parts.append(f"page that links to the write handler: {verify_url}")
     if accounts:

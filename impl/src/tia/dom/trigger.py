@@ -41,7 +41,7 @@ from tia.cap.tags import TAG_CHARS, TAG_SLOT, attach_tag, roll_tag
 from tia.cap.trace import trace_targets as build_trace_targets
 from tia.dom.state_probe import StateProbeRequest, constant_review, run_state_probe
 from tia.inf.accounts import load_accounts, public_catalog
-from tia.inf.navi import read_points, sink_point
+from tia.inf.navi import read_points, sink_point, sql_text_points
 from tia.inf.reports import write_case_report
 from tia.inf.runtime import get_runtime
 from tia.inf.settings import attempt_limit
@@ -998,6 +998,15 @@ async def _stage_p4_craft(
         f"returned rows: {json.dumps(rows, ensure_ascii=False, default=str)[:2000]}",
         f"read proven: {bool(reads)}",
     ]
+    statements = sql_text_points(state.slice_doc)
+    if statements:
+        context_parts.append(
+            "slice sql statements (declared):"
+            + chr(10)
+            + chr(10).join(
+                f"{item['file']}:{item['line']}  {item['code']}" for item in statements
+            )[:3000]
+        )
     markup = str((notes.get("best") or {}).get("chain_html") or "")
     if not markup:
         snapshots = list(notes.get("read_snapshots") or [])

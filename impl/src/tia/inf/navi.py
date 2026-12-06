@@ -305,6 +305,16 @@ def source_points(slice_doc: dict[str, Any]) -> list[dict[str, Any]]:
     return _role_points(slice_doc, "source")
 
 
+def sql_text_points(slice_doc: dict[str, Any]) -> list[dict[str, Any]]:
+    """The hard-coded SQL statement lines, for the prompt only.
+
+    These are static source lines: they explain which statement the slice
+    builds, but they never prove execution and never select a probe point.
+    """
+
+    return _role_points(slice_doc, "sqlText")
+
+
 def load_navi(
     root: Path,
     *,
