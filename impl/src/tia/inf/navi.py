@@ -209,13 +209,11 @@ def load_chain(root: Path, chain: str) -> list[dict[str, Any]]:
         for node in raw.get("nodes") or []:
             if not isinstance(node, dict):
                 continue
-            if "role" not in node:
-                raise NaviContractError(
-                    "a node has no role; this NAVI dump predates the role contract"
-                )
             node_file, node_line, node_code = split_sink_ref(str(node.get("at") or ""))
             if not node_file or node_line <= 0:
                 continue
+            # An older dump omits the key instead of writing null; both mean
+            # "this node carries no role", so read it as None.
             role = node.get("role")
             nodes.append(
                 {
@@ -245,16 +243,19 @@ def load_chain(root: Path, chain: str) -> list[dict[str, Any]]:
     return out
 
 
+def _has_roles(slice_doc: dict[str, Any]) -> bool:
+    return any(
+        isinstance(node, dict) and node.get("role")
+        for node in slice_doc.get("nodes") or []
+    )
+
+
 def _role_points(slice_doc: dict[str, Any], role: str) -> list[dict[str, Any]]:
     points: list[dict[str, Any]] = []
     seen: set[tuple[str, int]] = set()
     for node in slice_doc.get("nodes") or []:
         if not isinstance(node, dict):
             continue
-        if "role" not in node:
-            raise NaviContractError(
-                "a node has no role; this slice predates the role contract"
-            )
         if node.get("role") != role:
             continue
         file = str(node.get("file") or "")
@@ -289,6 +290,10 @@ def read_points(slice_doc: dict[str, Any]) -> list[dict[str, Any]]:
     sources = _role_points(slice_doc, "source")
     if sources:
         return sources
+    if not _has_roles(slice_doc):
+        raise NaviContractError(
+            "slice carries no role tags; no read point can be declared"
+        )
     raise NaviContractError("slice has no read point")
 
 
@@ -297,6 +302,10 @@ def sink_point(slice_doc: dict[str, Any]) -> dict[str, Any]:
 
     points = _role_points(slice_doc, "sink")
     if not points:
+        if not _has_roles(slice_doc):
+            raise NaviContractError(
+                "slice carries no role tags; no sink point can be declared"
+            )
         raise NaviContractError("slice has no sink point")
     return points[0]
 

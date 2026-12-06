@@ -160,24 +160,26 @@ def _target_groups(
 
 
 def _merge_queries(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Merge the queries of every request result, one entry per target.
+    """Merge the queries of every request result.
 
-    A redirect chain can hit the same target more than once; the first capture
-    is the one that describes how the request reached the line.
+    One target line can execute several statements (the same call site runs a
+    different query per WP_Query instance); keep every distinct statement, and
+    only drop exact repeats that a redirect chain captured twice.
     """
 
     merged: list[dict[str, Any]] = []
-    seen: set[int] = set()
+    seen: set[tuple[int, str]] = set()
     for result in results:
         for query in result.get("queries") or []:
             if not isinstance(query, dict):
                 continue
             raw = query.get("target_index")
             key = int(raw) if isinstance(raw, int) else -1
+            mark = (key, str(query.get("sql") or ""))
             if key >= 0:
-                if key in seen:
+                if mark in seen:
                     continue
-                seen.add(key)
+                seen.add(mark)
             merged.append(query)
     return merged
 
