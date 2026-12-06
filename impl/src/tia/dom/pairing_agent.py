@@ -1089,8 +1089,8 @@ async def build_llm_queue(
                             str(item.get("reasons") and item["reasons"][0] or ""),
                         ],
                         "chain": [
-                            _chain_step(pred_raw, payload=True),
-                            _chain_step(raw, payload=False),
+                            _chain_step({**pred_raw, "id": predecessor}, payload=True),
+                            _chain_step({**raw, "id": slice_id}, payload=False),
                         ],
                         "read_identity": identity_of(read_raw, "second"),
                         "write_identity": identity_of(raw, "second"),
