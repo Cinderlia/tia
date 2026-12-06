@@ -18,6 +18,7 @@ from typing import Any
 
 from tia.dom.lanes import publish_pairing, start_workers
 from tia.dom.pairing_agent import PairingConfig, build_pairing_queue
+from tia.inf.navi import split_sink_ref
 from tia.inf.reports import RunReports
 
 
@@ -70,6 +71,11 @@ async def run_saved_trigger(
                 f"the saved trigger is not a clean proof: verdict={verdict} residue={residue}"
             )
         raw = dict(item["slice"])
+        sink_ref = raw.get("sink")
+        if isinstance(sink_ref, str) and sink_ref.strip() and not raw.get("sinkFile"):
+            sink_file, sink_line, _code = split_sink_ref(sink_ref)
+            raw["sinkFile"] = sink_file
+            raw["sinkLine"] = sink_line
         ids = store.seed_slices(run_id, [raw], order_mode="second")
         if not ids:
             raise ValueError("the saved trigger slice could not be stored")
