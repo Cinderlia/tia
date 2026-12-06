@@ -209,14 +209,21 @@ def load_chain(root: Path, chain: str) -> list[dict[str, Any]]:
         for node in raw.get("nodes") or []:
             if not isinstance(node, dict):
                 continue
+            if "role" not in node:
+                raise NaviContractError(
+                    "a node has no role; this NAVI dump predates the role contract"
+                )
             node_file, node_line, node_code = split_sink_ref(str(node.get("at") or ""))
             if not node_file or node_line <= 0:
                 continue
+            role = node.get("role")
             nodes.append(
                 {
+                    "id": str(node.get("id") or ""),
                     "file": node_file,
                     "line": node_line,
                     "code": str(node.get("code") or node_code),
+                    "role": str(role) if role else None,
                 }
             )
         params = [str(item) for item in raw.get("params") or [] if str(item)]
@@ -236,6 +243,66 @@ def load_chain(root: Path, chain: str) -> list[dict[str, Any]]:
         )
         out.append(sink.to_slice())
     return out
+
+
+def _role_points(slice_doc: dict[str, Any], role: str) -> list[dict[str, Any]]:
+    points: list[dict[str, Any]] = []
+    seen: set[tuple[str, int]] = set()
+    for node in slice_doc.get("nodes") or []:
+        if not isinstance(node, dict):
+            continue
+        if "role" not in node:
+            raise NaviContractError(
+                "a node has no role; this slice predates the role contract"
+            )
+        if node.get("role") != role:
+            continue
+        file = str(node.get("file") or "")
+        line = int(node.get("line") or 0)
+        if (not file or line <= 0) and node.get("at"):
+            file, line, _ = split_sink_ref(str(node.get("at")))
+        if not file or line <= 0 or (file, line) in seen:
+            continue
+        seen.add((file, line))
+        points.append(
+            {"file": file, "line": line, "role": role, "code": str(node.get("code") or "")}
+        )
+    return points
+
+
+def read_points(slice_doc: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every declared read point; the caller passes all of them on.
+
+    ``sqlRead`` nodes are the statements that select the rendered data.  In a
+    second-order chain the stored data is read by the ``source`` node (its line
+    is the query that pulls the previous write back); when no ``sqlRead`` node
+    exists there, those ``source`` nodes are the read points.  A ``SqlRead``
+    sink has no such node: the sink *is* the statement.
+    """
+
+    points = _role_points(slice_doc, "sqlRead")
+    if points:
+        return points
+    kind = str(slice_doc.get("kind") or "")
+    if kind == "SqlRead":
+        return [sink_point(slice_doc)]
+    sources = _role_points(slice_doc, "source")
+    if sources:
+        return sources
+    raise NaviContractError("slice has no read point")
+
+
+def sink_point(slice_doc: dict[str, Any]) -> dict[str, Any]:
+    """The declared sink point: the line that executes with the data."""
+
+    points = _role_points(slice_doc, "sink")
+    if not points:
+        raise NaviContractError("slice has no sink point")
+    return points[0]
+
+
+def source_points(slice_doc: dict[str, Any]) -> list[dict[str, Any]]:
+    return _role_points(slice_doc, "source")
 
 
 def load_navi(

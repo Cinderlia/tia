@@ -41,6 +41,7 @@ from tia.cap.tags import TAG_CHARS, TAG_SLOT, attach_tag, roll_tag
 from tia.cap.trace import trace_targets as build_trace_targets
 from tia.dom.state_probe import StateProbeRequest, constant_review, run_state_probe
 from tia.inf.accounts import load_accounts, public_catalog
+from tia.inf.navi import read_points, sink_point
 from tia.inf.reports import write_case_report
 from tia.inf.runtime import get_runtime
 from tia.inf.settings import attempt_limit
@@ -52,6 +53,13 @@ from tia.schemas.plan import ConstraintPlan, ConstraintWrite, PayloadPlan, Step
 from tia.schemas.verdict import TriggerVerdict
 from tia.sinks.base import Observation, trigger_verdict
 from tia.sinks.registry import sink_class_for
+
+
+def _debug(message: str) -> None:
+    """Write trigger diagnostics to stderr when TIA_DEBUG is set."""
+
+    if os.environ.get("TIA_DEBUG"):
+        print(f"[trigger] {message}", file=sys.stderr, flush=True)
 
 #: Exploration budget: enough attempts for complex entry pages, still bounded.
 ENTRY_ATTEMPTS = attempt_limit("entry", 8)
@@ -715,16 +723,19 @@ async def _stage_p1_read_page(state: _TriggerState) -> TriggerResult | None:
         state.read_location = location
         return True, ""
 
-    nodes = [
-        f"{str(node.get('file') or '')}:{int(node.get('line') or 0)}"
-        for node in state.slice_doc.get("nodes") or []
-        if isinstance(node, dict) and node.get("file")
-    ]
+    declared = read_points(state.slice_doc)
+    sink = sink_point(state.slice_doc)
+    _debug(
+        f"[p1] read_points={[(item['file'], item['line']) for item in declared]} "
+        f"sink={(sink['file'], sink['line'])}"
+    )
     context_parts = [
         f"site root: {state.base_url}",
         f"sink rendered at {state.sink_file}:{state.sink_line}",
         f"slice params: {', '.join(state.params) or '(none)'}",
-        f"slice nodes: {', '.join(nodes) or '(none)'}",
+        "slice read points (declared): "
+        + (", ".join(f"{item['file']}:{item['line']}" for item in declared) or "(none)"),
+        f"slice sink point (declared): {sink['file']}:{sink['line']}",
     ]
     flow_hint = str((state.flow or {}).get("read_url") or "")
     observed = candidate_lines(load_map(), file=state.sink_file, line=state.sink_line)
@@ -797,6 +808,9 @@ async def _stage_p1_read_page(state: _TriggerState) -> TriggerResult | None:
             continue
         state.read_url = location.url
         account = location.account or get_runtime().settings.default_account
+        probe_targets = [{"file": item["file"], "line": item["line"]} for item in declared]
+        probe_targets.append({"file": sink["file"], "line": sink["line"]})
+        state.notes["p1_read_points"] = probe_targets
         try:
             sent = await send_request(
                 state.kernel,
@@ -808,9 +822,7 @@ async def _stage_p1_read_page(state: _TriggerState) -> TriggerResult | None:
                 ),
                 case_id=state.case_id,
                 arm_probe=False,
-                trace_targets=build_trace_targets(
-                    state.sink_file, list(state.slice_doc.get("nodes") or [])
-                ),
+                trace_targets=build_trace_targets(state.sink_file, probe_targets),
                 notes=state.notes,
             )
             state.page = sent.get("response") or {}
@@ -831,14 +843,28 @@ async def _stage_p1_read_page(state: _TriggerState) -> TriggerResult | None:
                 trace=state.notes.get("page_trace") or {},
                 account=account,
             )
-            if proven.get("statements"):
+            has_rows = int(proven.get("rows") or 0) > 0
+            second_order = str(state.slice_doc.get("chain") or "") == "xss-second-order"
+            if proven.get("statements") and (has_rows or not second_order):
                 break
-            feedback = (
-                "the read point did not execute on this page: "
-                + str(proven.get("error") or "the probe produced no output")
-            )
+            if proven.get("statements"):
+                feedback = (
+                    "the read statements ran but returned no row; a second-order row "
+                    "must be selected by the read point before the payload can render: "
+                    + " | ".join(str(item) for item in proven.get("statements") or [])
+                )
+            else:
+                feedback = (
+                    "the read point did not execute on this page: "
+                    + str(proven.get("error") or "the probe produced no output")
+                )
         else:
             feedback = f"the page did not load: status {status}"
+        _debug(
+            f"[p1] page={location.url} status={status} "
+            f"points={len(probe_targets)} statements={len(proven.get('statements') or [])} "
+            f"rows={proven.get('rows')} error={proven.get('error')!r}"
+        )
         state.stages.append(StageRecord("P1", False, feedback[:200]))
     else:
         state.stages.append(StageRecord("P1", False, "the read point never executed"))

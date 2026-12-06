@@ -75,7 +75,7 @@ class SqlProbeAdapter:
         self,
         probe_id: str,
         case_id: str,
-        targets: list[tuple[str, int]],
+        targets: list[Any],
         created_at: str = "",
     ) -> Path:
         """Create the probe directory and write its spec.
@@ -89,10 +89,17 @@ class SqlProbeAdapter:
         if len(targets) > MAX_TARGETS:
             raise ProbeConfigError(f"at most {MAX_TARGETS} targets are supported")
         cleaned: list[dict[str, Any]] = []
-        for file_name, line in targets:
+        for item in targets:
+            if isinstance(item, dict):
+                file_name = str(item.get("file") or "")
+                line = int(item.get("line") or 0)
+                extra = {key: value for key, value in item.items() if key not in {"file", "line"}}
+            else:
+                file_name, line = item
+                extra = {}
             if line <= 0:
                 raise ProbeConfigError("line must be a positive integer")
-            cleaned.append({"file": file_name, "line": line})
+            cleaned.append({"file": file_name, "line": line, **extra})
 
         directory = self.probe_dir(probe_id)
         self.base.mkdir(parents=True, exist_ok=True)

@@ -255,7 +255,21 @@ _PROBE_ARM_SCHEMA = {
         "targets": {
             "type": "array",
             "maxItems": 16,
-            "description": "Several (file, line) targets captured in the same request",
+            "description": "Default probe targets; when omitted, the read points and sink point the slice declares are used",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "file": {"type": "string"},
+                    "line": {"type": "integer", "minimum": 1},
+                },
+                "required": ["file", "line"],
+                "additionalProperties": False,
+            },
+        },
+        "extra_targets": {
+            "type": "array",
+            "maxItems": 8,
+            "description": "Lines outside the slice that the agent wants watched in the same request",
             "items": {
                 "type": "object",
                 "properties": {

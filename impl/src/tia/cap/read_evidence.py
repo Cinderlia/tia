@@ -17,12 +17,23 @@ predicate (or its table) is needed.
 from __future__ import annotations
 
 import contextlib
+import os
 import re
+import sys
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
+from tia.inf.navi import read_points
+
 Call = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
+
+
+def _debug(message: str) -> None:
+    """Write read-evidence diagnostics to stderr when TIA_DEBUG is set."""
+
+    if os.environ.get("TIA_DEBUG"):
+        print(f"[read-evidence] {message}", file=sys.stderr, flush=True)
 
 _QUERY_CALL = re.compile(r"(?:query|prepare|execute)\s*\(")
 MAX_FILES = 8
@@ -190,51 +201,10 @@ async def collect_read_sql(
     return result
 
 
-def _node_point(node: Any) -> tuple[str, int]:
-    """A slice node names its location as ``at`` (``file:line``) or as ``file``."""
-
-    if not isinstance(node, dict):
-        return "", 0
-    name = str(node.get("file") or "")
-    line = int(_line_number(node.get("line")))
-    at = str(node.get("at") or "")
-    if at:
-        head, _, tail = at.rpartition(":")
-        if head and tail.isdigit():
-            name = name or head
-            line = line or int(tail)
-        elif not name:
-            name = at
-    return name, line
-
-
 def slice_read_points(slice_doc: dict[str, Any]) -> list[tuple[str, int]]:
-    seen: set[tuple[str, int]] = set()
-    points: list[tuple[str, int]] = []
-    for node in slice_doc.get("nodes") or []:
-        name, line = _node_point(node)
-        if name and line and (name, line) not in seen:
-            seen.add((name, line))
-            points.append((name, line))
-    return points
+    """All declared read points, in contract order, without any filtering."""
 
-
-def _executed_points(
-    points: list[tuple[str, int]], trace: dict[str, Any]
-) -> list[tuple[str, int]]:
-    executed = {
-        (str(entry.get("file") or ""), int(_line_number(entry.get("line"))))
-        for entry in trace.get("entries") or []
-    }
-    if not executed:
-        return points
-    kept: list[tuple[str, int]] = []
-    for name, line in points:
-        for hit_file, hit_line in executed:
-            if hit_line == line and _same_file(hit_file, name):
-                kept.append((name, line))
-                break
-    return kept
+    return [(str(item["file"]), int(item["line"])) for item in read_points(slice_doc)]
 
 
 async def collect_slice_read_sql(
@@ -249,27 +219,25 @@ async def collect_slice_read_sql(
     """Arm the SQL probe on the slice's own read points and keep what the engine ran."""
 
     points = slice_read_points(slice_doc)
-    kept = _executed_points(points, trace or {})
     result: dict[str, Any] = {
         "files": sorted({name for name, _ in points}),
         "points": [{"file": name, "line": line} for name, line in points],
-        "executed_points": [{"file": name, "line": line} for name, line in kept],
         "trace_id": str((trace or {}).get("trace_id") or ""),
         "probes": [],
         "queries": [],
         "statements": [],
+        "rows": 0,
         "error": "",
     }
-    if not kept:
-        result["error"] = (
-            "the slice's read points did not execute on this page" if points else "the slice has no read points"
-        )
+    if not points:
+        result["error"] = "the slice has no read points"
         return result
+    _debug(f"arm read points={points}")
     armed = await call(
         "probe_arm",
         {
             "case_id": case_id,
-            "targets": [{"file": name, "line": line} for name, line in kept[:16]],
+            "targets": [{"file": name, "line": line} for name, line in points],
         },
     )
     probe_id = str(armed.get("probe_id") or "")
@@ -288,7 +256,7 @@ async def collect_slice_read_sql(
     finally:
         with contextlib.suppress(Exception):
             await call("probe_disarm", {"case_id": case_id, "probe_id": probe_id})
-    queries = [
+    queries: list[dict[str, Any]] = [
         {
             "sql": str(query.get("sql") or "").strip(),
             "rows": list(query.get("rows") or [])[:8],
@@ -302,6 +270,7 @@ async def collect_slice_read_sql(
         {
             "queries": queries,
             "statements": [item["sql"] for item in queries],
+            "rows": sum(len(item["rows"]) for item in queries),
             "probes": [
                 {
                     "file": item["file"],
@@ -309,9 +278,14 @@ async def collect_slice_read_sql(
                     "status": (run.get("http") or {}).get("status"),
                     "queries": [q for q in queries if q["file"] == item["file"]],
                 }
-                for item in result["executed_points"]
+                for item in result["points"]
             ],
+            "hit": bool(run.get("hit")),
         }
     )
     result["arm"] = armed
+    _debug(
+        f"probe={probe_id} hit={run.get('hit')} queries={len(queries)} "
+        f"rows={result['rows']} error={result['error']!r}"
+    )
     return result
