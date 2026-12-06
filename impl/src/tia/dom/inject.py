@@ -60,7 +60,13 @@ from tia.cap.requests import (
     nonces_from,
 )
 from tia.cap.schema import fetch_brief, render_brief
-from tia.cap.send import RequestTemplate, TemplateError, parse_template, send_request
+from tia.cap.send import (
+    RequestTemplate,
+    TemplateError,
+    parse_template,
+    send_request,
+    token_refused,
+)
 from tia.cap.session import looks_like_login, renew_session
 from tia.cap.sql_escape import BOOLEAN_RULES, compare_arms
 from tia.cap.tags import TAG_CHARS, TAG_SLOT, roll_tag
@@ -995,6 +1001,14 @@ async def _stage_i2_entry(
             or (split_url.scheme, split_url.netloc) != (base.scheme, base.netloc)
         ):
             return False, "url must be an absolute http(s) address on the target origin"
+        form_page = str(reply.get("form_page") or "").strip()
+        if form_page:
+            if form_page.startswith("/"):
+                form_page = f"{base.scheme}://{base.netloc}{form_page}"
+            fp = urlsplit(form_page)
+            if (fp.scheme, fp.netloc) != (base.scheme, base.netloc):
+                return False, "form_page must be on the target origin"
+            reply["form_page"] = form_page
         query: dict[str, str] = {}
         post: dict[str, str] = {}
         for name, bucket in (("query", query), ("params", post)):
@@ -1137,8 +1151,16 @@ async def _stage_i2_entry(
                 "browser would make when it is submitted. Example shape: {method: "
                 "POST, url: <absolute page url>, query: {<GET parameter>: <value>}, "
                 "params: {<POST form field>: <value>, <field that carries the "
-                "value>: " + PAYLOAD + "}, account: <label or empty>, why: <source "
-                "evidence>}. A normal submit may guess; a give_up must rest on proof. "
+                "value>: " + PAYLOAD + "}, account: <label or empty>, form_page: <the "
+                "absolute page a browser opens to render that form, or empty when "
+                "the request is made directly>, why: <source evidence>}. On WordPress "
+                "a page registered with add_menu_page, add_submenu_page, "
+                "add_management_page or add_options_page opens at "
+                "/wp-admin/admin.php?page=<menu slug> (or options-general.php?page=<slug> "
+                "for add_options_page); use the menu slug passed as the fourth argument "
+                "to that call verbatim (for add_management_page it is the page id, e.g. "
+                "admin.php?page=<that exact string>), never the option name or a title "
+                "derived from it. A normal submit may guess; a give_up must rest on proof. "
                 "Reachability is decided at execution time: the harness sends the request "
                 "and arms the write point, so do not give up merely because the path "
                 "looks hard to reach in the source."
@@ -1158,6 +1180,7 @@ async def _stage_i2_entry(
             '"query": {"<GET parameter>": "<value>"}, '
             '"params": {"<POST parameter>": "<value>"}, '
             '"account": "<label or empty>", '
+            '"form_page": "<absolute page that renders the form, or empty>", '
             '"why": "<what in the source proves it>"}'
         ),
         validate=_accept_write_page,
@@ -2424,6 +2447,57 @@ async def _retry_with_a_new_value(
     return Delivery(plan=plan, attempts=[attempt], tag=tag), submitted, marked
 
 
+async def _plan_form_page(
+    *,
+    kernel: Kernel,
+    base_url: str,
+    url: str,
+    method: str,
+    sink: str,
+    why: str,
+    text: str,
+    feedback: str = "",
+) -> str:
+    """Ask the model for the page that renders the form behind a refused entry.
+
+    The harness only ever wants the address. Tokens stay local: the page is
+    fetched again and its hidden fields are copied by ``send_request``.
+    """
+
+    model = LlmClient.from_env()
+    if model is None:
+        return ""
+    prompt = (
+        "A submission was refused because it carried no valid nonce or CSRF token.\n"
+        f"The request was {method} {url} and it must reach the write point {sink}.\n"
+        f"The planner said: {why or '(no reason recorded)'}\n"
+        "Name the page a browser opens (GET) to render the form that posts there,"
+        " so the harness can read the token from it. On WordPress a page registered"
+        " with add_menu_page/add_submenu_page/add_management_page/add_options_page"
+        " opens at /wp-admin/admin.php?page=<menu slug> (options-general.php for"
+        " add_options_page). Reply JSON only:"
+        ' {"form_page": "<absolute URL on the same origin, or empty>"}'
+        + (f"\n{feedback}" if feedback else "")
+    )
+    try:
+        reply = await model.complete_json(prompt, text[-6000:])
+    except Exception:  # noqa: BLE001 - a missing page must not kill the attempt
+        return ""
+    page = str(reply.get("form_page") or "").strip()
+    if not page:
+        return ""
+    if page.startswith("/"):
+        base = urlsplit(base_url)
+        page = f"{base.scheme}://{base.netloc}{page}"
+    parsed = urlsplit(page)
+    if (parsed.scheme, parsed.netloc) != (
+        urlsplit(base_url).scheme,
+        urlsplit(base_url).netloc,
+    ):
+        return ""
+    return page
+
+
 async def _stage_i5_deliver(
     *,
     kernel: Kernel,
@@ -2470,87 +2544,174 @@ async def _stage_i5_deliver(
 
     template_raw = notes.get("request_template")
     if isinstance(template_raw, dict):
-        try:
-            request_template = parse_template(template_raw, base_url=base_url)
-        except TemplateError as exc:
-            stage("I5", False, str(exc))
+
+        last_parsed: RequestTemplate | None = None
+
+        async def _send_template(data: dict[str, Any]) -> dict[str, Any] | None:
+            nonlocal last_parsed
+            try:
+                parsed = parse_template(data, base_url=base_url)
+            except TemplateError as exc:
+                stage("I5", False, str(exc))
+                return None
+            last_parsed = parsed
+            return await send_request(
+                kernel,
+                parsed,
+                payload=payload,
+                target={"file": sink_file, "line": sink_line},
+                case_id=case_id,
+                notes=notes,
+            )
+
+        def _refused(reply: dict[str, Any]) -> bool:
+            response = reply.get("response") or {}
+            return token_refused(
+                int(response.get("status") or 0), str(response.get("body") or "")
+            )
+
+        sent = await _send_template(template_raw)
+        if sent is None:
             return None, {}, payload, "ENV_ERROR"
-        sent = await send_request(
-            kernel,
-            request_template,
-            payload=payload,
-            target={"file": sink_file, "line": sink_line},
-            case_id=case_id,
-            notes=notes,
-        )
+        if _refused(sent):
+            page = str(template_raw.get("form_page") or "")
+            notes["token_refused"] = {
+                "status": int((sent.get("response") or {}).get("status") or 0),
+                "url": str(sent.get("url") or ""),
+                "form_page": page,
+            }
+            if not page:
+                page = await _plan_form_page(
+                    kernel=kernel,
+                    base_url=base_url,
+                    url=str(sent.get("url") or ""),
+                    method=str(sent.get("method") or "POST"),
+                    sink=f"{sink_file}:{sink_line}",
+                    why=str(template_raw.get("why") or ""),
+                    text=text,
+                )
+                notes["form_page"] = page
+            if page:
+                retry_raw = dict(template_raw)
+                retry_raw["form_page"] = page
+                retry = await _send_template(retry_raw)
+                if retry is not None:
+                    sent = retry
+                    notes["token_retry"] = True
+                    if _refused(sent):
+                        notes["token_still_refused"] = True
+            if _refused(sent):
+                stage("I5", False, "the submission was refused for a missing token")
+                return None, {}, str(sent.get("payload") or payload), "TOKEN_REJECTED"
+        request_template = last_parsed
+        if request_template is None:
+            return None, {}, payload, "ENV_ERROR"
         if sent.get("tokens_added"):
             notes["tokens_refreshed"] = sent["tokens_added"]
-        attempt_tag = str(sent.get("tag") or "")
-        marked = str(sent.get("payload") or "")
-        field = str(sent.get("field") or "")
-        method = str(sent.get("method") or "POST")
-        url = str(sent.get("url") or "")
-        account = str(sent.get("account") or "")
-        tagged_query = dict(sent.get("values_query") or {})
-        tagged_body = dict(sent.get("values_params") or {})
-        if not field:
-            stage("I5", False, "the request template has no payload placeholder")
-            return None, {}, marked, "ENV_ERROR"
-        evidence = sent
-        if tagged_query:
-            url = url + ("&" if "?" in url else "?") + urlencode(tagged_query)
-        request: dict[str, Any] = {"method": method, "url": url}
-        if method == "POST" and tagged_body:
-            request["body"] = urlencode(tagged_body)
-            request["headers"] = {
-                "Content-Type": "application/x-www-form-urlencoded"
-            }
-        if account:
-            request["account_label"] = account
-        evidence = await _run_constraint_action(
-            kernel,
-            case_id=case_id,
-            point={"file": sink_file, "line": sink_line},
-            request=request,
-            notes=notes,
-        )
-        notes.setdefault("attempt_tags", []).append(attempt_tag)
-        response = evidence.get("response") or {}
-        writes = [q for q in (evidence.get("queries") or []) if q.get("write")]
-        if writes:
-            notes["payload_write_sql"] = [
-                {
-                    "sql": q.get("sql"),
-                    "last_insert_id": q.get("last_insert_id"),
-                    "affected_rows": q.get("affected_rows"),
-                    "write": q.get("write"),
+        for _attempt_round in range(3):
+            attempt_tag = str(sent.get("tag") or "")
+            marked = str(sent.get("payload") or "")
+            field = str(sent.get("field") or "")
+            method = str(sent.get("method") or "POST")
+            url = str(sent.get("url") or "")
+            account = str(sent.get("account") or "")
+            tagged_query = dict(sent.get("values_query") or {})
+            tagged_body = dict(sent.get("values_params") or {})
+            if not field:
+                stage("I5", False, "the request template has no payload placeholder")
+                return None, {}, marked, "ENV_ERROR"
+            evidence = sent
+            if tagged_query:
+                url = url + ("&" if "?" in url else "?") + urlencode(tagged_query)
+            request: dict[str, Any] = {"method": method, "url": url}
+            if method == "POST" and tagged_body:
+                request["body"] = urlencode(tagged_body)
+                request["headers"] = {
+                    "Content-Type": "application/x-www-form-urlencoded"
                 }
-                for q in writes
-            ]
-        carried_rows: list[dict[str, Any]] = []
-        for query in evidence.get("queries") or []:
-            write = query.get("write") or {}
-            columns = write.get("columns") or []
-            for row in rows_as_dicts(columns, write.get("rows") or []):
-                values = row.values() if isinstance(row, dict) else row
-                if any(attempt_tag in str(value) for value in values):
-                    carried_rows.append(
-                        {
-                            "sql": query.get("sql"),
-                            "columns": columns,
-                            "row": row,
-                            "last_insert_id": query.get("last_insert_id"),
-                            "affected_rows": query.get("affected_rows"),
-                        }
-                    )
-        notes["i5_write_probe"] = {
-            "target": {"file": sink_file, "line": sink_line},
-            "tag": attempt_tag,
-            "executed": bool(evidence.get("executed")),
-            "error": evidence.get("error") or "",
-            "queries": evidence.get("queries") or [],
-            "tag_rows": carried_rows,
-        }
+            if account:
+                request["account_label"] = account
+            evidence = await _run_constraint_action(
+                kernel,
+                case_id=case_id,
+                point={"file": sink_file, "line": sink_line},
+                request=request,
+                notes=notes,
+            )
+            notes.setdefault("attempt_tags", []).append(attempt_tag)
+            response = evidence.get("response") or {}
+            writes = [q for q in (evidence.get("queries") or []) if q.get("write")]
+            if writes:
+                notes["payload_write_sql"] = [
+                    {
+                        "sql": q.get("sql"),
+                        "last_insert_id": q.get("last_insert_id"),
+                        "affected_rows": q.get("affected_rows"),
+                        "write": q.get("write"),
+                    }
+                    for q in writes
+                ]
+            carried_rows: list[dict[str, Any]] = []
+            for query in evidence.get("queries") or []:
+                write = query.get("write") or {}
+                columns = write.get("columns") or []
+                for row in rows_as_dicts(columns, write.get("rows") or []):
+                    values = row.values() if isinstance(row, dict) else row
+                    if any(attempt_tag in str(value) for value in values):
+                        carried_rows.append(
+                            {
+                                "sql": query.get("sql"),
+                                "columns": columns,
+                                "row": row,
+                                "last_insert_id": query.get("last_insert_id"),
+                                "affected_rows": query.get("affected_rows"),
+                            }
+                        )
+            notes["i5_write_probe"] = {
+                "target": {"file": sink_file, "line": sink_line},
+                "tag": attempt_tag,
+                "executed": bool(evidence.get("executed")),
+                "error": evidence.get("error") or "",
+                "queries": evidence.get("queries") or [],
+                "tag_rows": carried_rows,
+            }
+            if evidence.get("executed"):
+                break
+            if method != "POST":
+                break
+            tried = notes.setdefault("form_pages_tried", [])
+            for seen in sent.get("form_pages") or []:
+                line = (
+                    f"{seen.get('url')} (HTTP {seen.get('status')}, "
+                    f"{seen.get('fields')} hidden fields)"
+                )
+                if line not in tried:
+                    tried.append(line)
+            page = await _plan_form_page(
+                kernel=kernel,
+                base_url=base_url,
+                url=str(sent.get("url") or ""),
+                method=method,
+                sink=f"{sink_file}:{sink_line}",
+                why=str(template_raw.get("why") or ""),
+                text=text,
+                feedback=(
+                    "These pages did not render the form with its hidden fields: "
+                    + "; ".join(tried)
+                    if tried
+                    else ""
+                ),
+            )
+            if not page or any(page in line for line in tried):
+                break
+            notes["form_page"] = page
+            notes["token_retry_on_miss"] = True
+            retry_raw = dict(template_raw)
+            retry_raw["form_page"] = page
+            retried = await _send_template(retry_raw)
+            if retried is None:
+                break
+            sent = retried
         plan = PlannedRequest(
             url=url,
             method=method,

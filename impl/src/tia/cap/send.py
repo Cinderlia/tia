@@ -65,6 +65,7 @@ class RequestTemplate:
     params: dict[str, str] = field(default_factory=dict)
     account: str = ""
     why: str = ""
+    form_page: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -74,11 +75,13 @@ class RequestTemplate:
             "params": dict(self.params),
             "account": self.account,
             "why": self.why,
+            "form_page": self.form_page,
         }
 
 
 def is_token(name: str) -> bool:
-    return name.strip().lower().replace("-", "_") in TOKEN_NAMES
+    normalized = name.strip().lower().replace("-", "_")
+    return normalized in TOKEN_NAMES or "nonce" in normalized
 
 
 def _origin(url: str) -> tuple[str, str]:
@@ -135,6 +138,13 @@ def parse_template(
         )
     if marks > 1:
         raise TemplateError("only one value may carry the payload placeholder")
+    form_page = str(reply.get("form_page") or "").strip()
+    if form_page:
+        if form_page.startswith("/"):
+            base = urlsplit(base_url)
+            form_page = f"{base.scheme}://{base.netloc}{form_page}"
+        if _origin(form_page)[1] != _origin(url)[1]:
+            raise TemplateError("form_page must stay on the target origin")
     return RequestTemplate(
         method=method,
         url=url,
@@ -142,6 +152,7 @@ def parse_template(
         params=params,
         account=str(reply.get("account") or ""),
         why=str(reply.get("why") or ""),
+        form_page=form_page,
     )
 
 
@@ -182,11 +193,97 @@ async def page_tokens(
     return found
 
 
+TOKEN_REFUSAL_MARKERS = (
+    "are you sure you want to do this",
+    "link you followed has expired",
+    "invalid nonce",
+    "nonce verification failed",
+    "csrf token",
+    "token mismatch",
+    "security check failed",
+)
+
+
+def token_refused(status: int, body: str) -> bool:
+    """The submission was rejected before it ran: a missing or stale token."""
+    if status in (400, 403, 419, 422):
+        text = body.lower()
+        return any(marker in text for marker in TOKEN_REFUSAL_MARKERS) or (
+            status in (403, 419) and "nonce" in text
+        )
+    text = body.lower()
+    return any(marker in text for marker in TOKEN_REFUSAL_MARKERS)
+
+
 def _combined(url: str, query: dict[str, str]) -> str:
     if not query:
         return url
     encoded = urlencode(query)
     return url + ("&" if "?" in url else "?") + encoded
+
+
+async def fetch_page(
+    kernel: Kernel,
+    *,
+    url: str,
+    account: str = "",
+) -> tuple[int, str]:
+    """GET a page for its hidden inputs; return (status, body)."""
+
+    arguments: dict[str, Any] = {"url": url, "method": "GET"}
+    if account:
+        arguments["account_label"] = account
+    try:
+        page = await kernel.call("http_request", arguments)
+    except (ToolCallError, ToolError):
+        return 0, ""
+    data = page if isinstance(page, dict) else {}
+    return int(data.get("status") or 0), str(data.get("body") or "")
+
+
+def _input_attrs(tag: str) -> dict[str, str]:
+    """Attributes of one tag, parsed without assuming a quote style."""
+
+    attrs: dict[str, str] = {}
+    quote = chr(34) + r"[^" + chr(34) + r"]*" + chr(34) + r"|" + chr(39) + r"[^" + chr(39) + r"]*" + chr(39)
+    pattern = re.compile(r"([A-Za-z0-9_:-]+)\s*=\s*(" + quote + r")")
+    for name, raw in pattern.findall(tag):
+        value = raw[1:-1]
+        attrs.setdefault(unescape(name.lower()), unescape(value))
+    return attrs
+
+
+def hidden_fields(
+    body: str,
+    *,
+    limit: int = 20,
+    match: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Hidden inputs of the form that posts the request, or of the first form."""
+
+    forms = re.findall(r"<form\b.*?</form>", body, re.I | re.S)
+    wanted = match or {}
+    fallback: dict[str, str] = {}
+    for form in forms or [body]:
+        fields: dict[str, str] = {}
+        for tag in re.findall(r"<input\b[^>]*>", form, re.I):
+            attrs = _input_attrs(tag)
+            name = attrs.get("name") or ""
+            if not name or "value" not in attrs:
+                continue
+            if "hidden" not in tag.lower() and not is_token(name):
+                continue
+            fields.setdefault(name, attrs["value"])
+            if len(fields) >= limit:
+                break
+        if not fields:
+            continue
+        if not fallback:
+            fallback = fields
+        if wanted and any(fields.get(key) != value for key, value in wanted.items()):
+            continue
+        return fields
+    return fallback
 
 
 async def send_request(
@@ -210,7 +307,10 @@ async def send_request(
     tokens_added: list[str] = []
     if fill_tokens:
         tokens = await page_tokens(
-            kernel, url=template.url, account=template.account, params=plain_query
+            kernel,
+            url=template.form_page or template.url,
+            account=template.account,
+            params=plain_query if not template.form_page else None,
         )
         for name, token in tokens.items():
             if name in query or name in params:
@@ -220,6 +320,37 @@ async def send_request(
             else:
                 params[name] = token
             tokens_added.append(name)
+    fields_added: list[str] = []
+    values = {**query, **params}
+    identity: dict[str, str] = {}
+    for key in ("option_page", "action"):
+        value = str(values.get(key) or "")
+        if value and "{{PAYLOAD" not in value:
+            identity = {key: value}
+            break
+    fields: dict[str, str] = {}
+    pages: list[dict[str, Any]] = []
+    candidates = [template.form_page, template.url] if template.form_page else [template.url]
+    for page_url in candidates:
+        status, body = await fetch_page(
+            kernel, url=page_url, account=template.account
+        )
+        found = hidden_fields(body, match=identity or None) if status < 400 else {}
+        pages.append({"url": page_url, "status": status, "fields": len(found)})
+        if found:
+            fields = found
+            break
+    if fields:
+        for name, value in fields.items():
+            if name in query or name in params:
+                continue
+            if "{{PAYLOAD" in value:
+                continue
+            if template.method == "GET":
+                query[name] = value
+            else:
+                params[name] = value
+            fields_added.append(name)
     tag = ""
     marked = ""
     if payload is not None:
@@ -274,6 +405,8 @@ async def send_request(
         "tag": tag,
         "payload": marked,
         "tokens_added": tokens_added,
+        "fields_added": fields_added,
+        "form_pages": pages,
         "response": {},
         "queries": [],
         "executed": False,

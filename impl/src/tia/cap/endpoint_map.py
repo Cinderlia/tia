@@ -106,15 +106,21 @@ def candidate_lines(
     truncated = False
     for item in found:
         params = item.get("params")
-        rows.append(
+        names = list(params or {})
+        preview = ", ".join(names[:8])
+        if len(names) > 8:
+            preview += f", … (+{len(names) - 8})"
+        form_page = str(item.get("form_page") or "")
+        row = (
             f"- {item.get('method') or 'GET'} {item.get('url')} "
-            f"params={json.dumps(params or {}, ensure_ascii=False)} "
+            f"params=[{preview}] "
+            f"form_page={form_page or '-'} "
             f"account={item.get('account') or '-'}"
         )
-        if sum(len(row) + 1 for row in rows) > MAX_HINT_CHARS:
-            rows.pop()
+        if sum(len(existing) + 1 for existing in rows) + len(row) + 1 > MAX_HINT_CHARS:
             truncated = True
             break
+        rows.append(row)
     if len(rows) == 1:
         return ""
     if truncated:
