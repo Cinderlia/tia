@@ -879,7 +879,12 @@ async def _stage_p1_read_page(state: _TriggerState) -> TriggerResult | None:
     statements = [str(item) for item in proven.get("statements") or []]
     if statements:
         reads = [
-            {"sql": str(item.get("sql") or ""), "rows": list(item.get("rows") or [])}
+            {
+                "sql": str(item.get("sql") or ""),
+                "rows": list(item.get("rows") or []),
+                "file": str(item.get("file") or ""),
+                "line": int(item.get("line") or 0),
+            }
             for item in proven.get("queries") or []
             if str(item.get("sql") or "").strip()
         ]

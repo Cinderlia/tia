@@ -12,6 +12,8 @@ import json
 import re
 import uuid
 from dataclasses import dataclass, field
+from datetime import date, datetime
+from decimal import Decimal
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -372,6 +374,23 @@ def _split_sql(script: str) -> list[str]:
     return [part.strip() for part in script.split(";\n") if part.strip()]
 
 
+def _comparable(value: Any) -> Any:
+    """Normalize a stored before-image value to the type the driver returns.
+
+    MySQL hands back ``datetime``/``date``/``Decimal`` objects, while the image
+    was stored as JSON text; comparing the raw values reports residue for rows
+    that were restored perfectly.
+    """
+
+    if isinstance(value, datetime):
+        return value.strftime("%Y-%m-%d %H:%M:%S")
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        return str(value)
+    return value
+
+
 def _residue(adapter: MysqlAdapter, change: dict[str, Any]) -> int:
     """Number of rows still mismatching before_image after rollback."""
     table = str(change["table_name"])
@@ -388,7 +407,11 @@ def _residue(adapter: MysqlAdapter, change: dict[str, Any]) -> int:
     elif change["op"] == "update":
         for row in before:
             found = _select_where(adapter, table, _pk_where(pk, row), 1)
-            if not found or any(found[0].get(k) != v for k, v in row.items() if k in found[0]):
+            if not found or any(
+                _comparable(found[0].get(k)) != _comparable(v)
+                for k, v in row.items()
+                if k in found[0]
+            ):
                 residue += 1
     else:
         for row in before:

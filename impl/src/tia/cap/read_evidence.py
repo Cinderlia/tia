@@ -260,8 +260,8 @@ async def collect_slice_read_sql(
         {
             "sql": str(query.get("sql") or "").strip(),
             "rows": list(query.get("rows") or [])[:8],
-            "file": str(query.get("file") or ""),
-            "line": int(_line_number(query.get("line"))),
+            "file": str(query.get("target_file") or query.get("file") or ""),
+            "line": int(_line_number(query.get("target_line") or query.get("line"))),
         }
         for query in run.get("queries") or []
         if str(query.get("sql") or "").strip()
@@ -276,7 +276,7 @@ async def collect_slice_read_sql(
                     "file": item["file"],
                     "line": item["line"],
                     "status": (run.get("http") or {}).get("status"),
-                    "queries": [q for q in queries if q["file"] == item["file"]],
+                    "queries": [q for q in queries if _same_file(q["file"], item["file"])],
                 }
                 for item in result["points"]
             ],
