@@ -980,6 +980,7 @@ def _chain_step(raw: dict[str, Any], *, payload: bool) -> dict[str, Any]:
         "write_slice_id": str(raw.get("id") or ""),
         "payload": payload,
         "needs": {},
+        "raw": raw,
     }
 
 

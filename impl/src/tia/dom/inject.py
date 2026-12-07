@@ -34,6 +34,7 @@ from tia.cap.db_diff import write_statements
 from tia.cap.delivery import Delivery, DeliveryAttempt
 from tia.cap.domscan import Document, echo_snapshot, parse
 from tia.cap.endpoint_map import candidate_lines, load_map
+from tia.cap.endpoint_map import candidates as candidate_rows
 from tia.cap.entry import entry_field
 from tia.cap.evidence import all_rows, evidence_text, payload_rows, rows_as_dicts
 from tia.cap.extra_constraints import accept_constraints
@@ -1072,9 +1073,25 @@ async def _stage_i2_entry(
         f"slice params: {', '.join(params) or '(none)'}",
         f"slice nodes: {', '.join(nodes) or '(none)'}",
     ]
-    observed = candidate_lines(load_map(), file=sink_file, line=sink_line)
+    observed = candidate_lines(load_map(), file=sink_file, line=sink_line, limit=8)
     if observed:
         context_parts.append(observed)
+    hop_facts = str(notes.get("hop_facts") or "")
+    if hop_facts:
+        context_parts.append("earlier hops already done in this chain:" + chr(10) + hop_facts)
+    form_pages: list[str] = []
+    for item in candidate_rows(load_map(), file=sink_file, line=sink_line, limit=50):
+        seen_page = str(item.get("form_page") or "")
+        if seen_page and seen_page not in form_pages:
+            form_pages.append(seen_page)
+    if form_pages:
+        context_parts.append(
+            "form pages observed rendering the form for these endpoints "
+            "(a browser GETs one of them for its token fields; name it as "
+            "form_page):"
+            + chr(10)
+            + chr(10).join(f"- {page}" for page in form_pages[:12])
+        )
     statements = sql_text_points(raw_slice)
     if statements:
         context_parts.append(
@@ -1158,9 +1175,14 @@ async def _stage_i2_entry(
                 "add_management_page or add_options_page opens at "
                 "/wp-admin/admin.php?page=<menu slug> (or options-general.php?page=<slug> "
                 "for add_options_page); use the menu slug passed as the fourth argument "
-                "to that call verbatim (for add_management_page it is the page id, e.g. "
-                "admin.php?page=<that exact string>), never the option name or a title "
-                "derived from it. A normal submit may guess; a give_up must rest on proof. "
+                "to that call verbatim. The page URL depends on the registration call: "
+                "add_menu_page and add_submenu_page open at admin.php?page=<slug>, "
+                "add_options_page opens at options-general.php?page=<slug>, "
+                "add_management_page opens at tools.php?page=<slug>. The url you name must "
+            "be the request that executes the write (a form's action attribute), not the "
+            "page that renders the form; name that page as form_page. Never the option "
+                "name or a title derived from it. A normal submit may guess; a give_up "
+                "must rest on proof. "
                 "Reachability is decided at execution time: the harness sends the request "
                 "and arms the write point, so do not give up merely because the path "
                 "looks hard to reach in the source."
@@ -2175,6 +2197,121 @@ async def _canary_request(
     }
 
 
+def _hop_facts(summary: list[dict[str, Any]], submitted: dict[str, Any]) -> str:
+    """The facts a later hop needs: where the value went and what the row is."""
+    lines: list[str] = []
+    for item in summary:
+        lines.append(
+            f"- hop {item.get('hop')}: {item.get('file')}:{item.get('line')} ran, "
+            f"last_insert_id={item.get('inserted')}"
+        )
+    write = submitted.get("write") if isinstance(submitted, dict) else None
+    if isinstance(write, dict) and write:
+        lines.append(
+            "- the last hop wrote " + str(write.get("sql") or "")[:800]
+        )
+    return chr(10).join(lines)[:2000]
+
+
+async def _send_hop(
+    *,
+    kernel: Kernel,
+    case_id: str,
+    base_url: str,
+    sink_file: str,
+    sink_line: int,
+    template_raw: dict[str, Any],
+    template: RequestTemplate,
+    payload: str | None,
+    text: str,
+    notes: dict[str, Any],
+    stages: list[StageRecord],
+    hop_index: int,
+) -> dict[str, Any] | None:
+    """Send one hop, then repair the entry once when it did not arrive.
+
+    A write page usually needs its own nonce. The first attempt may carry a
+    stale or guessed one; the page that renders the form is fetched again and
+    the model rebuilds the request from the fields a browser would submit.
+    """
+
+    async def _send(data: dict[str, Any], current: RequestTemplate) -> dict[str, Any] | None:
+        try:
+            parsed = parse_template(data, base_url=base_url)
+        except TemplateError as exc:
+            stages.append(StageRecord(f"I2.hop{hop_index}", False, str(exc)))
+            return None
+        return await send_request(
+            kernel,
+            parsed,
+            payload=payload,
+            target={"file": sink_file, "line": sink_line},
+            case_id=case_id,
+            notes=notes,
+        )
+
+    sent = await send_request(
+        kernel,
+        template,
+        payload=payload,
+        target={"file": sink_file, "line": sink_line},
+        case_id=case_id,
+        notes=notes,
+    )
+    if sent.get("executed"):
+        return sent
+    if str(template.method).upper() != "POST":
+        return sent
+    why = str(template_raw.get("why") or "")
+    seen_form = sent.get("observed_form") or {}
+    if seen_form:
+        rebuilt = await _replan_with_form(
+            kernel=kernel,
+            base_url=base_url,
+            form=seen_form,
+            url=str(sent.get("url") or ""),
+            method=str(sent.get("method") or "POST"),
+            sink=f"{sink_file}:{sink_line}",
+            why=why,
+            text=text,
+        )
+        if rebuilt:
+            notes["form_feedback"] = "observed_form"
+            notes["observed_form"] = seen_form
+            retried = await _send(rebuilt, template)
+            if retried is not None and retried.get("executed"):
+                return retried
+            if retried is not None:
+                sent = retried
+    tried = notes.setdefault("form_pages_tried", [])
+    for seen in sent.get("form_pages") or []:
+        line = f"{seen.get('url')} (HTTP {seen.get('status')}, {seen.get('fields')} hidden fields)"
+        if line not in tried:
+            tried.append(line)
+    page = await _plan_form_page(
+        kernel=kernel,
+        base_url=base_url,
+        url=str(sent.get("url") or template.url),
+        method=str(sent.get("method") or "POST"),
+        sink=f"{sink_file}:{sink_line}",
+        why=why,
+        text=text,
+        feedback=(
+            "These pages did not render the form with its hidden fields: " + "; ".join(tried)
+            if tried
+            else ""
+        ),
+    )
+    if not page or any(page in line for line in tried):
+        return sent
+    notes["form_page"] = page
+    notes["token_retry_on_miss"] = True
+    retry_raw = dict(template_raw)
+    retry_raw["form_page"] = page
+    retried = await _send(retry_raw, template)
+    return retried if retried is not None else sent
+
+
 async def _walk_hops(
     *,
     kernel: Kernel,
@@ -2201,7 +2338,7 @@ async def _walk_hops(
         match = re.search(r":(\d+)", sink)
         line = int(match.group(1)) if match else int(raw.get("sinkLine") or 0)
         if not file_ or not line:
-            stages.append(StageRecord("I2", False, "a hop carries no sink location"))
+            stages.append(StageRecord(f"I2.hop{hop.index}", False, "a hop carries no sink location"))
             return {"failure": "WRITE_NOT_REACHED", "summary": "a hop carries no sink location"}
         try:
             source = await kernel.call(
@@ -2232,16 +2369,16 @@ async def _walk_hops(
             prior=prior_facts(notes),
         )
         if failed:
-            stages.append(StageRecord("I2", False, f"hop {hop.index}: {failed}"))
+            stages.append(StageRecord(f"I2.hop{hop.index}", False, str(failed)))
             return {"failure": failed}
         template_raw = notes.get("request_template")
         if not isinstance(template_raw, dict):
-            stages.append(StageRecord("I2", False, f"hop {hop.index}: no request template"))
+            stages.append(StageRecord(f"I2.hop{hop.index}", False, "no request template"))
             return {"failure": "NO_HTTP_ENTRY"}
         try:
             template = parse_template(template_raw, base_url=base_url)
         except TemplateError as exc:
-            stages.append(StageRecord("I2", False, f"hop {hop.index}: {exc}"))
+            stages.append(StageRecord(f"I2.hop{hop.index}", False, str(exc)))
             return {"failure": "NO_HTTP_ENTRY"}
         query = bind_step_ids(template.query, hop.binds, ids)
         params_bound = bind_step_ids(template.params, hop.binds, ids)
@@ -2253,17 +2390,25 @@ async def _walk_hops(
             account=template.account,
             why=template.why,
         )
-        value = marked if hop.value else None
-        sent = await send_request(
-            kernel,
-            bound,
-            payload=value,
-            target={"file": file_, "line": line},
+        sent = await _send_hop(
+            kernel=kernel,
             case_id=case_id,
+            base_url=base_url,
+            sink_file=file_,
+            sink_line=line,
+            template_raw=template_raw,
+            template=bound,
+            payload=marked if hop.value else None,
+            text=text,
             notes=notes,
+            stages=stages,
+            hop_index=hop.index,
         )
+        if sent is None:
+            stages.append(StageRecord(f"I2.hop{hop.index}", False, "the hop request could not be built"))
+            return {"failure": "NO_HTTP_ENTRY"}
         if not sent.get("executed"):
-            stages.append(StageRecord("I5", False, f"hop {hop.index} never reached its write point"))
+            stages.append(StageRecord(f"I5.hop{hop.index}", False, "never reached its write point"))
             return {"failure": "WRITE_NOT_REACHED"}
         inserted = 0
         for query_doc in sent.get("queries") or []:
@@ -2305,9 +2450,12 @@ async def _walk_hops(
             account=str(sent.get("account") or ""),
         )
         delivery = Delivery(plan=plan, attempts=[attempt], tag=str(sent.get("tag") or ""))
+        stages.append(StageRecord(f"I5.hop{hop.index}", True, "the write point ran"))
         summary.append(
             {"hop": hop.index, "file": file_, "line": line, "inserted": inserted, "final": hop.final}
         )
+        notes["hops"] = list(summary)
+        notes["hop_facts"] = _hop_facts(summary, {"write": (sent.get("queries") or [{}])[0].get("write")})
     notes["hops"] = summary
     return {"delivery": delivery, "payload": marked, "submitted": submitted, "stored": 1, "summary": summary}
 
@@ -2498,6 +2646,55 @@ async def _plan_form_page(
     return page
 
 
+async def _replan_with_form(
+    *,
+    kernel: Kernel,
+    base_url: str,
+    form: dict[str, Any],
+    url: str,
+    method: str,
+    sink: str,
+    why: str,
+    text: str,
+) -> dict[str, Any]:
+    """Rebuild the request from the form a page actually rendered.
+
+    The harness fetched that page for its token; the same response carries the
+    field names the browser would submit. The model decides which field takes
+    the payload, the harness only replaces it.
+    """
+
+    fields = form.get("fields") if isinstance(form, dict) else None
+    if not isinstance(fields, dict) or not fields:
+        return {}
+    model = LlmClient.from_env()
+    if model is None:
+        return {}
+    rows = [
+        f"- {name} = {value}" for name, value in list(fields.items())[:40]
+    ]
+    prompt = (
+        "A request did not reach its write point. The page below rendered the form "
+        "a browser submits to that handler; its field names are the truth.\n"
+        f"The request was {method} {url}; it must reach the write point {sink}.\n"
+        f"The planner said: {why or '(no reason recorded)'}\n"
+        f"The form action is {form.get('action') or url} ({form.get('method') or 'POST'}).\n"
+        "These are its fields (token values are masked; the harness refreshes them):\n"
+        + "\n".join(rows)
+        + "\nRebuild the request the browser would submit, replacing the one value that "
+        "must carry the payload with " + PAYLOAD + ". Keep the field names exactly as "
+        "listed, including array notation such as name[key]. Reply JSON only:"
+        ' {"method": "POST", "url": "<form action>", "query": {}, '
+        '"params": {"<field>": "' + PAYLOAD + '"}, "account": "", '
+        '"why": "<one sentence>", "form_page": "<page that rendered this form>"}'
+    )
+    try:
+        reply = await model.complete_json(prompt, text[-6000:])
+    except Exception:  # noqa: BLE001 - a bad rebuild must not kill the attempt
+        return {}
+    return reply if isinstance(reply, dict) else {}
+
+
 async def _stage_i5_deliver(
     *,
     kernel: Kernel,
@@ -2542,7 +2739,8 @@ async def _stage_i5_deliver(
         data = await kernel.call(tool, arguments, **kwargs)
         return data if isinstance(data, dict) else {}
 
-    template_raw = notes.get("request_template")
+    hops = build_hops(copy_paths=copy_paths, chain_steps=chain_steps)
+    template_raw = notes.get("request_template") if not hops else None
     if isinstance(template_raw, dict):
 
         last_parsed: RequestTemplate | None = None
@@ -2580,6 +2778,26 @@ async def _stage_i5_deliver(
                 "url": str(sent.get("url") or ""),
                 "form_page": page,
             }
+            seen_form = sent.get("observed_form") or {}
+            if seen_form and not notes.get("form_feedback"):
+                form_rebuilt = await _replan_with_form(
+                    kernel=kernel,
+                    base_url=base_url,
+                    form=seen_form,
+                    url=str(sent.get("url") or ""),
+                    method=str(sent.get("method") or "POST"),
+                    sink=f"{sink_file}:{sink_line}",
+                    why=str(template_raw.get("why") or ""),
+                    text=text,
+                )
+                if form_rebuilt:
+                    notes["form_feedback"] = "observed_form"
+                    notes["observed_form"] = seen_form
+                    retry = await _send_template(form_rebuilt)
+                    if retry is not None:
+                        sent = retry
+                        template_raw = form_rebuilt
+                        notes["form_feedback_retry"] = True
             if not page:
                 page = await _plan_form_page(
                     kernel=kernel,
@@ -2679,6 +2897,30 @@ async def _stage_i5_deliver(
                 break
             if method != "POST":
                 break
+            seen_form = sent.get("observed_form") or {}
+            if seen_form and not notes.get("form_feedback"):
+                form_rebuilt = await _replan_with_form(
+                    kernel=kernel,
+                    base_url=base_url,
+                    form=seen_form,
+                    url=str(sent.get("url") or ""),
+                    method=method,
+                    sink=f"{sink_file}:{sink_line}",
+                    why=str(template_raw.get("why") or ""),
+                    text=text,
+                )
+                if form_rebuilt:
+                    notes["form_feedback"] = "observed_form"
+                    notes["observed_form"] = seen_form
+                    note_form = str(form_rebuilt.get("form_page") or "")
+                    if note_form:
+                        form_rebuilt["form_page"] = note_form
+                    retried = await _send_template(form_rebuilt)
+                    if retried is not None:
+                        template_raw = form_rebuilt
+                        sent = retried
+                        notes["form_feedback_retry"] = True
+                        continue
             tried = notes.setdefault("form_pages_tried", [])
             for seen in sent.get("form_pages") or []:
                 line = (
@@ -2780,7 +3022,6 @@ async def _stage_i5_deliver(
         }
         return None, submitted_info, marked, "WRITE_NOT_REACHED"
 
-    hops = build_hops(copy_paths=copy_paths, chain_steps=chain_steps)
     if not hops:
         # I5 only sends the request I2 named, one hop at a time.
         stage("I5", False, "I2 named no request template")

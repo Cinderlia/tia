@@ -16,7 +16,7 @@ import sys
 from dataclasses import dataclass, field
 from html import unescape
 from typing import Any
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
 from tia.cap.placeholders import PAYLOAD, PAYLOAD_JSON, fill, has_placeholder
 from tia.cap.tags import attach_tag, roll_tag
@@ -162,8 +162,10 @@ async def page_tokens(
     url: str,
     account: str = "",
     params: dict[str, Any] | None = None,
-) -> dict[str, str]:
-    """Read the entry page with its GET values and copy the token it publishes."""
+    expected_action: str = "",
+) -> tuple[dict[str, str], dict[str, Any]]:
+    """Read the entry page; return its tokens and the form that posts there."""
+
     arguments: dict[str, Any] = {"url": url, "method": "GET"}
     if params:
         arguments["params"] = dict(params)
@@ -172,9 +174,9 @@ async def page_tokens(
     try:
         page = await kernel.call("http_request", arguments)
     except (ToolCallError, ToolError):
-        return {}
+        return {}, {}
     if int((page or {}).get("status") or 0) >= 400:
-        return {}
+        return {}, {}
     body = str((page or {}).get("body") or "")
     found: dict[str, str] = {}
     for tag in re.findall(r"<input\b[^>]*>", body, re.I):
@@ -190,7 +192,66 @@ async def page_tokens(
         for name, values in parsed.items():
             if values and is_token(name):
                 found.setdefault(name, values[0])
-    return found
+    return found, observed_form(body, page_url=url, expected_action=expected_action)
+
+
+def observed_form(
+    body: str, *, page_url: str, expected_action: str = "", limit: int = 40
+) -> dict[str, Any]:
+    """The form a page renders, with its field names; token values are masked.
+
+    This is the template the browser would submit, not a hint we invent: the
+    caller shows the field names to the model so it can name the real request.
+    """
+
+    forms = re.findall(r"<form\b.*?</form>", body, re.I | re.S)
+    chosen: dict[str, Any] = {}
+    for form in forms or [body]:
+        opening = re.search(r"<form\b[^>]*>", form, re.I)
+        attrs = _input_attrs(opening.group(0)) if opening else {}
+        action = attrs.get("action") or page_url
+        method = (attrs.get("method") or "get").upper()
+        absolute = urljoin(page_url, unescape(action))
+        fields: dict[str, str] = {}
+        tokens: list[str] = []
+        for tag in re.findall(r"<input\b[^>]*>", form, re.I):
+            tag_attrs = _input_attrs(tag)
+            name = tag_attrs.get("name") or ""
+            if not name:
+                continue
+            value = tag_attrs.get("value", "")
+            if is_token(name):
+                tokens.append(name)
+                value = "***"
+            fields.setdefault(name, value)
+            if len(fields) >= limit:
+                break
+        if not fields:
+            continue
+        candidate = {
+            "page": page_url,
+            "action": absolute,
+            "method": method,
+            "fields": fields,
+            "token_fields": tokens,
+        }
+        if not chosen:
+            chosen = candidate
+        if expected_action and _same_page(absolute, expected_action):
+            chosen = candidate
+            break
+        if tokens and not chosen.get("token_fields"):
+            chosen = candidate
+    return chosen
+
+
+def _same_page(left: str, right: str) -> bool:
+    try:
+        a, b = urlsplit(left), urlsplit(right)
+    except ValueError:
+        return False
+    return (a.scheme, a.netloc, a.path) == (b.scheme, b.netloc, b.path)
+
 
 
 TOKEN_REFUSAL_MARKERS = (
@@ -286,6 +347,18 @@ def hidden_fields(
     return fallback
 
 
+def _carries_a_value(value: Any) -> bool:
+    """True when the caller gave a real value, not a placeholder."""
+    text = str(value or "").strip()
+    if not text:
+        return False
+    lowered = text.lower()
+    return not (
+        lowered in {"placeholder", "todo", "nonce", "csrf", "token", "xxx"}
+        or lowered.startswith("<")
+    )
+
+
 async def send_request(
     kernel: Kernel,
     template: RequestTemplate,
@@ -306,14 +379,15 @@ async def send_request(
     }
     tokens_added: list[str] = []
     if fill_tokens:
-        tokens = await page_tokens(
+        tokens, seen_form = await page_tokens(
             kernel,
             url=template.form_page or template.url,
             account=template.account,
             params=plain_query if not template.form_page else None,
+            expected_action=template.url,
         )
         for name, token in tokens.items():
-            if name in query or name in params:
+            if _carries_a_value(query.get(name)) or _carries_a_value(params.get(name)):
                 continue
             if template.method == "GET":
                 query[name] = token
@@ -342,7 +416,7 @@ async def send_request(
             break
     if fields:
         for name, value in fields.items():
-            if name in query or name in params:
+            if _carries_a_value(query.get(name)) or _carries_a_value(params.get(name)):
                 continue
             if "{{PAYLOAD" in value:
                 continue
@@ -407,6 +481,7 @@ async def send_request(
         "tokens_added": tokens_added,
         "fields_added": fields_added,
         "form_pages": pages,
+        "observed_form": seen_form,
         "response": {},
         "queries": [],
         "executed": False,

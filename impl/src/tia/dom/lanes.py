@@ -46,6 +46,21 @@ def publish_pairing(
         "read_values": (notes or {}).get("read_entry_values"),
         "read_notes": notes or {},
     }
+    # A chain step must stay readable until its hop runs. Seeding here keeps
+    # the promise even when the pairing pass seeded under another run.
+    for entry in entries:
+        for step in entry.get("chain") or []:
+            if not isinstance(step, dict):
+                continue
+            step_id = str(step.get("write_slice_id") or "")
+            raw = step.get("raw")
+            if step_id and store.get_slice(step_id) is not None:
+                continue
+            if not isinstance(raw, dict):
+                continue
+            seeded = store.seed_slices(run_id, [raw], order_mode="second")
+            if seeded:
+                step["write_slice_id"] = seeded[0]
     items: list[dict[str, Any]] = []
     for index, entry in enumerate(entries):
         items.append(
