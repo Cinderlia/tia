@@ -663,6 +663,15 @@ async def _stage_i7_cleanup(
     """I7 Cleanup: remove the rows this case generated and report the residue."""
     state["column"] = column
     state["notes"] = notes
+    if not state.get("tags"):
+        # A chain never goes through the single-hop delivery path that fills
+        # this list, so take the tags of the requests the hops actually sent.
+        journal = [
+            str(item.get("tag") or "")
+            for item in notes.get("attempts") or []
+            if isinstance(item, dict) and str(item.get("tag") or "")
+        ]
+        state["tags"] = list(dict.fromkeys(journal))
     if cleanup and state.get("pending"):
         result.residue = await _cleanup_tagged_rows(kernel, state)
         state["pending"] = result.residue != 0
@@ -2009,6 +2018,11 @@ async def _stage_i6_accept(
 
     Returns the inject verdict; the tri-state facts land in notes.
     """
+    # The read page is verified against the tag of the attempt that wrote the
+    # payload, never against a fresh one: a tag lives for exactly one request.
+    attempt_tag = _payload_tag(notes)
+    if attempt_tag:
+        tag = attempt_tag
 
     def stage(name: str, ok: bool, note: str) -> None:
         stages.append(StageRecord(stage=name, ok=ok, note=note))
@@ -3067,14 +3081,35 @@ async def _walk_hops(
                 "failed_hop": hop.index,
                 "summary": "never reached its write point",
             }
-        hop_probe = _hop_write_probe(sent, file_, line, str(sent.get("tag") or tag))
+        sent_tag = str(sent.get("tag") or "")
+        hop_probe = _hop_write_probe(sent, file_, line, sent_tag)
         hop_probe["hop"] = hop.index
         notes.setdefault("hop_probes", []).append(hop_probe)
         # The last hop is the one I6 and I0.5 accept against.
         notes["i5_write_probe"] = hop_probe
-        if hop_probe["tag"]:
-            notes.setdefault("attempt_tags", []).append(hop_probe["tag"])
-            notes["attempt_tag"] = hop_probe["tag"]
+        attempts = notes.setdefault("attempts", [])
+        attempt_no = len(attempts) + 1
+        attempts.append(
+            {
+                "attempt": attempt_no,
+                "hop": hop.index,
+                "tag": sent_tag,
+                "payload": str(sent.get("payload") or ""),
+                "payload_written": bool(hop.value),
+                "request": {"method": sent.get("method"), "url": sent.get("url")},
+                "status": (sent.get("response") or {}).get("status"),
+                "evidence": {
+                    "probe_id": str(sent.get("probe_id") or ""),
+                    "queries": len(sent.get("queries") or []),
+                    "tag_rows": len(hop_probe.get("tag_rows") or []),
+                },
+            }
+        )
+        if hop.value and sent_tag:
+            notes["payload_attempt"] = attempt_no
+        if sent_tag:
+            notes.setdefault("attempt_tags", []).append(sent_tag)
+            notes["attempt_tag"] = sent_tag
         writes = [query for query in (sent.get("queries") or []) if query.get("write")]
         for query in writes:
             write = query.get("write") or {}
@@ -4731,9 +4766,51 @@ async def _stage_i0_5_constraints(
     return constraints, ""
 
 
-def _reuse_payload(payload: str) -> str:
-    """Take the proven payload as it ran; local code only adds the tag slot."""
-    return payload if TAG_SLOT in payload else payload + TAG_SLOT
+def _known_tags(notes: dict[str, Any] | None) -> list[str]:
+    """Tags that earlier runs recorded, so a handed-over payload can be cleaned."""
+    if not isinstance(notes, dict):
+        return []
+    found: list[str] = []
+    for key in ("payload_tag", "attempt_tag"):
+        value = str(notes.get(key) or "")
+        if value:
+            found.append(value)
+    for key in ("attempt_tags", "tags"):
+        for value in notes.get(key) or []:
+            if str(value):
+                found.append(str(value))
+    for item in notes.get("attempts") or []:
+        if isinstance(item, dict) and str(item.get("tag") or ""):
+            found.append(str(item["tag"]))
+    return list(dict.fromkeys(found))
+
+
+def _payload_tag(notes: dict[str, Any]) -> str:
+    """The tag of the request that wrote the payload, looked up in the journal."""
+    number = notes.get("payload_attempt")
+    for item in notes.get("attempts") or []:
+        if not isinstance(item, dict):
+            continue
+        if number is not None and item.get("attempt") != number:
+            continue
+        if str(item.get("tag") or ""):
+            return str(item["tag"])
+    for probe in reversed(notes.get("hop_probes") or []):
+        if isinstance(probe, dict) and str(probe.get("tag") or ""):
+            return str(probe["tag"])
+    probe = notes.get("i5_write_probe")
+    if isinstance(probe, dict) and str(probe.get("tag") or ""):
+        return str(probe["tag"])
+    return ""
+
+
+def _reuse_payload(payload: str, tags: list[str] | None = None) -> str:
+    """Take the proven payload as a template; recorded tags are stripped first."""
+    text = payload
+    for tag in tags or []:
+        if tag:
+            text = text.replace(tag, "")
+    return text if TAG_SLOT in text else text + TAG_SLOT
 
 
 async def _run_inject(
@@ -5004,7 +5081,7 @@ async def _run_inject(
     sink_class = sink_class_for(str(raw_slice.get("kind") or "Xss"))
     constraints: dict[str, Any] = dict(payload_constraints or {})
     if read_payload and not feedback and not shape_hint:
-        payload = _reuse_payload(read_payload)
+        payload = _reuse_payload(read_payload, _known_tags(read_notes))
         stage("I3", True, "reused the payload that already ran in the trigger")
         notes["payload_reused"] = True
     elif not feedback and not shape_hint:
@@ -5120,7 +5197,14 @@ async def _run_inject(
     if delivery is not None and delivery.last is not None and delivery.last.tag:
         tag = delivery.last.tag
         notes["attempt_tag"] = tag
-        state["tags"] = list(notes.get("attempt_tags") or [])
+        journal_tags = [
+            str(item.get("tag") or "")
+            for item in notes.get("attempts") or []
+            if isinstance(item, dict) and str(item.get("tag") or "")
+        ]
+        state["tags"] = list(
+            dict.fromkeys(journal_tags or list(notes.get("attempt_tags") or []))
+        )
         raw = (delivery.last.extra or {}).get("raw") or {}
         carried = [
             {

@@ -84,7 +84,7 @@ def _request(notes: dict[str, Any]) -> tuple[str, str]:
         method = str(entry.get("method") or "post").upper()
         url = str(entry.get("url"))
         field = str(entry.get("field") or entry.get("param") or "")
-        payload = str(notes.get("payload") or "")
+        payload = _payload(notes)
         detail = f"{method} {url}"
         if field:
             detail += f" — field `{field}` = `{payload}`"
@@ -95,7 +95,7 @@ def _request(notes: dict[str, Any]) -> tuple[str, str]:
         method = str(form.get("method") or "post").upper()
         url = str(form["action"])
         field = str(notes.get("param") or notes.get("source_param") or "")
-        payload = str(notes.get("payload") or "")
+        payload = _payload(notes)
         fields = list(form.get("fields") or [])
         detail = f"{method} {url}"
         if field:
@@ -107,7 +107,7 @@ def _request(notes: dict[str, Any]) -> tuple[str, str]:
     if isinstance(template, dict) and template.get("url"):
         method = str(template.get("method") or "POST").upper()
         url = str(template["url"])
-        payload = str(notes.get("payload") or "")
+        payload = _payload(notes)
         bearing = [
             str(name)
             for part in ("query", "params")
@@ -155,13 +155,54 @@ def _request_key(notes: dict[str, Any]) -> str:
 
 def _storage(notes: dict[str, Any]) -> str:
     written = notes.get("payload_write_sql")
+    hop_targets = [
+        item
+        for item in notes.get("hop_write_targets") or []
+        if isinstance(item, dict) and item.get("table")
+    ]
+    payload = _payload(notes)
+    tag = str(notes.get("attempt_tag") or notes.get("payload_tag") or "")
+
+    def _carrier(entry: Any, columns: list[str]) -> str:
+        write = entry.get("write") if isinstance(entry, dict) else None
+        rows = (write or {}).get("rows") or []
+        for index, name in enumerate(columns):
+            for row in rows:
+                if isinstance(row, (list, tuple)) and index < len(row):
+                    value = str(row[index])
+                    if (payload and payload in value) or (tag and tag in value):
+                        return name
+        return ""
+
+    if len(hop_targets) > 1:
+        last_table = str(hop_targets[-1]["table"])
+        last_carrier = ""
+        if isinstance(written, list):
+            for entry in written:
+                write = entry.get("write") if isinstance(entry, dict) else None
+                if isinstance(write, dict) and str(write.get("table")) == last_table:
+                    last_carrier = _carrier(
+                        entry, [str(name) for name in write.get("columns") or []]
+                    )
+        parts: list[str] = []
+        for item in hop_targets:
+            columns = [str(name) for name in item.get("columns") or []]
+            carrier = (
+                last_carrier
+                if item["table"] == last_table and last_carrier
+                else (columns[0] if columns else "")
+            )
+            parts.append(
+                f"`{item['table']}`.`{carrier}`" if carrier else f"`{item['table']}`"
+            )
+        return " → ".join(parts)
     if isinstance(written, list):
         for entry in written:
             write = entry.get("write") if isinstance(entry, dict) else None
             if isinstance(write, dict) and write.get("table"):
                 columns = [str(name) for name in (write.get("columns") or [])]
                 rows = write.get("rows") or []
-                payload = str(notes.get("payload") or "")
+                payload = _payload(notes)
                 carrier = ""
                 for index, name in enumerate(columns):
                     for row in rows:
@@ -264,7 +305,7 @@ def _reproduction_section(notes: dict[str, Any], kind: str) -> list[str]:
     if kind not in {"second_order", "second_order_db_only"}:
         return []
     account = _account(notes)
-    payload = str(notes.get("payload") or "")
+    payload = _payload(notes)
     steps: list[str] = []
 
     read_probe = notes.get("i0_5_read_probe")
@@ -829,8 +870,9 @@ def _verify_section(notes: dict[str, Any], kind: str) -> list[str]:
 
 def _evidence(notes: dict[str, Any]) -> str:
     parts: list[str] = []
-    if notes.get("tag"):
-        parts.append(f"tag `{notes['tag']}`")
+    tag = str(notes.get("attempt_tag") or notes.get("tag") or "")
+    if tag:
+        parts.append(f"tag `{tag}`")
     if notes.get("occurrence_count") is not None:
         parts.append(f"occurrences={notes['occurrence_count']}")
     best = notes.get("best")

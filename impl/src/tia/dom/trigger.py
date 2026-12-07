@@ -38,7 +38,7 @@ from tia.cap.send import RequestTemplate, TemplateError, parse_template, send_re
 from tia.cap.session import renew_session
 from tia.cap.slice_view import slice_view
 from tia.cap.sql_escape import compare_arms
-from tia.cap.tags import TAG_CHARS, TAG_SLOT, attach_tag, roll_tag
+from tia.cap.tags import TAG_CHARS, TAG_SLOT, attach_tag, detach_tag, roll_tag
 from tia.cap.trace import trace_targets as build_trace_targets
 from tia.dom.state_probe import StateProbeRequest, constant_review, run_state_probe
 from tia.inf.accounts import load_accounts, public_catalog
@@ -1865,7 +1865,15 @@ async def _run_trigger(
     notes["payload_candidates"] = [payload for _, payload in payloads]
     if chosen is not None:
         notes["payload_shape"] = chosen["shape"]
-        notes["payload"] = chosen["payload"]
+        # The handoff carries the template, never a tag: the tag belongs to the
+        # attempt that sent it and is rolled again by whoever sends next.
+        chosen_tag = str(chosen.get("tag") or "")
+        notes["payload_tag"] = chosen_tag
+        notes["payload"] = (
+            detach_tag(str(chosen["payload"]), chosen_tag)
+            if chosen_tag
+            else str(chosen["payload"])
+        )
         if entry_request is not None:
             notes["read_entry_values"] = entry_request[1]
 
