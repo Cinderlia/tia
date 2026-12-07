@@ -208,9 +208,31 @@ class LlmClient:
                                 return {}
                             await asyncio.sleep(0.5 * (attempt + 1))
                             continue
+                        if not text.strip():
+                            # The endpoint answered 200 but the visible content
+                            # is empty (thinking mode consumed the budget, or the
+                            # template swallowed the reply). Another style may
+                            # still produce content, so fall through to it.
+                            _LOG.debug(
+                                "llm reply was empty (attempt %s/3, style %s)",
+                                attempt + 1,
+                                style,
+                            )
+                            break
+                        parsed = _parse_object(text)
+                        if not parsed:
+                            # A 200 with text that is not a JSON object is the
+                            # wrong style for this endpoint; try the next one.
+                            _LOG.debug(
+                                "llm reply was not JSON (attempt %s/3, style %s): %r",
+                                attempt + 1,
+                                style,
+                                text[:80],
+                            )
+                            break
                         self._style = styles.index(style)
                         _STYLE_CACHE[key] = style
-                        return _parse_object(text)
+                        return parsed
         except (httpx.HTTPError, ValueError) as exc:  # pragma: no cover - client bootstrap
             _LOG.debug("llm guess skipped: %s", exc)
         return {}

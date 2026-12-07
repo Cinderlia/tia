@@ -74,11 +74,25 @@ def candidates(
         for item in items or []:
             if isinstance(item, dict):
                 ranked.append((distance, str(key), item))
-    ranked.sort(key=lambda row: (row[0], str(row[2].get("url") or ""), str(row[2].get("method") or "")))
-    seen: set[tuple[str, str]] = set()
+    ranked.sort(
+        key=lambda row: (
+            row[0],
+            0
+            if str(row[2].get("form_page") or "")
+            and str(row[2].get("form_page") or "") != str(row[2].get("url") or "")
+            else 1,
+            str(row[2].get("url") or ""),
+            str(row[2].get("method") or ""),
+        )
+    )
+    seen: set[tuple[str, str, str]] = set()
     out: list[dict[str, Any]] = []
     for distance, key, item in ranked:
-        signature = (str(item.get("url") or ""), str(item.get("method") or "GET"))
+        signature = (
+            str(item.get("url") or ""),
+            str(item.get("method") or "GET"),
+            str(item.get("form_page") or ""),
+        )
         if signature in seen:
             continue
         seen.add(signature)

@@ -44,6 +44,23 @@ _INPUT = re.compile(r"<input\b[^>]*>", re.IGNORECASE)
 _ATTR = re.compile(r"""([\w:-]+)\s*=\s*["']([^"']*)["']""")
 
 
+def menu_links(html: str, page_url: str) -> list[str]:
+    """Admin menu links that point at a sub-page (``admin.php?page=…`` and friends)."""
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for href in re.findall(r"""href=["']([^"']+)["']""", html):
+        href = href.replace("&#038;", "&").replace("&amp;", "&")
+        if "page=" not in href and "action=" not in href:
+            continue
+        url = urljoin(page_url, href)
+        if url in seen:
+            continue
+        seen.add(url)
+        out.append(url)
+    return out
+
+
 def form_templates(html: str, page_url: str) -> list[tuple[str, dict[str, str]]]:
     """Every form on the page as (absolute action, fields the browser would send)."""
 
@@ -271,6 +288,36 @@ def main() -> int:
                 forms.setdefault(page_url, {"action": action, "fields": fields})
                 by_action[action].append({"fields": fields, "form_page": page_url})
         print(f"forms harvested from {len(forms)} pages, {len(by_action)} submission actions")
+
+        # Admin-menu pages register their form page at runtime, so the plugin
+        # settings page (admin.php?page=<slug>) is not in noir. Every menu link
+        # is fetched once: its forms tell which POST endpoint accepts its nonce.
+        admin_root = urljoin(str(args.base_url or "").rstrip("/") + "/", "wp-admin/")
+        if args.base_url:
+            try:
+                home = client.fetch("GET", admin_root, cookies=cookies, max_bytes=None)
+            except Exception:  # noqa: BLE001 - offline helper
+                home = None
+            if home is not None and home.status == 200:
+                menu_urls = [
+                    url
+                    for url in menu_links(home.body, admin_root)
+                    if url.startswith(admin_root)
+                ]
+                for menu_url in menu_urls[:80]:
+                    try:
+                        page = client.fetch("GET", menu_url, cookies=cookies, max_bytes=None)
+                    except Exception:  # noqa: BLE001 - offline helper
+                        continue
+                    if page.status != 200 or "text/html" not in page.content_type:
+                        continue
+                    for action, fields in form_templates(page.body, menu_url):
+                        forms.setdefault(menu_url, {"action": action, "fields": fields})
+                        by_action[action].append({"fields": fields, "form_page": menu_url})
+                print(
+                    f"menu pages: {len(menu_urls[:80])} fetched, "
+                    f"{len(by_action)} submission actions total"
+                )
         mapping: dict[str, list[dict[str, Any]]] = defaultdict(list)
         requests = 0
         prefix = f"map-{os.getpid()}-"
@@ -281,15 +328,15 @@ def main() -> int:
                 if method == "POST":
                     query = {}
                     filled = {key: value for key, value in (form or {}).items() if value}
-                    for template in (by_action.get(url) or [])[:3]:
+                    for template in (by_action.get(url) or [])[:8]:
                         candidates.append(
                             (url, {**template["fields"], **filled}, str(template.get("form_page") or ""))
                         )
                 if not candidates:
                     candidates = [(url, form or {}, "")]
-                candidate_hit = False
-                for post_url, post_form, form_page in candidates:
-                    if candidate_hit:
+                candidate_hits = 0
+                for post_url, post_form, form_page in candidates[:20]:
+                    if candidate_hits >= 20:
                         break
                     form = post_form
                     for batch_index, batch in enumerate(batches):
@@ -350,7 +397,7 @@ def main() -> int:
                                     executed |= lines
                             if not executed:
                                 continue
-                            candidate_hit = True
+                            candidate_hits += 1
                             mapping[file_name].append(
                                 {
                                     "url": post_url,
