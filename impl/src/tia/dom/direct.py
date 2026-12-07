@@ -23,6 +23,7 @@ from tia.cap.endpoint_map import candidate_lines, load_map
 from tia.cap.investigate import prior_facts, run_investigation
 from tia.cap.probe import cleanup_case_probes
 from tia.cap.send import RequestTemplate, TemplateError, parse_template, send_request
+from tia.cap.slice_view import slice_view
 from tia.cap.trace import trace_targets as build_trace_targets
 from tia.dom.trigger import StageRecord, TriggerResult, normalize_slice
 from tia.inf.accounts import public_catalog
@@ -90,6 +91,7 @@ async def run_direct(
         line=line,
         sink_code=sink_code,
         params=params,
+        slice_doc=raw,
         notes=notes,
         stages=stages,
         feedback=feedback,
@@ -192,6 +194,7 @@ async def run_direct(
                 line=line,
                 sink_code=sink_code,
                 params=params,
+                slice_doc=raw,
                 notes=notes,
                 stages=stages,
                 feedback=_entry_feedback(final),
@@ -346,6 +349,7 @@ async def _stage_d2_entry(
     line: int,
     sink_code: str,
     params: list[str],
+    slice_doc: dict[str, Any],
     notes: dict[str, Any],
     stages: list[StageRecord],
     feedback: str = "",
@@ -374,10 +378,12 @@ async def _stage_d2_entry(
             return False, str(exc)
         return True, ""
 
+    view = slice_view(slice_doc)
     context = [
         f"site root: {base_url}",
         f"sink: {file}:{line}",
         f"sink code: {sink_code}",
+        view or "slice: (none)",
         f"params named by the slice: {', '.join(params) or '(none)'}",
         f"accounts: {json.dumps(accounts, ensure_ascii=False)}",
     ]

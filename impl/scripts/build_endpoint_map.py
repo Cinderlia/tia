@@ -5,8 +5,11 @@ Not part of the agent runtime.  The pipeline is self-contained:
 
 1. scan the app with noir (or reuse an existing --noir-json),
 2. log in once through the TIA account catalogue, taking the richest account,
-3. filter the catalogue with the bundled noir-prober (it keeps live pages),
-4. for every kept endpoint send one GET per batch of sink files with the
+3. keep every endpoint the catalogue found (no body based filtering: an
+   empty response is still a live endpoint, the tracer decides),
+4. fill the tokens a page hands out (hidden inputs, meta tags, script vars)
+   into the requests that need them,
+5. for every endpoint send one GET/POST per batch of sink files with the
    opcode tracer directed at those files, and record which sink location that
    request actually executed.
 
@@ -42,6 +45,66 @@ _FORM = re.compile(r"<form\b[^>]*>(.*?)</form>", re.IGNORECASE | re.DOTALL)
 _FORM_ACTION = re.compile(r"""action\s*=\s*["']([^"']*)["']""", re.IGNORECASE)
 _INPUT = re.compile(r"<input\b[^>]*>", re.IGNORECASE)
 _ATTR = re.compile(r"""([\w:-]+)\s*=\s*["']([^"']*)["']""")
+_TOKEN_NAME = re.compile(
+    r"(?:^|[_\-])(?:nonce|csrf|xsrf|token|authenticity|security)(?:$|[_\-])"
+    r"|nonce|csrf|xsrf|authenticity_token|requestverificationtoken",
+    re.IGNORECASE,
+)
+_META_CSRF = re.compile(
+    r"""<meta\b[^>]*name\s*=\s*["'](?:csrf[-_]?token|_token|xsrf[-_]?token)["'][^>]*content\s*=\s*["']([^"']+)["']""",
+    re.IGNORECASE,
+)
+_JS_TOKEN = re.compile(
+    r"""(?:nonce|csrf(?:Token|Nonce)?|xsrf(?:Token)?)\s*["']?\s*[:=]\s*["']([A-Za-z0-9_\-]{6,})["']""",
+    re.IGNORECASE,
+)
+
+
+def harvested_tokens(html: str) -> dict[str, str]:
+    """Token-ish values a page hands out, keyed by their field name."""
+
+    tokens: dict[str, str] = {}
+    for input_match in _INPUT.finditer(html or ""):
+        attrs = {key.lower(): value for key, value in _ATTR.findall(input_match.group(0))}
+        name = attrs.get("name") or ""
+        value = attrs.get("value") or ""
+        if name and value and _TOKEN_NAME.search(name):
+            tokens.setdefault(name, value)
+    for match in _META_CSRF.finditer(html or ""):
+        tokens.setdefault("csrf-token", match.group(1))
+    for match in _JS_TOKEN.finditer(html or ""):
+        tokens.setdefault("js-nonce", match.group(1))
+    for anchor in re.finditer(r"<a\b[^>]*>", html or "", re.IGNORECASE):
+        attrs = {key.lower(): value for key, value in _ATTR.findall(anchor.group(0))}
+        for key in ("data-nonce", "data-security", "data-token", "rel"):
+            value = attrs.get(key) or ""
+            if len(value) >= 8 and re.fullmatch(r"[A-Za-z0-9_\-]+", value):
+                tokens.setdefault("__nonce__", value)
+                break
+    return tokens
+
+
+def fill_tokens(values: dict[str, str], pool: dict[str, str]) -> dict[str, str]:
+    """Give the request the token values the page produced, never overwriting input."""
+
+    out = dict(values)
+    lowered = {key.lower() for key in out}
+    for name, value in pool.items():
+        key = name
+        if not key or not value or key == "__nonce__":
+            continue
+        if key in out:
+            continue
+        out[key] = value
+        lowered.add(key.lower())
+    # A page may hand out the nonce only through a link attribute; fill the
+    # empty token-named field with it.
+    for key, value in list(out.items()):
+        if value:
+            continue
+        if _TOKEN_NAME.search(key) and pool.get("__nonce__"):
+            out[key] = pool["__nonce__"]
+    return out
 
 
 def menu_links(html: str, page_url: str) -> list[str]:
@@ -195,8 +258,17 @@ def attempts(endpoint: dict[str, Any]) -> list[tuple[str, dict[str, str], dict[s
     post_values = _group(params, "post")
     tries = [("GET", get_values, {})]
     if post_values:
-        tries.append(("POST", get_values, post_values))
+        tries.append(("POST", {}, post_values))
     return tries
+
+
+def _tokens_from_forms(templates: list[dict[str, Any]]) -> dict[str, str]:
+    pool: dict[str, str] = {}
+    for template in templates:
+        for name, value in (template.get("fields") or {}).items():
+            if value and _TOKEN_NAME.search(name):
+                pool.setdefault(name, value)
+    return pool
 
 
 def executed_lines(raw: str) -> dict[str, set[int]]:
@@ -224,7 +296,9 @@ def main() -> int:
     parser.add_argument("--account", default="", help="force an account label instead of the richest")
     parser.add_argument("--prober", type=Path, default=_PROBER)
     parser.add_argument("--probed-json", type=Path, default=None, help="reuse an existing noir-prober output")
-    parser.add_argument("--max-endpoints", type=int, default=200)
+    parser.add_argument("--prober-filter", action="store_true", help="only probe endpoints the bundled prober kept")
+    parser.add_argument("--max-endpoints", type=int, default=0, help="0 means every endpoint")
+    parser.add_argument("--url-filter", default="", help="only endpoints whose url matches this regex")
     parser.add_argument("--timeout", type=float, default=30.0)
     args = parser.parse_args()
 
@@ -265,12 +339,20 @@ def main() -> int:
         print(f"noir: {len(json.loads(noir_json.read_text(encoding='utf-8')).get('endpoints') or [])} endpoints")
         if args.probed_json is not None:
             kept = json.loads(args.probed_json.read_text(encoding="utf-8")).get("endpoints") or []
-        else:
+        elif args.prober_filter:
             kept = probe(noir_json, cookie_header(cookies), args.timeout, workdir)
+        else:
+            kept = json.loads(noir_json.read_text(encoding="utf-8")).get("endpoints") or []
+        url_filter = re.compile(args.url_filter) if args.url_filter else None
         endpoints = [
-            item for item in kept if not _SKIP_URL.search(str(item.get("url") or ""))
-        ][: args.max_endpoints]
-        print(f"prober kept {len(endpoints)} endpoints (account={account or 'anonymous'})")
+            item
+            for item in kept
+            if not _SKIP_URL.search(str(item.get("url") or ""))
+            and (url_filter is None or url_filter.search(str(item.get("url") or "")))
+        ]
+        if args.max_endpoints:
+            endpoints = endpoints[: args.max_endpoints]
+        print(f"scanning {len(endpoints)} endpoints (account={account or 'anonymous'})")
 
         adapter = OpcodeTraceAdapter()
         client = HttpClient(timeout=args.timeout)
@@ -318,16 +400,29 @@ def main() -> int:
                     f"menu pages: {len(menu_urls[:80])} fetched, "
                     f"{len(by_action)} submission actions total"
                 )
+        page_tokens: dict[str, dict[str, str]] = {}
+        page_status: dict[str, int] = {}
+        for endpoint in endpoints:
+            page_url = str(endpoint.get("url") or "")
+            try:
+                page = client.fetch("GET", page_url, cookies=cookies, max_bytes=None)
+            except Exception:  # noqa: BLE001 - offline helper
+                continue
+            page_status[page_url] = int(page.status)
+            if page.status == 200 and page.body:
+                page_tokens[page_url] = harvested_tokens(page.body)
+
         mapping: dict[str, list[dict[str, Any]]] = defaultdict(list)
         requests = 0
         prefix = f"map-{os.getpid()}-"
         for index, endpoint in enumerate(endpoints):
             url = str(endpoint.get("url") or "")
+            pool = {**page_tokens.get(url, {}), **_tokens_from_forms(by_action.get(url) or [])}
             for method, query, form in attempts(endpoint):
                 candidates: list[tuple[str, dict[str, str], str]] = []
                 if method == "POST":
                     query = {}
-                    filled = {key: value for key, value in (form or {}).items() if value}
+                    filled = fill_tokens({key: value for key, value in (form or {}).items() if value}, pool)
                     for template in (by_action.get(url) or [])[:8]:
                         candidates.append(
                             (url, {**template["fields"], **filled}, str(template.get("form_page") or ""))

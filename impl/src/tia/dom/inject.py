@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from html import unescape
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
 
 from tia.ad.llm import LlmClient
 from tia.cap.cleanup import (
@@ -69,6 +69,7 @@ from tia.cap.send import (
     token_refused,
 )
 from tia.cap.session import looks_like_login, renew_session
+from tia.cap.slice_view import slice_view
 from tia.cap.sql_escape import BOOLEAN_RULES, compare_arms
 from tia.cap.tags import TAG_CHARS, TAG_SLOT, roll_tag
 from tia.cap.trace import trace_targets as build_trace_targets
@@ -94,6 +95,108 @@ _ACTIVE_CLEANUP: ContextVar[dict[str, Any] | None] = ContextVar(
 )
 
 
+async def _capture_pre_image(
+    kernel: Kernel,
+    *,
+    case_id: str,
+    hop_index: int,
+    template_raw: dict[str, Any],
+    notes: dict[str, Any],
+) -> None:
+    """Read the row a hop is about to update, so cleanup can restore it."""
+
+    pre = template_raw.get("pre_image")
+    if not isinstance(pre, dict):
+        return
+    table = str(pre.get("table") or "")
+    where = pre.get("where")
+    if not table or not isinstance(where, dict) or not where:
+        return
+    clauses = " AND ".join(
+        f"`{name}` = {_sql_value(value)}" for name, value in where.items()
+    )
+    try:
+        data = await kernel.call(
+            "db_read", {"sql": f"SELECT * FROM `{table}` WHERE {clauses} LIMIT 20"}
+        )
+    except ToolCallError:
+        return
+    rows = data.get("rows") or []
+    if not isinstance(rows, list) or not rows:
+        return
+    notes.setdefault("pre_images", []).append(
+        {
+            "hop": hop_index,
+            "table": table,
+            "where": {str(key): str(value) for key, value in where.items()},
+            "rows": [row for row in rows[:20] if isinstance(row, dict)],
+        }
+    )
+
+
+def _sql_value(value: Any) -> str:
+    """One literal for a restore statement; numbers stay unquoted."""
+
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if value is None:
+        return "NULL"
+    return "'" + str(value).replace("\\", "\\\\").replace("'", "''") + "'"
+
+
+async def _restore_pre_images(
+    kernel: Kernel, state: dict[str, Any], notes: dict[str, Any]
+) -> int:
+    """Put back the rows an UPDATE hop changed before cleanup deletes anything."""
+
+    restored = 0
+    case_id = str(state.get("case_id") or "")
+    for entry in notes.get("pre_images") or []:
+        if not isinstance(entry, dict):
+            continue
+        table = str(entry.get("table") or "")
+        rows = [row for row in entry.get("rows") or [] if isinstance(row, dict)]
+        if not (table and rows):
+            continue
+        try:
+            schema = await kernel.call("db_schema", {"table": table})
+        except ToolCallError:
+            continue
+        found = schema.get("tables") or []
+        keys = (found[0].get("primary_key") if found else []) or []
+        if not keys:
+            continue
+        key = str(keys[0])
+        for row in rows:
+            if key not in row:
+                continue
+            assignments = ", ".join(
+                f"`{name}` = {_sql_value(value)}"
+                for name, value in row.items()
+                if name != key
+            )
+            if not assignments:
+                continue
+            try:
+                await kernel.call(
+                    "db_write",
+                    {
+                        "case_id": case_id,
+                        "sql": (
+                            f"UPDATE `{table}` SET {assignments} WHERE "
+                            f"`{key}` = {_sql_value(row[key])}"
+                        ),
+                        "allow_multi": True,
+                    },
+                )
+                restored += 1
+            except ToolCallError:
+                continue
+    return restored
+
+
 async def _cleanup_tagged_rows(kernel: Kernel, state: dict[str, Any]) -> int:
     """Delete every row this run left behind, whoever wrote it.
 
@@ -103,6 +206,13 @@ async def _cleanup_tagged_rows(kernel: Kernel, state: dict[str, Any]) -> int:
     """
     case_id = str(state.get("case_id") or "")
     tag = str(state.get("tag") or "")
+    notes = state.get("notes") or {}
+    # An UPDATE hop changed a row that existed before the run.  Put the
+    # pre-image back first: the tag leaves the row with it, and the tag
+    # deletion below then only sees rows the run itself inserted.
+    restored = await _restore_pre_images(kernel, state, notes)
+    if restored:
+        notes["pre_images_restored"] = restored
     links = [dict(link) for link in state.get("parents") or []]
     tables = [
         str(state.get("table") or ""),
@@ -176,6 +286,25 @@ async def _cleanup_tagged_rows(kernel: Kernel, state: dict[str, Any]) -> int:
                 columns=columns,
                 tag=one,
             )
+        # A chain hop may have written another table (the settings row the
+        # next hop reads, for example).  Clean those by the same tags.
+        for item in notes.get("hop_write_targets") or []:
+            hop_table = str((item or {}).get("table") or "")
+            hop_columns = [
+                str(column) for column in (item or {}).get("columns") or [] if str(column)
+            ]
+            if not hop_table or hop_table == table or not hop_columns:
+                continue
+            for one in tags or ([tag] if tag else []):
+                left = await cleanup_tagged_rows(
+                    kernel,
+                    case_id=case_id,
+                    table=hop_table,
+                    columns=hop_columns,
+                    tag=one,
+                )
+                if left > 0:
+                    residue += left
     snapshot = {
         str(table): int(value)
         for table, value in (state.get("parent_max") or {}).items()
@@ -408,6 +537,37 @@ def _tag_in_write_evidence(notes: dict[str, Any], tag: str) -> bool:
     return False
 
 
+def _hop_write_probe(
+    sent: dict[str, Any], file_: str, line: int, tag: str
+) -> dict[str, Any]:
+    """The write-point evidence of one chain hop, shaped like the single-hop probe."""
+
+    carried_rows: list[dict[str, Any]] = []
+    for query in sent.get("queries") or []:
+        write = query.get("write") or {}
+        columns = write.get("columns") or []
+        for row in rows_as_dicts(columns, write.get("rows") or []):
+            values = row.values() if isinstance(row, dict) else row
+            if any(tag in str(value) for value in values):
+                carried_rows.append(
+                    {
+                        "sql": query.get("sql"),
+                        "columns": columns,
+                        "row": row,
+                        "last_insert_id": query.get("last_insert_id"),
+                        "affected_rows": query.get("affected_rows"),
+                    }
+                )
+    return {
+        "target": {"file": file_, "line": line},
+        "tag": tag,
+        "executed": bool(sent.get("executed")),
+        "error": "",
+        "queries": sent.get("queries") or [],
+        "tag_rows": carried_rows,
+    }
+
+
 def _stage_trace(
     notes: dict[str, Any],
     stage: str,
@@ -502,6 +662,7 @@ async def _stage_i7_cleanup(
 ) -> None:
     """I7 Cleanup: remove the rows this case generated and report the residue."""
     state["column"] = column
+    state["notes"] = notes
     if cleanup and state.get("pending"):
         result.residue = await _cleanup_tagged_rows(kernel, state)
         state["pending"] = result.residue != 0
@@ -646,6 +807,297 @@ async def _stage_i1_write_path(
     return target, params, "", text, source
 
 
+
+
+def _chain_dataflow_hint(notes: dict[str, Any], index: int, total: int) -> str:
+    """Render the I1 chain dataflow as a directional hint for one hop."""
+    data = notes.get("chain_dataflow") or {}
+    hops = [item for item in data.get("hops") or [] if isinstance(item, dict)]
+    if not hops:
+        return ""
+    mine = next((item for item in hops if int(item.get("hop", -1)) == index), None)
+    lines = [
+        f"chain dataflow, hop {index} of {total - 1} (directional hint from I1: "
+        "the slice may be wrong, so treat this as a direction, not a rule; if "
+        "the source says otherwise, decide yourself and say why):"
+    ]
+    entry = data.get("entry_hop")
+    if isinstance(entry, int):
+        lines.append(f"- the payload enters the chain at hop {entry}")
+    if mine is not None:
+        for key, label in (
+            ("table", "table"),
+            ("column", "column"),
+            ("field", "request field"),
+            ("shape", "value shape"),
+        ):
+            if mine.get(key):
+                lines.append(f"- this hop is expected to write the {label}: {mine[key]}")
+        if mine.get("note"):
+            lines.append(f"- why: {mine['note']}")
+    if data.get("why"):
+        lines.append(f"- overall: {data['why']}")
+    return chr(10).join(lines)
+
+
+def _chain_hint_entry(notes: dict[str, Any], index: int) -> dict[str, Any]:
+    """Return the I1 chain hint recorded for one hop, if any."""
+    data = notes.get("chain_dataflow") or {}
+    for item in data.get("hops") or []:
+        if isinstance(item, dict) and int(item.get("hop", -1)) == index:
+            return item
+    return {}
+
+
+def _payload_field_of(template_raw: dict[str, Any]) -> str:
+    """Name the request field that carries the payload placeholder."""
+    for section in ("query", "params", "body"):
+        values = template_raw.get(section)
+        if not isinstance(values, dict):
+            continue
+        for name, value in values.items():
+            if "{{PAYLOAD" in str(value):
+                return str(name)
+    return ""
+
+
+def _record_hop_deviation(
+    notes: dict[str, Any], hop_index: int, template_raw: dict[str, Any]
+) -> None:
+    """Record, side by side, what I1 expected and what I2 actually chose."""
+    hint = _chain_hint_entry(notes, hop_index)
+    if not hint:
+        return
+    expected_field = str(hint.get("field") or "")
+    expected_shape = str(hint.get("shape") or "")
+    actual_field = _payload_field_of(template_raw)
+    if expected_field and actual_field:
+        actual_shape = "array-member" if "[" in actual_field else "scalar"
+        deviated = actual_field != expected_field or (
+            expected_shape in {"scalar", "array-member"} and expected_shape != actual_shape
+        )
+    else:
+        actual_shape = "array-member" if "[" in actual_field else ("scalar" if actual_field else "")
+        deviated = False
+    notes.setdefault("hop_deviations", []).append(
+        {
+            "hop": hop_index,
+            "expected_field": expected_field,
+            "expected_shape": expected_shape,
+            "actual_field": actual_field,
+            "actual_shape": actual_shape,
+            "deviated": deviated,
+        }
+    )
+
+
+def _earliest_deviation(notes: dict[str, Any], before: int) -> int | None:
+    """Earliest hop whose real choice departed from I1, upstream of a failure."""
+    found: list[int] = []
+    for item in notes.get("hop_deviations") or []:
+        if not isinstance(item, dict) or not item.get("deviated"):
+            continue
+        hop = int(item.get("hop", -1))
+        if 0 <= hop < before:
+            found.append(hop)
+    return min(found) if found else None
+
+
+async def _cleanup_hop_tags(
+    kernel: Kernel, *, case_id: str, notes: dict[str, Any], from_hop: int
+) -> None:
+    """Remove the rows the retried hops wrote, then forget their bookkeeping."""
+    tags = [
+        str(item.get("tag") or "")
+        for item in notes.get("hop_probes") or []
+        if isinstance(item, dict) and int(item.get("hop", -1)) >= from_hop
+    ]
+    targets = [
+        item for item in notes.get("hop_write_targets") or [] if isinstance(item, dict)
+    ]
+    for tag in dict.fromkeys(tag for tag in tags if tag):
+        for target in targets:
+            table = str(target.get("table") or "")
+            columns = [str(item) for item in target.get("columns") or []]
+            if not table or not columns:
+                continue
+            try:
+                await cleanup_tagged_rows(
+                    kernel, case_id=case_id, table=table, columns=columns, tag=tag
+                )
+            except ToolCallError:
+                continue
+    notes["hop_probes"] = [
+        item
+        for item in notes.get("hop_probes") or []
+        if isinstance(item, dict) and int(item.get("hop", -1)) < from_hop
+    ]
+    notes["hops"] = [
+        item
+        for item in notes.get("hops") or []
+        if isinstance(item, dict) and int(item.get("hop", -1)) < from_hop
+    ]
+    notes["hop_deviations"] = [
+        item
+        for item in notes.get("hop_deviations") or []
+        if isinstance(item, dict) and int(item.get("hop", -1)) < from_hop
+    ]
+    notes["pre_images"] = [
+        item
+        for item in notes.get("pre_images") or []
+        if isinstance(item, dict) and int(item.get("hop", -1)) < from_hop
+    ]
+
+
+def _hop_evidence_text(notes: dict[str, Any]) -> str:
+    """Render the previous hop's real write as evidence for the next hop."""
+    probes = [item for item in notes.get("hop_probes") or [] if isinstance(item, dict)]
+    if not probes:
+        return ""
+    last = probes[-1]
+    target = last.get("target") or {}
+    lines = [
+        "the previous hop actually wrote this (real data, not a guess): "
+        f"hop {last.get('hop')} at {target.get('file')}:{target.get('line')}"
+    ]
+    for query in (last.get("queries") or [])[:4]:
+        if not isinstance(query, dict):
+            continue
+        if query.get("sql"):
+            lines.append("- sql: " + str(query["sql"])[:800])
+        for key in ("bindings", "last_insert_id", "affected_rows"):
+            if query.get(key) not in (None, "", []):
+                lines.append(
+                    f"  {key}: "
+                    + json.dumps(query[key], ensure_ascii=False, default=str)[:400]
+                )
+    rows = last.get("tag_rows") or []
+    if rows:
+        lines.append(
+            "  rows that carry the payload tag: "
+            + json.dumps(rows[:3], ensure_ascii=False, default=str)[:1200]
+        )
+    return chr(10).join(lines)
+
+
+async def _stage_i1_chain_dataflow(
+    *,
+    kernel: Kernel,
+    hops: list[Any],
+    payload: str,
+    read_sql: str | list[str],
+    read_rows: list[Any],
+    notes: dict[str, Any],
+    stages: list[StageRecord],
+) -> dict[str, Any]:
+    """I1 chain mode: outline how the payload moves between the hops.
+
+    The output is a direction, not a constraint: the per-hop I2 still reads the
+    source and may disagree, as long as it says why.
+    """
+
+    def stage(name: str, ok: bool, note: str) -> None:
+        stages.append(StageRecord(stage=name, ok=ok, note=note))
+
+    model = LlmClient.from_env()
+    if model is None:
+        notes["chain_dataflow"] = {"hops": [], "why": "no model configured for I1"}
+        stage("I1.dataflow", False, "no model configured")
+        return dict(notes["chain_dataflow"])
+    hop_blocks: list[str] = []
+    for index, hop in enumerate(hops):
+        raw = dict(hop.slice)
+        sink = str(raw.get("sink") or raw.get("sinkCode") or "")
+        file_ = str(
+            raw.get("sinkFile") or (sink.split(":", 1)[0] if ":" in sink else "")
+        )
+        match = re.search(r":(\d+)", sink)
+        line = int(match.group(1)) if match else int(raw.get("sinkLine") or 0)
+        hop_blocks.append(
+            f"hop {index} (carries the payload: {'yes' if hop.value else 'no'}) "
+            f"writes at {file_}:{line}"
+            + chr(10)
+            + (slice_view(raw) or "(no slice view)")
+        )
+    sql_text = read_sql if isinstance(read_sql, str) else chr(10).join(read_sql)
+    context_parts = [
+        f"number of hops: {len(hops)}",
+        chr(10).join(hop_blocks),
+        "the read page's executed statement(s) the value must appear in:"
+        + chr(10)
+        + (sql_text[:3000] or "(none)"),
+    ]
+    if read_rows:
+        context_parts.append(
+            "rows that statement returned during the trigger run:"
+            + chr(10)
+            + json.dumps(read_rows[:3], ensure_ascii=False, default=str)[:1500]
+        )
+    if payload:
+        context_parts.append("the payload that must travel: " + payload[:400])
+    accepted: list[dict[str, Any]] = []
+
+    def _accept(reply: dict[str, Any]) -> tuple[bool, str]:
+        hops_out = reply.get("hops")
+        if not isinstance(hops_out, list) or not hops_out:
+            return False, "name at least one hop"
+        for item in hops_out:
+            if not isinstance(item, dict):
+                return False, "each hop must be an object"
+            if not isinstance(item.get("hop"), int):
+                return False, "each hop needs an integer hop index"
+        accepted.append(reply)
+        return True, ""
+
+    try:
+        await run_investigation(
+            model,
+            kernel.call,
+            agent="inject",
+            stage="I1 chain dataflow",
+            task=(
+                "Outline how the payload moves from one hop to the next. For each "
+                "hop say which table and column it writes, which request field and "
+                "value shape the payload has to take there (for example a scalar "
+                "field, or one member of an array such as settings[title]), and how "
+                "the next hop picks the value up. This is a direction for the "
+                "per-hop planners, not a rule: they still read the source and may "
+                "disagree. Only claim what the slices and the executed read "
+                "statement support; say when unsure."
+            ),
+            context=chr(10).join(context_parts),
+            tools=["source_read", "source_grep", "db_schema"],
+            submit_schema=(
+                '{"entry_hop": 0, "hops": [{"hop": 0, "table": "<table>", '
+                '"column": "<column>", "field": "<request field>", '
+                '"shape": "scalar|array-member|row|id|none", '
+                '"note": "<the source line that supports this>"}], '
+                '"why": "<one sentence>"}'
+            ),
+            validate=_accept,
+            notes=notes,
+            prior=prior_facts(notes, db=True),
+        )
+    except ToolCallError as exc:
+        notes["chain_dataflow"] = {
+            "hops": [],
+            "why": f"I1 chain dataflow failed: {exc}",
+        }
+        stage("I1.dataflow", False, str(exc))
+        return dict(notes["chain_dataflow"])
+    data = accepted[-1] if accepted else {}
+    hops_out = data.get("hops") if isinstance(data, dict) else None
+    if not hops_out:
+        notes["chain_dataflow"] = {"hops": [], "why": "the model named no hop"}
+        stage("I1.dataflow", False, "no hop dataflow")
+        return dict(notes["chain_dataflow"])
+    notes["chain_dataflow"] = {
+        "entry_hop": data.get("entry_hop"),
+        "hops": hops_out,
+        "why": str(data.get("why") or ""),
+    }
+    stage("I1.dataflow", True, f"{len(hops_out)} hops described")
+    return dict(notes["chain_dataflow"])
 
 
 async def _stage_i3_payload(
@@ -948,6 +1400,9 @@ async def _stage_i2_entry(
     prior: str | None = None,
     constraint_task: str = "",
     trigger_write: dict[str, Any] | None = None,
+    carries_payload: bool = True,
+    chain_hint: str = "",
+    hop_evidence: str = "",
 ) -> tuple[list[_Form], list[str], dict[str, str], str, str]:
     """I2 Entry reconstruction: locate the write page, then read its form.
 
@@ -1034,12 +1489,18 @@ async def _stage_i2_entry(
             if not (query or post):
                 return False, "name the values that make the condition true"
         else:
-            if placeholders > 1:
+            if not carries_payload:
+                if placeholders:
+                    return False, (
+                        "this hop does not carry the attack payload; remove the "
+                        "placeholder and give the final value every field needs"
+                    )
+            elif placeholders > 1:
                 return False, (
                     "put exactly one payload placeholder in one value "
                     "(" + PAYLOAD + " or " + PAYLOAD_JSON + ")"
                 )
-            if placeholders == 0:
+            elif placeholders == 0:
                 return False, (
                     "decide which single value carries the payload and mark it "
                     "with exactly one placeholder: " + PAYLOAD + " inserts the "
@@ -1050,6 +1511,22 @@ async def _stage_i2_entry(
         labels = {str(item.get("label") or "") for item in accounts}
         if account and account not in labels:
             return False, "account must be one of: " + ", ".join(sorted(labels))
+        pre_image = reply.get("pre_image")
+        normalized_pre: dict[str, Any] | None = None
+        if isinstance(pre_image, dict):
+            pre_table = str(pre_image.get("table") or "")
+            pre_where = pre_image.get("where")
+            if pre_table and isinstance(pre_where, dict) and pre_where:
+                normalized_pre = {
+                    "table": pre_table,
+                    "where": {
+                        str(key): str(value)
+                        for key, value in pre_where.items()
+                        if not isinstance(value, (dict, list))
+                    },
+                }
+                if not normalized_pre["where"]:
+                    normalized_pre = None
         templates.append(
             {
                 "method": method,
@@ -1058,20 +1535,23 @@ async def _stage_i2_entry(
                 "params": post,
                 "account": account,
                 "why": str(reply.get("why") or ""),
+                "pre_image": normalized_pre,
             }
         )
         return True, ""
 
-    nodes = [
-        f"{str(node.get('file') or '')}:{int(node.get('line') or 0)}"
-        for node in raw_slice.get("nodes") or []
-        if isinstance(node, dict) and node.get("file")
-    ]
+    view = slice_view(raw_slice)
     context_parts = [
         f"site root: {site_root}",
         f"sink writes {sink} at {sink_file}:{sink_line}",
         f"slice params: {', '.join(params) or '(none)'}",
-        f"slice nodes: {', '.join(nodes) or '(none)'}",
+        view or "slice: (none)",
+        "slice node roles: source carries the request input, sink is the call "
+        "this slice reaches, sqlRead is a statement the read page ran, sqlText "
+        "is declared SQL text; a (control) edge is a branch or dispatch "
+        "condition the request must satisfy; a (nonce) edge goes from the code "
+        "that renders a token to the check that verifies it, so that page is "
+        "the form_page and its token goes back in the field the check names",
     ]
     observed = candidate_lines(load_map(), file=sink_file, line=sink_line, limit=8)
     if observed:
@@ -1079,6 +1559,10 @@ async def _stage_i2_entry(
     hop_facts = str(notes.get("hop_facts") or "")
     if hop_facts:
         context_parts.append("earlier hops already done in this chain:" + chr(10) + hop_facts)
+    if hop_evidence:
+        context_parts.append(hop_evidence)
+    if chain_hint:
+        context_parts.append(chain_hint)
     form_pages: list[str] = []
     for item in candidate_rows(load_map(), file=sink_file, line=sink_line, limit=50):
         seen_page = str(item.get("form_page") or "")
@@ -1101,6 +1585,13 @@ async def _stage_i2_entry(
                 f"{item['file']}:{item['line']}  {item['code']}" for item in statements
             )[:3000]
         )
+    context_parts.append(
+        "field names and value formats must match what the application's PHP "
+        "actually reads: check the source and the observed form before choosing "
+        "a name, and keep the same bracket/index structure (an array read from "
+        "`$x['y']` needs `x[y]=…`, a scalar read needs `x=…`); do not assume "
+        "either shape without the source saying so"
+    )
     if verify_url:
         context_parts.append(f"page that links to the write handler: {verify_url}")
     if accounts:
@@ -1129,6 +1620,45 @@ async def _stage_i2_entry(
             )
     if feedback:
         context_parts.append("previous attempt failed:" + chr(10) + feedback)
+    payload_rule = (
+        (
+            "Put exactly one payload placeholder in exactly one "
+            "value: the field this slice writes. " + PAYLOAD + " inserts the "
+            "payload as it is. " + PAYLOAD_JSON + " inserts the payload "
+            "escaped so it survives inside a JSON string: use it when the "
+            "server parses that value as JSON, for example params: {<json "
+            "field>: '{\"text\": \"" + PAYLOAD_JSON + "\"}'}. Do not put the "
+            "payload, a probe value or a tag anywhere else; the other values "
+            "only navigate. Place the placeholder so the value lands in the same "
+            "column as the statement above: that column is already proven to be "
+            "rendered by the read page. Do not move the payload to another column."
+        )
+        if carries_payload
+        else (
+            "This hop does not carry the attack payload: every value must be "
+            "final and real (a row id, an option name, a title), and no "
+            + PAYLOAD
+            + " placeholder may appear anywhere."
+        )
+    )
+    example_shape = (
+        (
+            "Example shape: {method: POST, url: <absolute page url>, "
+            "query: {<GET parameter>: <value>}, params: {<POST form field>: "
+            "<value>, <field that carries the value>: " + PAYLOAD + "}, "
+            "account: <label or empty>, form_page: <the absolute page a "
+            "browser opens to render that form, or empty when the request is "
+            "made directly>, why: <source evidence>}."
+        )
+        if carries_payload
+        else (
+            "Example shape: {method: POST, url: <absolute page url>, "
+            "query: {<GET parameter>: <value>}, params: {<POST form field>: "
+            "<real value>}, account: <label or empty>, form_page: <the "
+            "absolute page a browser opens to render that form, or empty when "
+            "the request is made directly>, why: <source evidence>}."
+        )
+    )
     await run_investigation(
         model,
         _investigate_call,
@@ -1155,22 +1685,8 @@ async def _stage_i2_entry(
                 "exactly that statement, not another handler that writes a similar "
                 "table. Put values the URL carries (routing, action names) in "
                 "query, and values the form posts in params. Never mix the two "
-                "objects. Put exactly one payload placeholder in exactly one "
-                "value: the field this slice writes. " + PAYLOAD + " inserts the "
-                "payload as it is. " + PAYLOAD_JSON + " inserts the payload "
-                "escaped so it survives inside a JSON string: use it when the "
-                "server parses that value as JSON, for example params: {<json "
-                "field>: '{\"text\": \"" + PAYLOAD_JSON + "\"}'}. Do not put the "
-                "payload, a probe value or a tag anywhere else; the other values "
-                "only navigate. Place the placeholder so the value lands in the same "
-                "column as the statement above: that column is already proven to be "
-                "rendered by the read page. Do not move the payload to another column. If the page has no form, still name the request a "
-                "browser would make when it is submitted. Example shape: {method: "
-                "POST, url: <absolute page url>, query: {<GET parameter>: <value>}, "
-                "params: {<POST form field>: <value>, <field that carries the "
-                "value>: " + PAYLOAD + "}, account: <label or empty>, form_page: <the "
-                "absolute page a browser opens to render that form, or empty when "
-                "the request is made directly>, why: <source evidence>}. On WordPress "
+                "objects. " + payload_rule + " If the page has no form, still name the request a "
+                "browser would make when it is submitted. " + example_shape + " On WordPress "
                 "a page registered with add_menu_page, add_submenu_page, "
                 "add_management_page or add_options_page opens at "
                 "/wp-admin/admin.php?page=<menu slug> (or options-general.php?page=<slug> "
@@ -1203,6 +1719,8 @@ async def _stage_i2_entry(
             '"params": {"<POST parameter>": "<value>"}, '
             '"account": "<label or empty>", '
             '"form_page": "<absolute page that renders the form, or empty>", '
+            '"pre_image": {"table": "<table the request updates>", '
+            '"where": {"<column>": "<value that identifies the row>"}}, '
             '"why": "<what in the source proves it>"}'
         ),
         validate=_accept_write_page,
@@ -1505,7 +2023,12 @@ async def _stage_i6_accept(
     # tag_in_db is read from the write-point probe that I5 already ran: the
     # probe saw the statement and its values, and the tag was in them.  No
     # local SQL is issued here.
-    in_db = _tag_in_write_evidence(notes, tag) or _tag_in_sent_request(notes, tag)
+    tags = [tag] + [str(item) for item in notes.get("attempt_tags") or []]
+    in_db = any(
+        _tag_in_write_evidence(notes, item) or _tag_in_sent_request(notes, item)
+        for item in dict.fromkeys(tags)
+        if item
+    )
     notes["tag_in_db"] = in_db
     stage("I6", in_db, f"tag_in_db={in_db} (from the write probe)")
 
@@ -1605,7 +2128,63 @@ async def _stage_i6_accept(
             notes["read_page_error"] = str(
                 exc.envelope.error.message if exc.envelope.error else exc
             )
-        # The read page's parameters come from the request the trigger proved,
+        if read_file and read_line:
+            # The read point itself is probed here, so I0.5 sees which statements
+            # the read page actually ran and the request that made it run them.
+            probe_id = ""
+            try:
+                armed = await call(
+                    "probe_arm",
+                    {
+                        "case_id": case_id,
+                        "targets": [{"file": read_file, "line": read_line}],
+                    },
+                )
+                probe_id = str(armed.get("probe_id") or "")
+                if probe_id:
+                    try:
+                        probe_run = await call(
+                            "probe_run",
+                            {
+                                "case_id": case_id,
+                                "probe_id": probe_id,
+                                "url": verify_url,
+                                "method": "GET",
+                            },
+                        )
+                    finally:
+                        await call(
+                            "probe_disarm", {"case_id": case_id, "probe_id": probe_id}
+                        )
+                    statements = []
+                    for query in (probe_run.get("queries") or [])[:6]:
+                        if not isinstance(query, dict):
+                            continue
+                        statements.append(
+                            {
+                                "file": query.get("file") or query.get("target_file"),
+                                "line": query.get("line") or query.get("target_line"),
+                                "sql": str(query.get("sql") or "")[:1500],
+                                "rows": (query.get("rows") or [])[:3],
+                                "row_count": query.get("row_count"),
+                            }
+                        )
+                    notes["i6_probe"] = {
+                        "url": verify_url,
+                        "method": "GET",
+                        "params": {},
+                        "status": probe_run.get("status"),
+                        "queries": statements,
+                        "tag_rows": [],
+                    }
+            except ToolCallError as exc:
+                notes["i6_probe"] = {
+                    "url": verify_url,
+                    "method": "GET",
+                    "error": str(
+                        exc.envelope.error.message if exc.envelope.error else exc
+                    ),
+                }
         # never from this agent's own guess work: the payload is not part of the
         # read request and the tag is destroyed once this attempt is judged.
         # The read page is opened as it is. The payload belongs to the write
@@ -2312,6 +2891,30 @@ async def _send_hop(
     return retried if retried is not None else sent
 
 
+def _hop_failure_feedback(
+    sent: dict[str, Any], file_: str, line: int, notes: dict[str, Any]
+) -> str:
+    """The evidence a failed hop hands back to I2 for another investigation."""
+
+    response = sent.get("response") or {}
+    body = str(response.get("body") or "")[:200]
+    tried = notes.get("form_pages_tried") or []
+    parts = [
+        "the previous request did not reach the write point "
+        f"{file_}:{line}",
+        f"request: {sent.get('method')} {sent.get('url')}",
+        f"status: {response.get('status')}",
+        f"response head: {body!r}",
+        f"write-point probe statements: {len(sent.get('queries') or [])}",
+    ]
+    if tried:
+        parts.append(
+            "pages already fetched for token fields: " + "; ".join(str(item) for item in tried)
+        )
+    parts.append("name a different request that reaches the same write point")
+    return "; ".join(parts)
+
+
 async def _walk_hops(
     *,
     kernel: Kernel,
@@ -2323,15 +2926,22 @@ async def _walk_hops(
     verify_url: str | None,
     notes: dict[str, Any],
     stages: list[StageRecord],
+    start: int = 0,
 ) -> dict[str, Any]:
     """Walk the hop list through the inject stages: I2, then I5 per hop."""
 
-    ids: dict[int, int] = {}
+    ids: dict[int, int] = {
+        int(item.get("hop", -1)): int(item.get("inserted") or 0)
+        for item in notes.get("hops") or []
+        if isinstance(item, dict) and int(item.get("hop", -1)) >= 0
+    }
     marked = payload
     submitted: dict[str, Any] = {}
     delivery: Delivery | None = None
     summary: list[dict[str, Any]] = []
     for hop in hops:
+        if hop.index < start:
+            continue
         raw = dict(hop.slice)
         sink = str(raw.get("sink") or raw.get("sinkCode") or "")
         file_ = str(raw.get("sinkFile") or (sink.split(":", 1)[0] if ":" in sink else ""))
@@ -2339,7 +2949,11 @@ async def _walk_hops(
         line = int(match.group(1)) if match else int(raw.get("sinkLine") or 0)
         if not file_ or not line:
             stages.append(StageRecord(f"I2.hop{hop.index}", False, "a hop carries no sink location"))
-            return {"failure": "WRITE_NOT_REACHED", "summary": "a hop carries no sink location"}
+            return {
+                "failure": "WRITE_NOT_REACHED",
+                "failed_hop": hop.index,
+                "summary": "a hop carries no sink location",
+            }
         try:
             source = await kernel.call(
                 "source_read",
@@ -2353,63 +2967,140 @@ async def _walk_hops(
             if isinstance(item, dict)
         )
         params = [str(item) for item in raw.get("params") or [] if str(item)]
-        notes.pop("request_template", None)
-        _forms, _candidates, _column_params, _page, failed = await _stage_i2_entry(
-            kernel=kernel,
-            base_url=base_url,
-            sink=sink,
-            sink_file=file_,
-            sink_line=line,
-            raw_slice=raw,
-            text=text,
-            params=params,
-            verify_url=verify_url,
-            notes=notes,
-            stages=stages,
-            prior=prior_facts(notes),
-        )
-        if failed:
-            stages.append(StageRecord(f"I2.hop{hop.index}", False, str(failed)))
-            return {"failure": failed}
-        template_raw = notes.get("request_template")
-        if not isinstance(template_raw, dict):
-            stages.append(StageRecord(f"I2.hop{hop.index}", False, "no request template"))
-            return {"failure": "NO_HTTP_ENTRY"}
-        try:
-            template = parse_template(template_raw, base_url=base_url)
-        except TemplateError as exc:
-            stages.append(StageRecord(f"I2.hop{hop.index}", False, str(exc)))
-            return {"failure": "NO_HTTP_ENTRY"}
-        query = bind_step_ids(template.query, hop.binds, ids)
-        params_bound = bind_step_ids(template.params, hop.binds, ids)
-        bound = RequestTemplate(
-            method=template.method,
-            url=template.url,
-            query=query,
-            params=params_bound,
-            account=template.account,
-            why=template.why,
-        )
-        sent = await _send_hop(
-            kernel=kernel,
-            case_id=case_id,
-            base_url=base_url,
-            sink_file=file_,
-            sink_line=line,
-            template_raw=template_raw,
-            template=bound,
-            payload=marked if hop.value else None,
-            text=text,
-            notes=notes,
-            stages=stages,
-            hop_index=hop.index,
-        )
-        if sent is None:
-            stages.append(StageRecord(f"I2.hop{hop.index}", False, "the hop request could not be built"))
-            return {"failure": "NO_HTTP_ENTRY"}
-        if not sent.get("executed"):
+        chain_hint = _chain_dataflow_hint(notes, hop.index, len(hops))
+        hop_evidence = _hop_evidence_text(notes)
+        feedback = ""
+        sent: dict[str, Any] | None = None
+        for _attempt in range(3):
+            notes.pop("request_template", None)
+            _forms, _candidates, _column_params, _page, failed = await _stage_i2_entry(
+                kernel=kernel,
+                base_url=base_url,
+                sink=sink,
+                sink_file=file_,
+                sink_line=line,
+                raw_slice=raw,
+                text=text,
+                params=params,
+                verify_url=verify_url,
+                notes=notes,
+                stages=stages,
+                feedback=feedback,
+                prior=prior_facts(notes),
+                carries_payload=bool(hop.value),
+                chain_hint=chain_hint,
+                hop_evidence=hop_evidence,
+            )
+            if failed:
+                stages.append(StageRecord(f"I2.hop{hop.index}", False, str(failed)))
+                return {"failure": failed, "failed_hop": hop.index, "summary": str(failed)}
+            template_raw = notes.get("request_template")
+            if not isinstance(template_raw, dict):
+                stages.append(StageRecord(f"I2.hop{hop.index}", False, "no request template"))
+                return {
+                    "failure": "NO_HTTP_ENTRY",
+                    "failed_hop": hop.index,
+                    "summary": "no request template",
+                }
+            try:
+                template = parse_template(template_raw, base_url=base_url)
+            except TemplateError as exc:
+                stages.append(StageRecord(f"I2.hop{hop.index}", False, str(exc)))
+                return {
+                    "failure": "NO_HTTP_ENTRY",
+                    "failed_hop": hop.index,
+                    "summary": str(exc),
+                }
+            _record_hop_deviation(notes, hop.index, template_raw)
+            query = bind_step_ids(template.query, hop.binds, ids)
+            params_bound = bind_step_ids(template.params, hop.binds, ids)
+            bound = RequestTemplate(
+                method=template.method,
+                url=template.url,
+                query=query,
+                params=params_bound,
+                account=template.account,
+                why=template.why,
+            )
+            captured = {
+                int(item.get("hop", -1))
+                for item in notes.get("pre_images") or []
+                if isinstance(item, dict)
+            }
+            if hop.index not in captured:
+                await _capture_pre_image(
+                    kernel,
+                    case_id=case_id,
+                    hop_index=hop.index,
+                    template_raw=template_raw,
+                    notes=notes,
+                )
+            sent = await _send_hop(
+                kernel=kernel,
+                case_id=case_id,
+                base_url=base_url,
+                sink_file=file_,
+                sink_line=line,
+                template_raw=template_raw,
+                template=bound,
+                payload=marked if hop.value else None,
+                text=text,
+                notes=notes,
+                stages=stages,
+                hop_index=hop.index,
+            )
+            if sent is None:
+                stages.append(StageRecord(f"I2.hop{hop.index}", False, "the hop request could not be built"))
+                return {
+                    "failure": "NO_HTTP_ENTRY",
+                    "failed_hop": hop.index,
+                    "summary": "the hop request could not be built",
+                }
+            if sent.get("executed"):
+                break
+            feedback = _hop_failure_feedback(sent, file_, line, notes)
+            notes["hop_reinvestigate"] = int(notes.get("hop_reinvestigate") or 0) + 1
+        if sent is None or not sent.get("executed"):
             stages.append(StageRecord(f"I5.hop{hop.index}", False, "never reached its write point"))
-            return {"failure": "WRITE_NOT_REACHED"}
+            return {
+                "failure": "WRITE_NOT_REACHED",
+                "failed_hop": hop.index,
+                "summary": "never reached its write point",
+            }
+        hop_probe = _hop_write_probe(sent, file_, line, str(sent.get("tag") or tag))
+        hop_probe["hop"] = hop.index
+        notes.setdefault("hop_probes", []).append(hop_probe)
+        # The last hop is the one I6 and I0.5 accept against.
+        notes["i5_write_probe"] = hop_probe
+        if hop_probe["tag"]:
+            notes.setdefault("attempt_tags", []).append(hop_probe["tag"])
+            notes["attempt_tag"] = hop_probe["tag"]
+        writes = [query for query in (sent.get("queries") or []) if query.get("write")]
+        for query in writes:
+            write = query.get("write") or {}
+            hop_table = str(write.get("table") or "")
+            if not hop_table:
+                continue
+            targets = notes.setdefault("hop_write_targets", [])
+            entry = next(
+                (item for item in targets if item.get("table") == hop_table), None
+            )
+            if entry is None:
+                entry = {"table": hop_table, "columns": []}
+                targets.append(entry)
+            for column in write.get("columns") or []:
+                if str(column) and str(column) not in entry["columns"]:
+                    entry["columns"].append(str(column))
+        if writes:
+            notes["payload_write_sql"] = [
+                {
+                    "sql": query.get("sql"),
+                    "last_insert_id": query.get("last_insert_id"),
+                    "affected_rows": query.get("affected_rows"),
+                    "write": query.get("write"),
+                }
+                for query in writes
+            ]
         inserted = 0
         for query_doc in sent.get("queries") or []:
             write = query_doc.get("write") or {}
@@ -3026,17 +3717,37 @@ async def _stage_i5_deliver(
         # I5 only sends the request I2 named, one hop at a time.
         stage("I5", False, "I2 named no request template")
         return None, {}, payload, "ENV_ERROR"
-    hop_walk = await _walk_hops(
-        kernel=kernel,
-        case_id=case_id,
-        base_url=base_url,
-        hops=hops,
-        payload=payload,
-        tag=tag,
-        verify_url=verify_url,
-        notes=notes,
-        stages=stages,
-    )
+    hop_start = 0
+    hop_walk: dict[str, Any] = {}
+    for _rollback in range(2):
+        hop_walk = await _walk_hops(
+            kernel=kernel,
+            case_id=case_id,
+            base_url=base_url,
+            hops=hops,
+            payload=payload,
+            tag=tag,
+            verify_url=verify_url,
+            notes=notes,
+            stages=stages,
+            start=hop_start,
+        )
+        if not hop_walk.get("failure"):
+            break
+        failed_hop = int(hop_walk.get("failed_hop") or 0)
+        deviation = _earliest_deviation(notes, before=failed_hop)
+        if len(hops) < 2 or deviation is None or deviation >= failed_hop or _rollback:
+            break
+        notes["hop_rollback"] = {
+            "from": deviation,
+            "failed_hop": failed_hop,
+            "why": "the earliest hop whose request departed from the I1 direction",
+        }
+        stage("I1.rollback", True, f"retrying from hop {deviation}")
+        await _cleanup_hop_tags(
+            kernel, case_id=case_id, notes=notes, from_hop=deviation
+        )
+        hop_start = deviation
     if hop_walk.get("failure"):
         stage("I5", False, str(hop_walk.get("summary") or "a hop did not reach its write point"))
         return None, dict(hop_walk.get("submitted") or {}), payload, str(hop_walk["failure"])
@@ -3123,6 +3834,17 @@ async def _refresh_tokens(
             values[item.name] = item.value
             names.append(item.name)
     return names
+
+
+def _merge_query(url: str, values: dict[str, str]) -> str:
+    """Return ``url`` with ``values`` replacing the same query keys."""
+
+    if not (url and values):
+        return url
+    parsed = urlsplit(url)
+    query = dict(parse_qsl(parsed.query, keep_blank_values=True))
+    query.update(values)
+    return urlunsplit(parsed._replace(query=urlencode(query)))
 
 
 def _params_from_constraint(item: dict[str, str]) -> dict[str, str]:
@@ -3819,8 +4541,15 @@ async def _stage_i0_5_constraints(
         return data if isinstance(data, dict) else {}
 
     accepted: list[list[dict[str, str]]] = []
+    gave_up: list[str] = []
 
     def _accept(reply: dict[str, Any]) -> tuple[bool, str]:
+        if reply.get("give_up"):
+            why = str(reply.get("why") or "").strip()
+            if not why:
+                return False, "say why you give up in one line under 'why'"
+            gave_up.append(why)
+            return True, ""
         found = accept_constraints(reply)
         if not found:
             return False, (
@@ -3852,10 +4581,29 @@ async def _stage_i0_5_constraints(
         },
         ensure_ascii=False,
     )
+    trigger_request = notes.get("trigger_read_request") or {}
+    i6 = notes.get("i6_probe") or {}
+    i6_request = {
+        key: i6.get(key)
+        for key in ("url", "method", "params", "status", "error")
+        if i6.get(key) not in (None, "", {})
+    }
     context_parts = [
         f"sink: {sink_file}:{sink_line}",
         "trigger read slice: " + slice_text,
-        "raw probe output of both runs:" + chr(10) + evidence,
+        "source A — the trigger agent's read request and the statements it ran: "
+        + json.dumps(trigger_request, ensure_ascii=False)
+        + chr(10)
+        + "source A statements (truncated): "
+        + (trigger_read_sql[:1500] or "(none)")
+        + chr(10)
+        + "source A rows (truncated): "
+        + json.dumps((notes.get("read_rows") or [])[:3], ensure_ascii=False, default=str)[:1200],
+        "source B — this inject run's own read request (I6) and what it ran: "
+        + json.dumps(i6_request, ensure_ascii=False),
+        "source B statements and rows, and the write evidence of both runs:"
+        + chr(10)
+        + evidence,
     ]
     carried = notes.get("payload_write_sql") or []
     if carried:
@@ -3898,6 +4646,23 @@ async def _stage_i0_5_constraints(
                 + json.dumps(write_probe_rows[:3], ensure_ascii=False, default=str)
             )
         context_parts.append(chr(10).join(block))
+    hop_targets = [
+        item for item in notes.get("hop_write_targets") or [] if isinstance(item, dict)
+    ]
+    if hop_targets:
+        last = hop_targets[-1]
+        context_parts.append(
+            "the last hop stored the payload through "
+            + str(last.get("table") or "?")
+            + "."
+            + ", ".join(str(name) for name in last.get("columns") or [])
+        )
+    read_page = ""
+    if isinstance(notes.get("read_evidence"), dict):
+        read_page = str(notes["read_evidence"].get("read_url") or "")
+    read_page = str(notes.get("read_url") or read_page or "")
+    if read_page:
+        context_parts.append("the read page the trigger used: " + read_page)
     previous = [str(item) for item in notes.get("i0_5_previous") or []]
     if previous:
         context_parts.append("constraints tried before (still hidden):" + chr(10) + chr(10).join(previous))
@@ -3907,13 +4672,19 @@ async def _stage_i0_5_constraints(
         agent="inject",
         stage="I0.5 extra constraints",
         task=(
-            "The row this case wrote is in the database but the read page does "
-            "not show it, while the same page did show the trigger run's row. "
-            "Compare the two runs' raw evidence, the slice and the source, and "
-            "name the conditions that must additionally hold for the row to be "
-            "rendered. Return constraints that a real request or a real "
-            "application action can satisfy; they must not write the sink column "
-            "directly."
+            "The payload this case stored is in the database (see the last hop's "
+            "write point and the rows that carry the tag below), but the read page "
+            "did not execute a statement that returned it, while the same page did "
+            "show the trigger run's row. Compare the raw evidence of both runs, the "
+            "slice and the source, and decide what must additionally hold for the "
+            "page to render the stored payload: the database state (kind=sql) or "
+            "the read request that selects the row/page (kind=request). Both kinds "
+            "are valid; choose the one the evidence supports. Constraints must be "
+            "satisfiable by a real request or a real application action and must "
+            "not write the sink column directly. If the evidence shows no request "
+            "or database state a user could set makes the page render the stored "
+            "payload, set give_up to true and explain in one line instead of "
+            "inventing a constraint."
         ),
         context=chr(10).join(context_parts),
         tools=[
@@ -3929,13 +4700,22 @@ async def _stage_i0_5_constraints(
             '{"constraints": [{"kind": "request|sql", "constraint": "<what must '
             'hold>", "read_point": "<file:line of the read query>", "table": '
             '"<table when kind=sql>", "column": "<column>", "wanted": "<value>", '
-            '"action": "<how a user satisfies it>", "why": "<evidence>"}]}'
+            '"action": "<how a user satisfies it>", "why": "<evidence>"}], '
+            '"give_up": "<true when no extra constraint can render the payload>", '
+            '"why": "<one line on why giving up>"}'
         ),
         validate=_accept,
         notes=notes,
         prior=prior_facts(notes, db=True),
     )
     constraints = accepted[-1] if accepted else []
+    if gave_up:
+        why = gave_up[-1]
+        notes["i0_5_give_up"] = why
+        stages.append(
+            StageRecord(stage="I0.5", ok=False, note=("GAVE_UP: " + why)[:250])
+        )
+        return [], "GIVE_UP"
     stages.append(
         StageRecord(
             stage="I0.5",
@@ -3987,6 +4767,7 @@ async def _run_inject(
     chain_only: bool = False,
     run_id: str = "",
     read_slice_id: str = "",
+    read_notes: dict[str, Any] | None = None,
 ) -> InjectResult:
     kernel = Kernel(
         profile="inject", budget=budget, client=client or LocalToolClient(profile="inject")
@@ -3997,6 +4778,43 @@ async def _run_inject(
     notes = result.notes
     if read_sql:
         notes["read_sql"] = read_sql
+    if read_notes:
+        # The trigger's own read evidence, kept together with the request it
+        # came from, so I0.5 can tell it apart from this run's own probe.
+        notes["trigger_read_request"] = {
+            key: read_notes.get(key)
+            for key in ("read_url", "read_location", "page_status")
+            if read_notes.get(key) not in (None, "")
+        }
+        if read_notes.get("read_rows"):
+            notes["read_rows"] = list(read_notes["read_rows"])[:5]
+        sql_text = read_notes.get("read_sql")
+        if sql_text and not read_sql:
+            if isinstance(sql_text, list):
+                notes["read_sql"] = [str(item)[:4000] for item in sql_text[:4]]
+            else:
+                notes["read_sql"] = str(sql_text)[:4000]
+        evidence = read_notes.get("read_evidence")
+        if isinstance(evidence, dict):
+            reads = []
+            for read in (evidence.get("reads") or [])[:4]:
+                if not isinstance(read, dict):
+                    continue
+                reads.append(
+                    {
+                        "file": read.get("file"),
+                        "line": read.get("line"),
+                        "sql": str(read.get("sql") or "")[:1500],
+                        "rows": (read.get("rows") or [])[:3],
+                        "row_count": read.get("row_count"),
+                    }
+                )
+            notes["read_evidence"] = {
+                "reads": reads,
+                "statements": [
+                    str(item)[:1500] for item in (evidence.get("statements") or [])[:4]
+                ],
+            }
         if read_slice:
             notes["read_slice"] = read_slice
     if read_trace:
@@ -4120,6 +4938,30 @@ async def _run_inject(
         result.verdict = path_failure
         return await _finish(kernel, result)
     assert target is not None
+
+    planned_hops = build_hops(copy_paths=copy_paths, chain_steps=chain_steps)
+    if len(planned_hops) > 1:
+        read_rows_ctx: list[Any] = []
+        evidence_doc = notes.get("read_evidence")
+        if isinstance(evidence_doc, dict):
+            for read in evidence_doc.get("reads") or []:
+                rows = read.get("rows") if isinstance(read, dict) else None
+                if isinstance(rows, list):
+                    read_rows_ctx.extend(rows[:3])
+        await _stage_i1_chain_dataflow(
+            kernel=kernel,
+            hops=planned_hops,
+            payload=str(read_payload or payload_base or ""),
+            read_sql=read_sql,
+            read_rows=read_rows_ctx,
+            notes=notes,
+            stages=stages,
+        )
+        _stage_trace(
+            notes,
+            "I1.dataflow",
+            str((notes.get("chain_dataflow") or {}).get("why") or ""),
+        )
 
     schema_text = ""
     try:
@@ -4355,8 +5197,19 @@ async def _run_inject(
         )
         if failure or not found:
             _stage_trace(notes, "I0.5", "no extra constraint", failure or "none found")
+            if failure == "GIVE_UP":
+                notes["abandoned"] = {
+                    "stage": "I0.5",
+                    "why": str(notes.get("i0_5_give_up") or "")[:500],
+                }
+                result.verdict = "INFEASIBLE"
             break
         _stage_trace(notes, "I0.5", f"found {len(found)} constraints: " + "; ".join(item["constraint"] for item in found))
+        if os.environ.get("TIA_DEBUG"):
+            print(
+                "[i0.5] constraints=" + json.dumps(found, ensure_ascii=False)[:600],
+                flush=True,
+            )
         request_params: dict[str, str] = {}
         sql_items: list[dict[str, str]] = []
         for item in found:
@@ -4502,7 +5355,14 @@ async def _run_inject(
         merged_values = dict(verify_values or {})
         merged_values.update(request_params)
         verify_values = merged_values
+        verify_url = _merge_query(str(verify_url or ""), request_params)
         notes["i0_5_request_params"] = request_params
+        if os.environ.get("TIA_DEBUG"):
+            print(
+                f"[i0.5] request_params={request_params} "
+                f"verify_url={verify_url} sql_items={len(sql_items)}",
+                flush=True,
+            )
         verdict = await _stage_i6_accept(
             kernel=kernel,
             case_id=result.case_id,
@@ -4577,6 +5437,7 @@ async def run_inject(
     chain_only: bool = False,
     run_id: str = "",
     read_slice_id: str = "",
+    read_notes: dict[str, Any] | None = None,
 ) -> InjectResult:
     """Run the inject agent and always remove the rows it wrote through the app.
 
@@ -4616,6 +5477,7 @@ async def run_inject(
             chain_only=chain_only,
             run_id=run_id,
             read_slice_id=read_slice_id,
+            read_notes=read_notes,
         )
     finally:
         state = _ACTIVE_CLEANUP.get()

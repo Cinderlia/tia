@@ -11,7 +11,9 @@ returns it with its score lowered.
 from __future__ import annotations
 
 import asyncio
+import os
 import time
+import traceback
 from collections.abc import Callable
 from typing import Any
 
@@ -127,6 +129,8 @@ async def inject_worker(
                 read_notes=ctx.get("read_notes"),
             )
         except Exception:  # noqa: BLE001 - one bad candidate must not kill the lane
+            if os.environ.get("TIA_DEBUG"):
+                traceback.print_exc()
             store.requeue_injection_item(str(item["item_id"]), delta=-12)
             continue
         if outcome is None:

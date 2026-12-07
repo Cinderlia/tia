@@ -174,13 +174,13 @@ def accept_constraints(reply: Any) -> list[dict[str, str]]:
             "constraint": constraint,
             "evidence": _clean(item.get("evidence")),
             "why": _clean(item.get("why")),
+            "action": _clean(item.get("action")),
         }
         if kind == "sql":
             table = _clean(item.get("table"), 64)
             column = _clean(item.get("column"), 64)
             wanted = _clean(item.get("wanted"), 200)
             row.update({"table": table, "column": column, "wanted": wanted})
-            row["action"] = _clean(item.get("action"))
             point = _clean(item.get("read_point"), 200)
             if re.fullmatch(r"(.+):(\d+)", point):
                 row["read_point"] = point

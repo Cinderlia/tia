@@ -36,6 +36,7 @@ from tia.cap.read_evidence import collect_slice_read_sql
 from tia.cap.schema import fetch_brief, render_brief
 from tia.cap.send import RequestTemplate, TemplateError, parse_template, send_request
 from tia.cap.session import renew_session
+from tia.cap.slice_view import slice_view
 from tia.cap.sql_escape import compare_arms
 from tia.cap.tags import TAG_CHARS, TAG_SLOT, attach_tag, roll_tag
 from tia.cap.trace import trace_targets as build_trace_targets
@@ -736,6 +737,7 @@ async def _stage_p1_read_page(state: _TriggerState) -> TriggerResult | None:
         "slice read points (declared): "
         + (", ".join(f"{item['file']}:{item['line']}" for item in declared) or "(none)"),
         f"slice sink point (declared): {sink['file']}:{sink['line']}",
+        slice_view(state.slice_doc),
     ]
     flow_hint = str((state.flow or {}).get("read_url") or "")
     observed = candidate_lines(load_map(), file=state.sink_file, line=state.sink_line)
@@ -999,6 +1001,7 @@ async def _stage_p4_craft(
     context_parts = [
         f"sink: {state.sink.get('file')}:{state.sink.get('line')}",
         f"sink code: {state.sink.get('code')}",
+        slice_view(state.slice_doc),
         f"executed read sql: {sql_text}",
         f"returned rows: {json.dumps(rows, ensure_ascii=False, default=str)[:2000]}",
         f"read proven: {bool(reads)}",

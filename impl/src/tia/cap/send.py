@@ -84,6 +84,16 @@ def is_token(name: str) -> bool:
     return normalized in TOKEN_NAMES or "nonce" in normalized
 
 
+_TOKEN_SHAPE = re.compile(r"^(?:[A-Za-z0-9_\-\.]{20,128}|[a-f0-9]{8,16})$")
+
+
+def looks_like_token(value: str) -> bool:
+    """A value shaped like a nonce/token, not a name or a path."""
+
+    text = value.strip()
+    return bool(text) and bool(_TOKEN_SHAPE.match(text))
+
+
 def _origin(url: str) -> tuple[str, str]:
     parts = urlsplit(url)
     return parts.scheme.lower(), parts.netloc.lower()
@@ -163,8 +173,9 @@ async def page_tokens(
     account: str = "",
     params: dict[str, Any] | None = None,
     expected_action: str = "",
-) -> tuple[dict[str, str], dict[str, Any]]:
-    """Read the entry page; return its tokens and the form that posts there."""
+) -> tuple[dict[str, str], dict[str, Any], list[str]]:
+    """Read the entry page; return its tokens, the form that posts there, and
+    token-shaped attribute values (rel/data-nonce and similar) as fallbacks."""
 
     arguments: dict[str, Any] = {"url": url, "method": "GET"}
     if params:
@@ -174,9 +185,9 @@ async def page_tokens(
     try:
         page = await kernel.call("http_request", arguments)
     except (ToolCallError, ToolError):
-        return {}, {}
+        return {}, {}, []
     if int((page or {}).get("status") or 0) >= 400:
-        return {}, {}
+        return {}, {}, []
     body = str((page or {}).get("body") or "")
     found: dict[str, str] = {}
     for tag in re.findall(r"<input\b[^>]*>", body, re.I):
@@ -192,7 +203,17 @@ async def page_tokens(
         for name, values in parsed.items():
             if values and is_token(name):
                 found.setdefault(name, values[0])
-    return found, observed_form(body, page_url=url, expected_action=expected_action)
+    extras: list[str] = []
+    attributes = re.findall(
+        r'(?:rel|data-nonce|data-security|data-token|data-csrf)\s*=\s*"([^"]{6,160})"',
+        body,
+        re.I,
+    )
+    for attribute in attributes:
+        value = unescape(attribute).strip()
+        if looks_like_token(value) and value not in extras:
+            extras.append(value)
+    return found, observed_form(body, page_url=url, expected_action=expected_action), extras
 
 
 def observed_form(
@@ -359,6 +380,20 @@ def _carries_a_value(value: Any) -> bool:
     )
 
 
+def _unset_token(value: Any) -> bool:
+    """True when a token field holds nothing usable, only its name or a note."""
+    text = str(value or "").strip()
+    if not text or not _carries_a_value(text):
+        return True
+    if "{{payload" in text.lower():
+        return True
+    lowered = text.lower()
+    if any(word in lowered for word in ("nonce", "csrf", "xsrf")):
+        # A description of the token, not the token itself.
+        return True
+    return not looks_like_token(text)
+
+
 async def send_request(
     kernel: Kernel,
     template: RequestTemplate,
@@ -374,16 +409,20 @@ async def send_request(
     """Send the template once; arm the write point around it when known."""
     query = dict(template.query)
     params = dict(template.params)
-    plain_query = {
-        name: value for name, value in query.items() if not has_placeholder(value)
-    }
     tokens_added: list[str] = []
-    if fill_tokens:
-        tokens, seen_form = await page_tokens(
+    seen_form: dict[str, Any] = {}
+    attribute_tokens: list[str] = []
+    for bucket in (query, params):
+        for name in list(bucket):
+            if is_token(name) and _unset_token(bucket.get(name)):
+                # A field name, a placeholder or a description of a token is
+                # not a token; treat it as missing so a real value can replace it.
+                bucket[name] = ""
+    if fill_tokens and template.form_page:
+        tokens, seen_form, attribute_tokens = await page_tokens(
             kernel,
-            url=template.form_page or template.url,
+            url=template.form_page,
             account=template.account,
-            params=plain_query if not template.form_page else None,
             expected_action=template.url,
         )
         for name, token in tokens.items():
@@ -394,6 +433,13 @@ async def send_request(
             else:
                 params[name] = token
             tokens_added.append(name)
+        if attribute_tokens:
+            for bucket in (query, params):
+                for name in list(bucket):
+                    if not is_token(name) or _carries_a_value(bucket.get(name)):
+                        continue
+                    bucket[name] = attribute_tokens[0]
+                    tokens_added.append(name)
     fields_added: list[str] = []
     values = {**query, **params}
     identity: dict[str, str] = {}
@@ -404,7 +450,7 @@ async def send_request(
             break
     fields: dict[str, str] = {}
     pages: list[dict[str, Any]] = []
-    candidates = [template.form_page, template.url] if template.form_page else [template.url]
+    candidates = [template.form_page] if template.form_page else []
     for page_url in candidates:
         status, body = await fetch_page(
             kernel, url=page_url, account=template.account
