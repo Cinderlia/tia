@@ -5260,7 +5260,15 @@ async def _run_inject(
         state=state,
     )
 
-    _stage_trace(notes, "I6", f"tag_in_db={notes.get('tag_in_db')} tag_in_page={notes.get('tag_in_page')} executable={notes.get('executable')}", verdict)
+    _execution = notes.get("execution")
+    _chrome_state = _execution.get("executed") if isinstance(_execution, dict) else None
+    _stage_trace(
+        notes,
+        "I6",
+        f"tag_in_db={notes.get('tag_in_db')} tag_in_page={notes.get('tag_in_page')} "
+        f"static_executable={notes.get('executable')} chrome_executed={_chrome_state}",
+        verdict,
+    )
 
     # ---- I0.5 extra constraints: the row is stored but the page filters it ----
     kernel.reset_budget()
