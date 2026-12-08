@@ -327,7 +327,11 @@ A write reaches the read in two equally valid shapes:
 The trigger usually proves reachability with an UPDATE on a row it can edit; the injection agent
 may instead INSERT a new row. Both count as a direct write. Never lower a score because a
 candidate creates a new row, or because it does not modify the exact row the read proved. Judge
-reachability of the rendered column, not identity of the row.
+reachability of the rendered column, not identity of the row. A read whose WHERE pins a specific
+row (for example ``ID = 1``) is not a constraint either: trigger UPDATE followed by inject INSERT
+is the normal shape, so do not downrank an INSERT because the pinned row would not be the new row.
+The 65-80 INSERT band is for missing status or ownership columns the candidate does not set, never
+for a WHERE that names a row.
 
 For every candidate reply with JSON only:
 {"candidates":[{"slice_id":"...","decision":"keep|exclude","score":0,"reason":"one short sentence","payload_field":"where this write places the payload, in natural language","consumes":"where this write takes the payload from, in natural language"}]}

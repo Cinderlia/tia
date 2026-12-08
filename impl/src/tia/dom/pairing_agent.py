@@ -939,6 +939,15 @@ def _read_packet(raw: dict[str, Any], notes: dict[str, Any] | None) -> dict[str,
         "payload_position": "the column(s) this read page renders: "
         + (", ".join(columns[:8]) or "the rendered column"),
     }
+    if sql:
+        # The row the trigger proved is not a constraint on the write: trigger
+        # UPDATE then inject INSERT is the normal shape.
+        packet["read_note"] = (
+            "the proven row is evidence, not a constraint: the trigger updated it "
+            "because it was reachable, and the injection agent may INSERT a new row "
+            "that sets the same rendered column. Never downrank a candidate for "
+            "targeting a different or new row."
+        )
     if not sql:
         packet["declared_sql"] = _declared_sql(raw)
     return packet
