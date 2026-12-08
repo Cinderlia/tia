@@ -17,6 +17,7 @@ import contextlib
 import difflib
 import hashlib
 import json
+import os
 import re
 import time
 from dataclasses import dataclass
@@ -42,6 +43,15 @@ from tia.schemas.envelope import ErrorCode, ToolError
 
 MAX_ENTRIES = 300
 MAX_TRACE_LINES = 200_000
+
+
+def _unique_output(prefix: str, case_id: str) -> str:
+    """A trace name two requests in the same millisecond cannot share."""
+
+    now = time.time_ns()
+    case = "".join(ch if ch.isalnum() else "-" for ch in case_id[-6:])
+    return f"{prefix}-{now // 1_000_000}-{now % 1_000_000:06d}-{os.getpid()}-{case}"
+
 _LINE_RE = re.compile(r"^(?P<file>.*?):(?P<line>\d+) \| op=(?P<op>[A-Za-z0-9_]+)(?P<rest>.*)$")
 _PC_RE = re.compile(r" \| pc=(-?\d+)")
 _DEPTH_RE = re.compile(r" \| depth=(\d+)")
@@ -317,7 +327,7 @@ async def trace_run(arguments: dict[str, Any]) -> ToolOutput:
     adapter = OpcodeTraceAdapter()
     try:
         canonical = adapter.normalize_name(
-            params.output or f"trace-{int(time.time() * 1000)}-{params.case_id[-6:]}.log"
+            params.output or f"{_unique_output('trace', params.case_id)}.log"
         )
     except TraceConfigError as exc:
         raise _bad(str(exc)) from exc
@@ -457,7 +467,7 @@ class TraceProbe:
                 for item in self.targets
             ]
             canonical = self._adapter.normalize_name(
-                f"probe-{int(time.time() * 1000)}-{self.case_id[-6:]}.log"
+                f"{_unique_output('probe', self.case_id)}.log"
             )
             self._adapter.arm(
                 TraceRequest(

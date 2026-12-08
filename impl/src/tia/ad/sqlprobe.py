@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import secrets
 import shutil
@@ -30,8 +31,11 @@ DEFAULT_BASE = Path("/tmp") / PROBE_BASE
 SPEC_NAME = "spec.json"
 RESULT_PREFIX = "result-"
 MAX_TARGETS = 16
+MAX_RESULTS = 64
 PROBE_ID_LEN = 12
 PROBE_ID_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789"
+
+logger = logging.getLogger(__name__)
 
 
 class ProbeConfigError(ValueError):
@@ -132,8 +136,16 @@ class SqlProbeAdapter:
         shutil.rmtree(directory, ignore_errors=True)
         return existed
 
-    def read_results(self, probe_id: str, since: float = 0.0) -> list[dict[str, Any]]:
-        """Read every result of this probe with ``request_time >= since``."""
+    def read_results(
+        self, probe_id: str, since: float = 0.0, limit: int = MAX_RESULTS
+    ) -> list[dict[str, Any]]:
+        """Every result of this probe inside the arm window, oldest first.
+
+        One arm may send several requests (a form page, then the submit), so
+        every result is kept.  The window drops files of an older arm, the
+        ``(pid, request_time)`` pair removes a file seen twice, and the order
+        follows the requests, not the directory listing.
+        """
 
         try:
             directory = self.probe_dir(probe_id)
@@ -144,6 +156,7 @@ class SqlProbeAdapter:
         except OSError:
             return []
         results: list[dict[str, Any]] = []
+        seen: set[tuple[int, float]] = set()
         for path in paths:
             try:
                 parsed = json.loads(path.read_text(encoding="utf-8"))
@@ -157,7 +170,25 @@ class SqlProbeAdapter:
                 stamp = 0.0
             if stamp and stamp < since:
                 continue
+            try:
+                pid = int(parsed.get("pid") or 0)
+            except (TypeError, ValueError):
+                pid = 0
+            key = (pid, stamp)
+            if key in seen:
+                continue
+            seen.add(key)
             results.append(parsed)
+        results.sort(key=lambda item: (float(item.get("request_time") or 0.0),
+                                       int(item.get("pid") or 0)))
+        if limit > 0 and len(results) > limit:
+            logger.warning(
+                "probe %s produced %d results, keeping the first %d",
+                probe_id,
+                len(results),
+                limit,
+            )
+            results = results[:limit]
         return results
 
     def read_spec(self, probe_id: str) -> dict[str, Any] | None:
