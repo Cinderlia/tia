@@ -196,6 +196,10 @@ VALUE may be an integer, a string or a boolean; the application may pass it
 through the request, a cast or a default. Do not reward a slice just because it
 mentions the table.
 
+This request is not about carrying the payload through a request field: a
+filter, escape, validation or cast on an input must not lower a score here.
+The only question is whether the slice can set TABLE.COLUMN to VALUE.
+
 Drop a candidate only when the statement clearly writes a different column:
 that is a mismatch you can prove. When the table or column cannot be read
 because the names are assembled dynamically, passed through variables, or the

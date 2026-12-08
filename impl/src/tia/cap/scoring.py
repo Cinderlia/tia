@@ -339,6 +339,14 @@ Score is the feasibility of this write reaching the read's rendered column:
 30-44  writes the read table but only a column the sink does not render
 0-29   writes a different table, or only a constant or counter value
 
+Input filtering lowers the score, but only on the payload's own field. When the source shows the
+field that receives the payload being filtered, escaped, encoded, validated or type-cast before
+it reaches the write, subtract points inside its band (a 90-100 candidate with such a filter
+becomes 65-80) and name the filter in the reason. Filtering on another parameter of the same
+request, on a value that does not carry the payload, or on a hop that does not receive it must
+not lower the score, and an unknown filter is not evidence: when the source does not show the
+filter, keep the score. In a chain only the hop that receives the payload is judged this way.
+
 Exclude a candidate only when the statement provably:
 - writes a different table than the read renders from;
 - writes only columns that cannot reach the rendered column (for example it writes a
@@ -364,6 +372,8 @@ not better because the read page happens to query a table it writes. Look at:
   as a parameter) as the source window shows it;
 - whether the written row can be selected by the read's WHERE/ORDER, including columns the slice
   leaves unset;
+- whether the field that receives the payload is filtered, escaped or cast before the write;
+  that lowers the score, but only on that field, never on another parameter of the request;
 - whether the same application page, module, or code path performs the write the slice names.
 
 Reply with JSON only:
