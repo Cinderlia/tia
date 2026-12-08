@@ -3885,6 +3885,9 @@ def _merge_query(url: str, values: dict[str, str]) -> str:
 def _params_from_constraint(item: dict[str, str]) -> dict[str, str]:
     """Pull name=value pairs out of a request constraint's action text."""
     text = " ".join([item.get("action") or "", item.get("constraint") or "", item.get("wanted") or ""])
+    # "Send GET /?p=9008 instead of GET /?p=1" names the old value after the
+    # comparison; only the part before it describes the change to make.
+    text = re.split(r"\b(?:instead of|rather than)\b", text, maxsplit=1, flags=re.I)[0]
     pairs: dict[str, str] = {}
     for name, value in re.findall(r"([A-Za-z_][A-Za-z0-9_]*)=([^\s&,;]+)", text):
         if name.lower() in {"http", "https"}:
