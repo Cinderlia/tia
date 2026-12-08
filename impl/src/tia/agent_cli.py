@@ -246,6 +246,11 @@ def _parser() -> argparse.ArgumentParser:
         help="Inject consumers draining the global write-slice queue",
     )
     pipeline.add_argument(
+        "--pair-only",
+        action="store_true",
+        help="Publish the pairing queue and stop before any injection worker starts",
+    )
+    pipeline.add_argument(
         "--batch-size",
         type=int,
         default=25,
@@ -725,6 +730,7 @@ def _run_pipeline(args: argparse.Namespace) -> int:
                 timeout_sec=args.timeout,
                 reader=_reader(),
                 scorer=_default_scorer(),
+                pair_only=args.pair_only,
             )
         )
         chain_summary = {
@@ -851,6 +857,7 @@ def _run_pipeline(args: argparse.Namespace) -> int:
                 trigger_workers=args.trigger_workers,
                 queue_log=args.queue_log,
                 resume=args.resume,
+                pair_only=args.pair_only,
             )
         )
     finally:

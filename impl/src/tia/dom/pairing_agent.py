@@ -976,10 +976,16 @@ def _db_read_packet(
         "returned_columns": [],
         "row_samples": [],
         "note": (
-            "this write slice copies data read from the database. The payload now sits at: "
+            "This is a read-to-write slice: it reads the SQL above and writes "
+            + str(raw.get("sinkCode") or raw.get("sink") or "the sink")[:300]
+            + ". The payload reaches it only through this position, described in natural "
+            "language: "
             + (payload_position or "the previous hop's write")
-            + ". Name the column this slice reads that consumes that value (consumes) and "
-            "the field or column where this slice places the payload (payload_field)."
+            + ". Match a write slice that can put the payload into that field. The description "
+            "bounds the data flow and is usually not an exact column name, so accept a candidate "
+            "whose write plausibly fills the table or option the description names, even when the "
+            "exact SQL line is dynamic or not visible. Exclude only when the candidate provably "
+            "writes a value that cannot reach that field."
         ),
     }
 
@@ -1206,6 +1212,11 @@ async def build_llm_queue(
             if seen_key in seen:
                 continue
             seen.add(seen_key)
+            # The predecessor must fill the column this slice *reads* to take
+            # the payload, not the column this slice writes: passing the write
+            # column made the recursion pick a slice that writes the read page's
+            # own table, which is the audit path rather than the copy path.
+            consumed = str(_value.get("consumes") or "")
             child = await build_llm_queue(
                 store,
                 run_id,
@@ -1214,12 +1225,12 @@ async def build_llm_queue(
                 model=model,
                 read_packet=_db_read_packet(
                     raw,
-                    payload_position=payload_position,
+                    payload_position=consumed,
                     chain_so_far=chain_so_far
                     + [
                         {
                             "slice_id": slice_id,
-                            "payload_position": payload_position,
+                            "payload_position": consumed,
                             "reason": str(_value.get("reason") or ""),
                         }
                     ],
@@ -1250,9 +1261,15 @@ async def build_llm_queue(
                         "columns": [],
                         "score": max(1, score - 5),
                         "direction": "chain",
-                        "payload_position": payload_position,
+                        "payload_position": consumed,
                         "reasons": [
-                            f"write {predecessor} fills the source table, then {slice_id} writes the read table",
+                            (
+                                f"write {predecessor} fills the column {consumed} that {slice_id} reads, "
+                                f"then {slice_id} writes the read page"
+                                if consumed
+                                else f"write {predecessor} fills the source {slice_id} reads, "
+                                f"then {slice_id} writes the read page"
+                            ),
                             str(item.get("reasons") and item["reasons"][0] or ""),
                         ],
                         "chain": [
@@ -1264,7 +1281,7 @@ async def build_llm_queue(
                             _chain_step(
                                 {**raw, "id": slice_id},
                                 payload=False,
-                                payload_position=payload_position,
+                                payload_position=consumed,
                             ),
                         ],
                         "read_identity": identity_of(read_raw, "second"),

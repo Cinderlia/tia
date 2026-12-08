@@ -902,6 +902,7 @@ async def run_pipeline(
     scorer: Any | None = None,
     grace_sec: float = 300.0,
     resume: bool = False,
+    pair_only: bool = False,
 ) -> PipelineResult:
     """Loop over trigger/direct slices until the queue is empty or the timeout expires."""
     if mode not in MODES:
@@ -972,19 +973,22 @@ async def run_pipeline(
         factory=run_borrowed_round,
     )
 
-    stop_lane, tasks = start_workers(
-        store,
-        trigger_run_id,
-        workers=inject_workers,
-        deadline=soft_deadline,
-        base_url=base_url,
-        payload_base=payload_base,
-        budget=budget,
-        inject_client=inject_client,
-        reader=reader,
-        reports=reports,
-        outcomes=result.outcomes,
-    )
+    stop_lane = asyncio.Event()
+    tasks: list[asyncio.Task[None]] = []
+    if not pair_only:
+        stop_lane, tasks = start_workers(
+            store,
+            trigger_run_id,
+            workers=inject_workers,
+            deadline=soft_deadline,
+            base_url=base_url,
+            payload_base=payload_base,
+            budget=budget,
+            inject_client=inject_client,
+            reader=reader,
+            reports=reports,
+            outcomes=result.outcomes,
+        )
 
     probe: QueueProbe | None = None
     probe_stop: asyncio.Event | None = None
@@ -1020,8 +1024,10 @@ async def run_pipeline(
         )
         for _ in range(worker_count)
     ]
-    pool_stop = asyncio.Event()
-    pool_task = asyncio.create_task(pool.run(pool_stop))
+    pool_stop: asyncio.Event | None = None
+    if not pair_only:
+        pool_stop = asyncio.Event()
+        pool_task = asyncio.create_task(pool.run(pool_stop))
     score_stop = asyncio.Event()
     score_task = asyncio.create_task(
         _produce_loop(
@@ -1053,8 +1059,12 @@ async def run_pipeline(
                 )
     if drained:
         result.stop_reason = "DRAINED"
-    pool_stop.set()
-    await asyncio.gather(pool_task)
+    if pair_only:
+        # Only the pairing queue was asked for; nothing was injected.
+        result.stop_reason = "PAIR_ONLY"
+    if pool_stop is not None:
+        pool_stop.set()
+        await asyncio.gather(pool_task)
     await pool.close()
     result.lending = pool.stats()
     if probe_stop is not None and probe_task is not None:

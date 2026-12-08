@@ -59,6 +59,7 @@ async def run_saved_trigger(
     inject_client: Any | None = None,
     reader: Any | None = None,
     scorer: Any | None = None,
+    pair_only: bool = False,
 ) -> dict[str, Any]:
     """Pair every saved proof with the write slices, then drain the inject queue."""
 
@@ -122,6 +123,8 @@ async def run_saved_trigger(
         )
     if not queued:
         return {"queue_items": 0, "outcomes": [], "stop_reason": "NO_INJECTION_CANDIDATE"}
+    if pair_only:
+        return {"queue_items": queued, "outcomes": [], "stop_reason": "PAIR_ONLY"}
 
     deadline = time.monotonic() + max(timeout_sec, 0.0)
     stop, tasks = start_workers(

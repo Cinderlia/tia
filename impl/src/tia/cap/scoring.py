@@ -309,10 +309,12 @@ the payload: keep it only if the column it sets is the rendered one, or if it fi
 the next hop reads.
 
 The payload is placed by one hop and carried forward by the next. When the read side names
-``payload_position`` or ``chain_so_far``, the payload already sits where the previous hop put it:
-say which field or column this write reads to consume that value, and which field or column it
-writes to hand the payload to the next hop. A candidate that cannot name a concrete field or
-column does not carry the payload and must be excluded. In a chain, hop 0 is the write that enters
+``payload_position`` or ``chain_so_far``, that is a natural-language description of where the
+payload sits: use it to bound the data flow, not as an exact column name. Say where this write
+places the payload (``payload_field``) and where it takes it from (``consumes``); a description
+such as "the option value the plugin reads its settings from" is enough. Do not exclude a
+candidate merely because the SQL is dynamic or the exact column is not visible: exclude only when
+the source provably writes a value that cannot reach that field. In a chain, hop 0 is the write that enters
 the payload, middle hops move it forward, and the last hop sets the rendered column. Never start a
 chain from a slice that writes the read table directly when the payload enters through another
 table: such a slice can only be the last hop, and only if the column it sets is the rendered one.
@@ -326,7 +328,7 @@ candidate creates a new row, or because it does not modify the exact row the rea
 reachability of the rendered column, not identity of the row.
 
 For every candidate reply with JSON only:
-{"candidates":[{"slice_id":"...","decision":"keep|exclude","score":0,"reason":"one short sentence","payload_field":"the field or column where this write places the payload","consumes":"the field or column this write reads to consume the previous hop"}]}
+{"candidates":[{"slice_id":"...","decision":"keep|exclude","score":0,"reason":"one short sentence","payload_field":"where this write places the payload, in natural language","consumes":"where this write takes the payload from, in natural language"}]}
 
 Score is the feasibility of this write reaching the read's rendered column:
 90-100 UPDATE of a row the read selects, setting the rendered column
