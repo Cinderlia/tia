@@ -334,7 +334,14 @@ The 65-80 INSERT band is for missing status or ownership columns the candidate d
 for a WHERE that names a row.
 
 For every candidate reply with JSON only:
-{"candidates":[{"slice_id":"...","decision":"keep|exclude","score":0,"reason":"one short sentence","payload_field":"where this write places the payload, in natural language","consumes":"where this write takes the payload from, in natural language"}]}
+{"candidates":[{"slice_id":"...","decision":"keep|exclude","score":0,"reason":"one short sentence","payload_field":"where this write places the payload, in natural language","consumes":"where this write takes the payload from, in natural language","consumes_sql":"when candidate_write.declared_sql is present, the exact read SQL line the payload comes through, copied from that list"}]}
+
+When ``candidate_write.declared_sql`` is present the write copies from the database: name
+``consumes_sql`` by copying the read line the payload actually comes through, so the next hop is
+anchored to that statement rather than to a free-form description. ``candidate_write.dataflow``
+lists the slice's own nodes from read to sink: follow it to see which value reaches the written
+field, and anchor ``consumes_sql`` on the read statement that feeds it, not on a request parameter
+that merely appears in ``params``.
 
 Score is the feasibility of this write reaching the read's rendered column:
 90-100 UPDATE of a row the read selects, setting the rendered column
@@ -455,6 +462,7 @@ async def judge_records(
                     "reason": str(item.get("reason") or "")[:MAX_REASON],
                     "payload_field": str(item.get("payload_field") or "")[:MAX_REASON],
                     "consumes": str(item.get("consumes") or "")[:MAX_REASON],
+                    "consumes_sql": str(item.get("consumes_sql") or "")[:MAX_REASON],
                     "source": "llm",
                 }
                 by_id[item_id] = value

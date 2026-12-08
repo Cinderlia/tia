@@ -899,6 +899,19 @@ def _candidate_packet(
         "params": list(raw.get("params") or [])[:8],
         "sql_lines": _declared_sql(raw),
     }
+    nodes = [
+        {
+            "at": f"{node.get('file')}:{node.get('line')}",
+            "role": str(node.get("role") or ""),
+            "code": str(node.get("code") or "")[:220],
+        }
+        for node in (raw.get("nodes") or [])
+        if isinstance(node, dict) and str(node.get("code") or "").strip()
+    ]
+    if nodes:
+        # The dataflow that carries a value from its read to the sink: without
+        # it a copy slice looks like it only takes a request parameter.
+        packet["dataflow"] = nodes[:16]
     if not packet["sql_lines"]:
         window = _slice_source_window(reader, raw)
         if window:
@@ -1228,6 +1241,24 @@ async def build_llm_queue(
             # column made the recursion pick a slice that writes the read page's
             # own table, which is the audit path rather than the copy path.
             consumed = str(_value.get("consumes") or "")
+            consumes_sql = str(_value.get("consumes_sql") or "").strip()
+            position = consumed
+            if consumes_sql:
+                # Anchor the description to the read line the payload comes
+                # through, so the next hop is matched against that statement.
+                position = f"{consumed} (read by: {consumes_sql})"
+            elif consumed:
+                reads = [
+                    str(line.get("code") or "")
+                    for line in _declared_sql(raw)
+                    if str(line.get("role") or "") in {"sqlRead", "sqlText"}
+                ]
+                if reads:
+                    position = (
+                        f"{consumed} (payload must arrive through one of: "
+                        + " | ".join(text[:200] for text in reads[:3])
+                        + ")"
+                    )
             child = await build_llm_queue(
                 store,
                 run_id,
@@ -1236,12 +1267,12 @@ async def build_llm_queue(
                 model=model,
                 read_packet=_db_read_packet(
                     raw,
-                    payload_position=consumed,
+                    payload_position=position,
                     chain_so_far=chain_so_far
                     + [
                         {
                             "slice_id": slice_id,
-                            "payload_position": consumed,
+                            "payload_position": position,
                             "reason": str(_value.get("reason") or ""),
                         }
                     ],
@@ -1272,7 +1303,7 @@ async def build_llm_queue(
                         "columns": [],
                         "score": max(1, score - 5),
                         "direction": "chain",
-                        "payload_position": consumed,
+                        "payload_position": position,
                         "reasons": [
                             (
                                 f"write {predecessor} fills the column {consumed} that {slice_id} reads, "
