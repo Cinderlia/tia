@@ -208,6 +208,7 @@ class LlmClient:
                                 return {}
                             await asyncio.sleep(0.5 * (attempt + 1))
                             continue
+                        self._dump_reply(style=style, system=system, user=user, text=text)
                         if not text.strip():
                             # The endpoint answered 200 but the visible content
                             # is empty (thinking mode consumed the budget, or the
@@ -236,6 +237,31 @@ class LlmClient:
         except (httpx.HTTPError, ValueError) as exc:  # pragma: no cover - client bootstrap
             _LOG.debug("llm guess skipped: %s", exc)
         return {}
+
+    def _dump_reply(self, *, style: dict[str, Any], system: str, user: str, text: str) -> None:
+        """Keep the raw request/reply pair when ``TIA_LLM_DEBUG`` is set."""
+        if not os.environ.get("TIA_LLM_DEBUG"):
+            return
+        directory = os.environ.get("TIA_LLM_DEBUG_DIR", "/tmp/tia-llm-debug")
+        try:
+            os.makedirs(directory, exist_ok=True)
+            stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns() % 1_000_000:06d}"
+            path = os.path.join(directory, f"{stamp}-{self.model.replace('/', '_')}.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(
+                    {
+                        "model": self.model,
+                        "style": style,
+                        "system": system,
+                        "user": user,
+                        "reply": text,
+                    },
+                    handle,
+                    ensure_ascii=False,
+                    indent=1,
+                )
+        except OSError:
+            _LOG.debug("llm debug dump skipped")
 
     async def probe_thinking(self) -> dict[str, Any]:
         """Send one tiny request per style and report which one the model accepts."""

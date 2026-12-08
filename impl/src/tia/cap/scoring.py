@@ -378,6 +378,38 @@ order in the list.
 """
 
 
+PAIRING_RECURSIVE_PROMPT = """You are finding the write that fills the source a proven read-to-write slice consumes.
+
+``proven_read`` is a read-to-write slice: it reads a value from the database and writes that value
+into the page or a table. It is not the final read page, so the rendered column is not the target
+here. The target is the field this slice consumes: the column its own read statement returns and
+its write uses. ``proven_read.previous_slice`` is the actual slice; its ``dataflow`` nodes show
+which read feeds the written value, and ``executed_sql`` lists the statements it runs.
+
+A candidate is a write slice. Keep it only when its write can put the payload into that consumed
+field (the table, option or row the read statement reads). A candidate that instead writes the
+final rendered column of the original read page is not the predecessor of this slice: it would
+compete with the last hop, so exclude it here unless it also writes the consumed field.
+
+The candidate's own source matters: when a candidate is itself a read-to-write slice, it cannot
+be the entry of the chain (the payload cannot already be in the database); exclude it. The entry
+is a slice whose write takes the payload from a request.
+
+Reply with JSON only:
+{"candidates":[{"slice_id":"...","decision":"keep|exclude","score":0,"reason":"one short sentence","payload_field":"where this write places the payload","consumes":"where the payload comes from"}]}
+
+Score is how directly this write feeds the consumed field:
+90-100 writes the exact table/option and column the slice reads
+70-89  writes the same table or option, column not visible in the slice
+45-69  writes a table the slice reads only indirectly (meta, child, relationship)
+0-44   writes a different table or field, or only a value that cannot reach the consumed field
+
+Exclude a candidate only when its statement provably writes a different table or field than the
+one the slice consumes. Dynamic names, invisible SQL, or a missing statement are not proof: keep
+and score lower. Do not favour a candidate because of its order in the list.
+"""
+
+
 PAIRING_TIE_PROMPT = """You are re-examining candidates that the first pass scored the same, because a tie
 hides real differences. Each candidate below carries the exact SQL it executes when the slice has
 one, a source window around its sink, and the proven read statement with the rows it returned.

@@ -29,7 +29,12 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
 from tia.ad.llm import LlmClient
-from tia.cap.scoring import PAIRING_PROMPT, PAIRING_TIE_PROMPT, judge_records
+from tia.cap.scoring import (
+    PAIRING_PROMPT,
+    PAIRING_RECURSIVE_PROMPT,
+    PAIRING_TIE_PROMPT,
+    judge_records,
+)
 from tia.inf.pair_cache import PairCache, fingerprint
 from tia.orch.identity import identity_of
 from tia.orch.identity import write_identity as write_identity_of
@@ -823,7 +828,7 @@ class LlmPairingConfig:
     max_candidates: int = 60
     max_depth: int = 1
     max_chains: int = 2
-    min_keep_score: int = 20
+    min_keep_score: int = 50
 
 
 def _declared_sql(raw: dict[str, Any]) -> list[dict[str, str]]:
@@ -990,11 +995,16 @@ def _db_read_packet(
         "This is a read-to-write slice: it reads the SQL above and writes "
         + str(raw.get("sinkCode") or raw.get("sink") or "the sink")[:300]
         + ". previous_slice is the actual slice; its dataflow nodes show where the payload enters "
-        "and which field it ends in. payload_position is only the previous judge's transcription "
-        "of that data flow: a hint, not the authority - trust previous_slice and executed_sql when "
-        "the transcription disagrees. Match a write slice that can put the payload into the field "
-        "the data flow shows. Exclude a candidate that clearly writes a different table or field: "
-        "a slice that writes a post column cannot fill the plugin's settings option."
+        "and which field it ends in"
+        + (
+            ", and payload_position is the previous judge's transcription of that data flow: a "
+            "hint, not the authority - trust previous_slice and executed_sql when they disagree."
+            if payload_position
+            else "."
+        )
+        + " Match a write slice that can put the payload into the field the data flow shows. "
+        "Exclude a candidate that clearly writes a different table or field: a slice that writes "
+        "a post column cannot fill the plugin's settings option."
     )
     return {
         "read_slice": {
@@ -1178,7 +1188,8 @@ async def build_llm_queue(
             }
         )
 
-    judged = await judge_records(model, records, prompt=PAIRING_PROMPT, cache=cache)
+    judge_prompt = PAIRING_RECURSIVE_PROMPT if depth else PAIRING_PROMPT
+    judged = await judge_records(model, records, prompt=judge_prompt, cache=cache)
     kept: list[tuple[int, str, dict[str, Any]]] = []
     excluded = 0
     for record in records:
@@ -1198,6 +1209,10 @@ async def build_llm_queue(
     queue: list[dict[str, Any]] = []
     for score, slice_id, value in kept[: cfg.queue_cap]:
         raw = rows_by_id.get(slice_id, {})
+        if str(raw.get("chain") or "") == "read-to-write":
+            # A slice whose value comes from a database read cannot take the
+            # payload from the request: only a chain hop can consume it.
+            continue
         digest = hashlib.sha1(f"{run_id}|{read_id}|{slice_id}".encode()).hexdigest()[:10]
         queue.append(
             {
@@ -1229,35 +1244,20 @@ async def build_llm_queue(
             if chains >= cfg.max_chains:
                 break
             raw = rows_by_id.get(slice_id, {})
+            if str(raw.get("chain") or "") != "read-to-write":
+                # Only a read-to-write slice can be the tail of a chain.
+                continue
             if not _reads_from_database(raw):
                 continue
             seen_key = f"{depth}:{slice_id}"
             if seen_key in seen:
                 continue
             seen.add(seen_key)
-            # The predecessor must fill the column this slice *reads* to take
-            # the payload, not the column this slice writes: passing the write
-            # column made the recursion pick a slice that writes the read page's
-            # own table, which is the audit path rather than the copy path.
-            consumed = str(_value.get("consumes") or "")
-            consumes_sql = str(_value.get("consumes_sql") or "").strip()
-            position = consumed
-            if consumes_sql:
-                # Anchor the description to the read line the payload comes
-                # through, so the next hop is matched against that statement.
-                position = f"{consumed} (read by: {consumes_sql})"
-            elif consumed:
-                reads = [
-                    str(line.get("code") or "")
-                    for line in _declared_sql(raw)
-                    if str(line.get("role") or "") in {"sqlRead", "sqlText"}
-                ]
-                if reads:
-                    position = (
-                        f"{consumed} (payload must arrive through one of: "
-                        + " | ".join(text[:200] for text in reads[:3])
-                        + ")"
-                    )
+            # The previous judge's transcription of where the payload sits can
+            # name the copy slice's source row instead of the field that
+            # actually carries it. Do not pass that prose down: the next judge
+            # gets the previous slice itself and reads its dataflow.
+            position = str(_value.get("consumes") or "")
             child = await build_llm_queue(
                 store,
                 run_id,
@@ -1266,7 +1266,7 @@ async def build_llm_queue(
                 model=model,
                 read_packet=_db_read_packet(
                     raw,
-                    payload_position=position,
+                    payload_position="",
                     previous_slice=_candidate_packet(raw, slice_id),
                     chain_so_far=chain_so_far
                     + [
@@ -1292,6 +1292,11 @@ async def build_llm_queue(
                 ).hexdigest()[:10]
                 pred_row = store.get_slice(predecessor)
                 pred_raw = dict(pred_row["slice"]) if pred_row is not None else {"id": predecessor}
+                if str(pred_raw.get("chain") or "") == "read-to-write":
+                    # The chain entry must take the payload from a request;
+                    # a read-to-write predecessor would make it appear from
+                    # nowhere.
+                    continue
                 queue.append(
                     {
                         "item_id": f"iq-cp-{digest}",
@@ -1306,9 +1311,9 @@ async def build_llm_queue(
                         "payload_position": position,
                         "reasons": [
                             (
-                                f"write {predecessor} fills the column {consumed} that {slice_id} reads, "
+                                f"write {predecessor} fills the column {position} that {slice_id} reads, "
                                 f"then {slice_id} writes the read page"
-                                if consumed
+                                if position
                                 else f"write {predecessor} fills the source {slice_id} reads, "
                                 f"then {slice_id} writes the read page"
                             ),
@@ -1323,7 +1328,7 @@ async def build_llm_queue(
                             _chain_step(
                                 {**raw, "id": slice_id},
                                 payload=False,
-                                payload_position=consumed,
+                                payload_position=position,
                             ),
                         ],
                         "read_identity": identity_of(read_raw, "second"),
@@ -1334,6 +1339,7 @@ async def build_llm_queue(
                 )
                 chains += 1
 
+    queue = [item for item in queue if int(item.get("score") or 0) >= 50]
     queue.sort(key=lambda item: -int(item.get("score") or 0))
     store.replace_injection_queue(run_id, queue[: cfg.queue_cap])
     result.queue = queue[: cfg.queue_cap]
