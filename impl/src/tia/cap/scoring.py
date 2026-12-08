@@ -299,6 +299,12 @@ Treat a request-to-write slice and a database-read-to-write slice the same way: 
 application write. A database-read-to-write slice copies data from another table first, so it can
 feed the read only if that source table is populated by some other write.
 
+The payload is placed by one hop and carried forward by the next. When the read side names
+``payload_position`` or ``chain_so_far``, the payload already sits where the previous hop put it:
+say which field or column this write reads to consume that value, and which field or column it
+writes to hand the payload to the next hop. A candidate that cannot name a concrete field or
+column does not carry the payload and must be excluded.
+
 A write reaches the read in two equally valid shapes:
   UPDATE an existing row the read selects, setting the rendered column;
   INSERT a new row into the read table that sets the rendered column.
@@ -308,7 +314,7 @@ candidate creates a new row, or because it does not modify the exact row the rea
 reachability of the rendered column, not identity of the row.
 
 For every candidate reply with JSON only:
-{"candidates":[{"slice_id":"...","decision":"keep|exclude","score":0,"reason":"one short sentence"}]}
+{"candidates":[{"slice_id":"...","decision":"keep|exclude","score":0,"reason":"one short sentence","payload_field":"the field or column where this write places the payload","consumes":"the field or column this write reads to consume the previous hop"}]}
 
 Score is the feasibility of this write reaching the read's rendered column:
 90-100 UPDATE of a row the read selects, setting the rendered column
@@ -416,6 +422,8 @@ async def judge_records(
                     "score": score,
                     "band": band_of(score),
                     "reason": str(item.get("reason") or "")[:MAX_REASON],
+                    "payload_field": str(item.get("payload_field") or "")[:MAX_REASON],
+                    "consumes": str(item.get("consumes") or "")[:MAX_REASON],
                     "source": "llm",
                 }
                 by_id[item_id] = value

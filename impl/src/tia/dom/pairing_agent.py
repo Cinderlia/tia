@@ -932,6 +932,8 @@ def _read_packet(raw: dict[str, Any], notes: dict[str, Any] | None) -> dict[str,
         "returned_columns": columns[:24],
         "row_samples": samples,
         "read_notes": str(notes.get("read_url") or "")[:200],
+        "payload_position": "the column(s) this read page renders: "
+        + (", ".join(columns[:8]) or "the rendered column"),
     }
     if not sql:
         packet["declared_sql"] = _declared_sql(raw)
@@ -948,7 +950,12 @@ def _reads_from_database(raw: dict[str, Any]) -> bool:
     )
 
 
-def _db_read_packet(raw: dict[str, Any]) -> dict[str, Any]:
+def _db_read_packet(
+    raw: dict[str, Any],
+    *,
+    payload_position: str = "",
+    chain_so_far: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """The read side of a database-read-to-write slice, for the recursive call."""
     lines = _declared_sql(raw)
     sql = [line["code"] for line in lines if line["role"] == "sqlRead"]
@@ -958,27 +965,40 @@ def _db_read_packet(raw: dict[str, Any]) -> dict[str, Any]:
             "kind": str(raw.get("kind") or ""),
             "sink": str(raw.get("sinkCode") or raw.get("sink") or "")[:400],
         },
+        "payload_position": payload_position,
+        "chain_so_far": list(chain_so_far or []),
         "executed_sql": [text[:600] for text in sql[:4]],
         "declared_sql": lines,
         "returned_columns": [],
         "row_samples": [],
-        "note": "this write slice copies data read from the database; find the write that fills that source table",
+        "note": (
+            "this write slice copies data read from the database. The payload now sits at: "
+            + (payload_position or "the previous hop's write")
+            + ". Name the column this slice reads that consumes that value (consumes) and "
+            "the field or column where this slice places the payload (payload_field)."
+        ),
     }
 
 
-def _pair_key(read_raw: dict[str, Any], write_raw: dict[str, Any], depth: int) -> str:
+def _pair_key(
+    read_raw: dict[str, Any], write_raw: dict[str, Any], depth: int, hint: str = ""
+) -> str:
     return fingerprint(
         "llm-pair-v2",
         depth,
         identity_of(read_raw, "second"),
         identity_of(write_raw, "second"),
+        hint,
     )
 
 
-def _chain_step(raw: dict[str, Any], *, payload: bool) -> dict[str, Any]:
+def _chain_step(
+    raw: dict[str, Any], *, payload: bool, payload_position: str = ""
+) -> dict[str, Any]:
     return {
         "write_slice_id": str(raw.get("id") or ""),
         "payload": payload,
+        "payload_position": payload_position,
         "needs": {},
         "raw": raw,
     }
@@ -1097,12 +1117,17 @@ async def build_llm_queue(
         result.stages.append(PairingStage("R0", False, "the proven read carries no id"))
         return result
     packet = read_packet or _read_packet(read_raw, notes)
+    payload_position = str(packet.get("payload_position") or "")
+    chain_so_far = list(packet.get("chain_so_far") or [])
     result.n_slices = len(seeded_ids)
 
     records: list[dict[str, Any]] = []
     rows_by_id: dict[str, dict[str, Any]] = {}
     for slice_id, raw in zip(seeded_ids, usable, strict=False):
-        key = _pair_key(read_raw, raw, depth)
+        hint = payload_position + "|" + "|".join(
+            str(step.get("slice_id") or "") for step in chain_so_far
+        )
+        key = _pair_key(read_raw, raw, depth, hint)
         cached = cache.get("judge", key)
         if isinstance(cached, dict) and cached.get("decision") == "exclude":
             continue
@@ -1153,6 +1178,8 @@ async def build_llm_queue(
                 "score": score,
                 "direction": str(raw.get("chain") or ""),
                 "reasons": [str(value.get("reason") or "")],
+                "payload_position": str(value.get("payload_field") or ""),
+                "consumes": str(value.get("consumes") or ""),
                 "read_identity": identity_of(read_raw, "second"),
                 "write_identity": identity_of(raw, "second"),
                 "copy_paths": [],
@@ -1181,7 +1208,18 @@ async def build_llm_queue(
                 [item for item in usable_all if item is not raw],
                 [{"id": slice_id, "slice": raw}],
                 model=model,
-                read_packet=_db_read_packet(raw),
+                read_packet=_db_read_packet(
+                    raw,
+                    payload_position=payload_position,
+                    chain_so_far=chain_so_far
+                    + [
+                        {
+                            "slice_id": slice_id,
+                            "payload_position": payload_position,
+                            "reason": str(_value.get("reason") or ""),
+                        }
+                    ],
+                ),
                 reader=reader,
                 config=cfg,
                 cache=cache,
@@ -1208,13 +1246,22 @@ async def build_llm_queue(
                         "columns": [],
                         "score": max(1, score - 5),
                         "direction": "chain",
+                        "payload_position": payload_position,
                         "reasons": [
                             f"write {predecessor} fills the source table, then {slice_id} writes the read table",
                             str(item.get("reasons") and item["reasons"][0] or ""),
                         ],
                         "chain": [
-                            _chain_step({**pred_raw, "id": predecessor}, payload=True),
-                            _chain_step({**raw, "id": slice_id}, payload=False),
+                            _chain_step(
+                                {**pred_raw, "id": predecessor},
+                                payload=True,
+                                payload_position=str(item.get("payload_position") or ""),
+                            ),
+                            _chain_step(
+                                {**raw, "id": slice_id},
+                                payload=False,
+                                payload_position=payload_position,
+                            ),
                         ],
                         "read_identity": identity_of(read_raw, "second"),
                         "write_identity": identity_of(raw, "second"),
