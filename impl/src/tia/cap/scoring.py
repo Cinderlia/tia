@@ -299,11 +299,23 @@ Treat a request-to-write slice and a database-read-to-write slice the same way: 
 application write. A database-read-to-write slice copies data from another table first, so it can
 feed the read only if that source table is populated by some other write.
 
+The direction is fixed and never reversed: the proven read position is the target, and every
+candidate is judged by whether it can write the payload into the column that read page renders.
+The read position is not matched against whatever a candidate happens to read: a copy-style write
+that reads a source table is only one hop, and it carries the payload only when an earlier write
+put the payload into that source table. A write slice that merely writes the same table the read
+page queries, or edits a row the read page also selects, is not thereby the write that delivers
+the payload: keep it only if the column it sets is the rendered one, or if it fills the source
+the next hop reads.
+
 The payload is placed by one hop and carried forward by the next. When the read side names
 ``payload_position`` or ``chain_so_far``, the payload already sits where the previous hop put it:
 say which field or column this write reads to consume that value, and which field or column it
 writes to hand the payload to the next hop. A candidate that cannot name a concrete field or
-column does not carry the payload and must be excluded.
+column does not carry the payload and must be excluded. In a chain, hop 0 is the write that enters
+the payload, middle hops move it forward, and the last hop sets the rendered column. Never start a
+chain from a slice that writes the read table directly when the payload enters through another
+table: such a slice can only be the last hop, and only if the column it sets is the rendered one.
 
 A write reaches the read in two equally valid shapes:
   UPDATE an existing row the read selects, setting the rendered column;
@@ -345,7 +357,8 @@ hides real differences. Each candidate below carries the exact SQL it executes w
 one, a source window around its sink, and the proven read statement with the rows it returned.
 
 Distinguish the candidates by evidence that the write actually reaches the column the read page
-renders, and that the write path can carry a payload. Look at:
+renders, and that the write path can carry a payload. The read position is fixed; a candidate is
+not better because the read page happens to query a table it writes. Look at:
 - which table and columns the statement writes, including prepared statements and bound values;
 - how the values reach the statement (request input straight into SQL vs. escaped, cast, or bound
   as a parameter) as the source window shows it;
