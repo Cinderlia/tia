@@ -308,9 +308,12 @@ page queries, or edits a row the read page also selects, is not thereby the writ
 the payload: keep it only if the column it sets is the rendered one, or if it fills the source
 the next hop reads.
 
-The payload is placed by one hop and carried forward by the next. When the read side names
-``payload_position`` or ``chain_so_far``, that is a natural-language description of where the
-payload sits: use it to bound the data flow, not as an exact column name. Say where this write
+The payload is placed by one hop and carried forward by the next. When the read side carries
+``previous_slice``, that is the actual slice: its ``dataflow`` nodes are the authority on where the
+payload enters and which field it ends in. ``payload_position`` is the previous judge's
+transcription of that data flow: a hint, not the authority, so trust ``previous_slice`` and its
+``dataflow`` when the transcription disagrees. Use either to bound the data flow, not as an exact
+column name: say where this write
 places the payload (``payload_field``) and where it takes it from (``consumes``); a description
 such as "the option value the plugin reads its settings from" is enough. Do not exclude a
 candidate merely because the SQL is dynamic or the exact column is not visible; but do exclude a

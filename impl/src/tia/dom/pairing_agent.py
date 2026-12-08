@@ -981,10 +981,21 @@ def _db_read_packet(
     *,
     payload_position: str = "",
     chain_so_far: list[dict[str, Any]] | None = None,
+    previous_slice: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The read side of a database-read-to-write slice, for the recursive call."""
     lines = _declared_sql(raw)
     sql = [line["code"] for line in lines if line["role"] == "sqlRead"]
+    note = (
+        "This is a read-to-write slice: it reads the SQL above and writes "
+        + str(raw.get("sinkCode") or raw.get("sink") or "the sink")[:300]
+        + ". previous_slice is the actual slice; its dataflow nodes show where the payload enters "
+        "and which field it ends in. payload_position is only the previous judge's transcription "
+        "of that data flow: a hint, not the authority - trust previous_slice and executed_sql when "
+        "the transcription disagrees. Match a write slice that can put the payload into the field "
+        "the data flow shows. Exclude a candidate that clearly writes a different table or field: "
+        "a slice that writes a post column cannot fill the plugin's settings option."
+    )
     return {
         "read_slice": {
             "chain": str(raw.get("chain") or ""),
@@ -992,25 +1003,13 @@ def _db_read_packet(
             "sink": str(raw.get("sinkCode") or raw.get("sink") or "")[:400],
         },
         "payload_position": payload_position,
+        "previous_slice": dict(previous_slice or {}),
         "chain_so_far": list(chain_so_far or []),
         "executed_sql": [text[:600] for text in sql[:4]],
         "declared_sql": lines,
         "returned_columns": [],
         "row_samples": [],
-        "note": (
-            "This is a read-to-write slice: it reads the SQL above and writes "
-            + str(raw.get("sinkCode") or raw.get("sink") or "the sink")[:300]
-            + ". The payload reaches it only through this position, described in natural "
-            "language: "
-            + (payload_position or "the previous hop's write")
-            + ". Match a write slice that can put the payload into that field. The description "
-            "bounds the data flow and is usually not an exact column name, so accept a candidate "
-            "whose write plausibly fills the table or option the description names, even when the "
-            "exact SQL line is dynamic or not visible. Exclude a candidate that clearly writes a "
-            "different table or field than the description names: a slice that writes a post "
-            "column cannot fill the plugin's settings option. Exclude only when the candidate "
-            "provably writes a value that cannot reach that field."
-        ),
+        "note": note,
     }
 
 
@@ -1268,6 +1267,7 @@ async def build_llm_queue(
                 read_packet=_db_read_packet(
                     raw,
                     payload_position=position,
+                    previous_slice=_candidate_packet(raw, slice_id),
                     chain_so_far=chain_so_far
                     + [
                         {
