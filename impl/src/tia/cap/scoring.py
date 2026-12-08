@@ -315,18 +315,19 @@ Score is the feasibility of this write reaching the read's rendered column:
 80-95  INSERT into the read table that sets the rendered column, and the read's WHERE/ORDER
        can plausibly select the new row
 65-80  INSERT into the read table setting the rendered column, but the row's visibility depends
-       on columns the candidate does not set (status, autoload, term relationship, publish state)
+       on columns the candidate does not set (status flags, ownership or relationship rows,
+       visibility state)
 45-65  writes a child, description or meta table of the read table
 30-44  writes the read table but only a column the sink does not render
 0-29   writes a different table, or only a constant or counter value
 
 Exclude a candidate only when the statement provably:
 - writes a different table than the read renders from;
-- writes only columns that cannot reach the rendered column (for example it writes
-  users.password while the sink renders comments.comment);
+- writes only columns that cannot reach the rendered column (for example it writes a
+  credential column while the sink renders a message column);
 - writes a value that cannot carry the payload (a constant, a numeric counter).
 Do not exclude, and do not score below 45, for: INSERT instead of UPDATE, a new row instead of
-the proved row, an unknown autoload/status/term link the candidate does not set, a missing SQL
+the proved row, an unknown status flag or relationship link the candidate does not set, a missing SQL
 line, dynamic table names, or columns assembled at runtime. Keep those and score them lower; the
 injection agent verifies for real. When unsure, keep it. Do not favour a candidate because of its
 order in the list.

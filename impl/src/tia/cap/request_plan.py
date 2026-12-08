@@ -20,14 +20,21 @@ from tia.schemas.envelope import ToolError
 
 MAX_FIELDS = 40
 MAX_SOURCE = 4000
-ALLOWED_HEADERS = {
+_ALWAYS_ALLOWED_HEADERS = {
     "content-type",
     "accept",
     "x-requested-with",
     "x-csrf-token",
     "x-xsrf-token",
-    "x-wp-nonce",
 }
+
+
+def _header_allowed(name: str) -> bool:
+    """Standard headers plus any application token header the source names."""
+    lowered = name.lower()
+    if lowered in _ALWAYS_ALLOWED_HEADERS:
+        return True
+    return lowered.startswith("x-") and ("csrf" in lowered or "nonce" in lowered)
 
 
 @dataclass
@@ -200,7 +207,9 @@ def _prompt(
         "\"column\", \"account\", \"reason\"}. "
         "\"files\" is optional and maps a file field to its filename or spec. "
         "\"headers\" is optional and may only name Content-Type, Accept, "
-        "X-Requested-With, X-CSRF-Token, X-XSRF-Token or X-WP-Nonce. "
+        "X-Requested-With, or a CSRF/nonce header the application itself names (for "
+        "example X-WP-Nonce on WordPress; use whichever token header this application "
+        "names or documents). "
         "\"account\" is a label from SWITCHABLE USERS or empty. "
         "\"payload\" must contain the TAG verbatim and be built for the sink context; "
         "\"column\" is the storage column the payload should end up in, if known."
@@ -412,7 +421,7 @@ async def plan_request(
                 text = str(value).strip()
                 if len(headers) >= 4 or not key:
                     continue
-                if key.lower() not in ALLOWED_HEADERS:
+                if not _header_allowed(key):
                     warnings.append(f"header {key!r} is not allowed; dropped")
                     continue
                 if not text or len(text) > 300 or "\n" in text or "\r" in text:

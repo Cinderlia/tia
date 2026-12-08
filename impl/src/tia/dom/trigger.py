@@ -932,8 +932,8 @@ def _p4_sql_accept(reply: dict[str, Any]) -> tuple[bool, str]:
     if before in {"'", '"'} or after in {"'", '"'}:
         return False, (
             "write the placeholder bare: it stands for the whole quoted value, so "
-            "local code supplies the quotes -- SET comment = {{PAYLOAD}}, not "
-            "SET comment = '{{PAYLOAD}}'"
+            "local code supplies the quotes -- SET <column> = {{PAYLOAD}}, not "
+            "SET <column> = '{{PAYLOAD}}'"
         )
     head = sql.split(None, 1)[0].lower() if sql.split() else ""
     if head not in {"update", "insert"}:
@@ -1076,7 +1076,7 @@ async def _stage_p4_craft(
         context=chr(10).join(context_parts),
         tools=["source_read", "source_grep", "db_schema", "context_classify", "filter_analyze"],
         submit_schema=(
-            '{"sql":"UPDATE comments SET comment = {{PAYLOAD}} WHERE comments_id = 1",'
+            '{"sql":"UPDATE <table> SET <column> = {{PAYLOAD}} WHERE <key> = <value>",'
             '"table":"the table the statement writes",'
             '"column":"the column the sink reads",'
             '"max_chars":100,'

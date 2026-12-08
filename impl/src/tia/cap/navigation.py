@@ -27,7 +27,9 @@ requests. Decide the page URL and the request parameters that reach this code. R
 - Parameters must be justified: they appear in the source, in a form, or in a URL the evidence shows.
   Never put a probing tag (like t1a2) into a parameter; that is the payload and belongs to a later step.
 - Keep at most 8 parameters; empty is fine.
-- Some pages need a different identity (admin panel, seller area). If the evidence names a role,
+- Some pages need another role or another account than the default one; an admin panel or a seller
+  area are common shapes, but decide from this application's evidence, not from the label.
+  If the evidence names a role,
   set "account" to one of the labels listed under ACCOUNTS; leave it empty for the default user.
 - If the evidence you already have proves that no reachable page can render this code, return
   {"give_up": true, "why": "<the evidence>"} instead of guessing a URL.  Give up only on evidence,

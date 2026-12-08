@@ -1068,7 +1068,7 @@ async def _stage_i1_chain_dataflow(
                 "Outline how the payload moves from one hop to the next. For each "
                 "hop say which table and column it writes, which request field and "
                 "value shape the payload has to take there (for example a scalar "
-                "field, or one member of an array such as settings[title]), and how "
+                "field, or one member of an array such as name[field]), and how "
                 "the next hop picks the value up. This is a direction for the "
                 "per-hop planners, not a rule: they still read the source and may "
                 "disagree. Only claim what the slices and the executed read "
@@ -1645,7 +1645,7 @@ async def _stage_i2_entry(
         if carries_payload
         else (
             "This hop does not carry the attack payload: every value must be "
-            "final and real (a row id, an option name, a title), and no "
+            "final and real (a row id, a name, a title), and no "
             + PAYLOAD
             + " placeholder may appear anywhere."
         )
@@ -1695,19 +1695,18 @@ async def _stage_i2_entry(
                 "table. Put values the URL carries (routing, action names) in "
                 "query, and values the form posts in params. Never mix the two "
                 "objects. " + payload_rule + " If the page has no form, still name the request a "
-                "browser would make when it is submitted. " + example_shape + " On WordPress "
-                "a page registered with add_menu_page, add_submenu_page, "
-                "add_management_page or add_options_page opens at "
-                "/wp-admin/admin.php?page=<menu slug> (or options-general.php?page=<slug> "
-                "for add_options_page); use the menu slug passed as the fourth argument "
-                "to that call verbatim. The page URL depends on the registration call: "
-                "add_menu_page and add_submenu_page open at admin.php?page=<slug>, "
-                "add_options_page opens at options-general.php?page=<slug>, "
-                "add_management_page opens at tools.php?page=<slug>. The url you name must "
+                "browser would make when it is submitted. " + example_shape + " When the "
+                "page address comes from a registration or routing call in the source, "
+                "read that call and use the address it implies verbatim; do not derive "
+                "the address from an option name, a feature name or a title. Applications "
+                "differ: one may open an admin page through a fixed script plus a page "
+                "parameter (for example WordPress opens a page registered with "
+                "add_management_page at tools.php?page=<menu slug>), another through its "
+                "own router. Treat that as an example only; the registration or routing "
+                "call in this application's source decides. The url you name must "
             "be the request that executes the write (a form's action attribute), not the "
-            "page that renders the form; name that page as form_page. Never the option "
-                "name or a title derived from it. A normal submit may guess; a give_up "
-                "must rest on proof. "
+            "page that renders the form; name that page as form_page. A normal submit may "
+                "guess; a give_up must rest on proof. "
                 "Reachability is decided at execution time: the harness sends the request "
                 "and arms the write point, so do not give up merely because the path "
                 "looks hard to reach in the source."
@@ -3346,10 +3345,13 @@ async def _plan_form_page(
         f"The request was {method} {url} and it must reach the write point {sink}.\n"
         f"The planner said: {why or '(no reason recorded)'}\n"
         "Name the page a browser opens (GET) to render the form that posts there,"
-        " so the harness can read the token from it. On WordPress a page registered"
-        " with add_menu_page/add_submenu_page/add_management_page/add_options_page"
-        " opens at /wp-admin/admin.php?page=<menu slug> (options-general.php for"
-        " add_options_page). Reply JSON only:"
+        " so the harness can read the token from it. When the source registers or"
+        " routes that page, use the address the registration call implies; do not"
+        " derive it from an option or feature name. Applications differ: one may open"
+        " an admin page through a fixed script plus a page parameter (for example"
+        " WordPress admin pages), another through its own router; the registration or"
+        " routing call in this application's source decides."
+        " Reply JSON only:"
         ' {"form_page": "<absolute URL on the same origin, or empty>"}'
         + (f"\n{feedback}" if feedback else "")
     )
@@ -4583,6 +4585,7 @@ async def _stage_i0_5_constraints(
     text: str,
     notes: dict[str, Any],
     stages: list[StageRecord],
+    feedback: str = "",
 ) -> tuple[list[dict[str, Any]], str]:
     """I0.5 Extra constraints: the row is in the database but not on the page.
 
@@ -4729,6 +4732,12 @@ async def _stage_i0_5_constraints(
     previous = [str(item) for item in notes.get("i0_5_previous") or []]
     if previous:
         context_parts.append("constraints tried before (still hidden):" + chr(10) + chr(10).join(previous))
+    if feedback:
+        context_parts.append(
+            "the previous round's SQL constraint could not be satisfied (do not repeat it):"
+            + chr(10)
+            + feedback
+        )
     await run_investigation(
         LlmClient.from_env(),
         call,
@@ -5302,6 +5311,7 @@ async def _run_inject(
     kernel.reset_budget()
     notes["i0_5_budget_reset"] = True
     rounds = 0
+    i0_5_feedback = ""
     while verdict == "WRITTEN_NOT_VISIBLE" and rounds < 3:
         rounds += 1
         _stage_trace(notes, "I0.5", f"round {rounds}: deriving extra constraints", verdict)
@@ -5314,6 +5324,7 @@ async def _run_inject(
             text=text,
             notes=notes,
             stages=stages,
+            feedback=i0_5_feedback,
         )
         if failure or not found:
             _stage_trace(notes, "I0.5", "no extra constraint", failure or "none found")
@@ -5429,9 +5440,31 @@ async def _run_inject(
                 info["tried_write_slices"] = tried
                 notes.setdefault("constraint_steps", []).append(info)
                 if not applied.get("ok"):
-                    unresolved = str(
-                        constraint.get("requirement") or "a constraint"
-                    )[:200]
+                    failed = {
+                        "constraint": str(
+                            constraint.get("requirement")
+                            or constraint.get("predicate")
+                            or "a constraint"
+                        )[:300],
+                        "table": str(constraint.get("table") or ""),
+                        "column": str(constraint.get("column") or ""),
+                        "value": str(constraint.get("value") or ""),
+                        "error": str(info.get("error") or "CONSTRAINT_UNSATISFIED"),
+                        "tried_write_slices": list(tried),
+                        "round": rounds,
+                    }
+                    notes.setdefault("i0_5_failures", []).append(failed)
+                    i0_5_feedback = (
+                        "The previous round tried this SQL constraint and it could not be "
+                        f"satisfied: {failed['constraint']!r} "
+                        f"({failed['table']}.{failed['column']} = {failed['value']!r}); "
+                        f"{failed['error']}; write slices tried: "
+                        + (", ".join(tried) if tried else "none")
+                        + ". This SQL constraint is a dead end: do not repeat it. Choose a "
+                        "different SQL condition that the application itself can set, or a "
+                        "request constraint (ops), or give_up with why."
+                    )
+                    unresolved = str(failed["constraint"])[:200]
                     break
                 point = dict(info.get("write_point") or {})
                 if run_id and point.get("file"):
@@ -5464,9 +5497,13 @@ async def _run_inject(
                         notes=notes,
                     )
             if unresolved:
-                _stage_trace(notes, "I0.5", f"CONSTRAINT_UNSATISFIED {unresolved}")
-                result.verdict = "CONSTRAINT_UNSATISFIED"
-                break
+                _stage_trace(
+                    notes,
+                    "I0.5",
+                    f"constraint could not be satisfied, asking I0.5 again: {unresolved}",
+                )
+                continue
+            i0_5_feedback = ""
             _stage_trace(
                 notes,
                 "I0.5",
