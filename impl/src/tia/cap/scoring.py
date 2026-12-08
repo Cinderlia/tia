@@ -313,7 +313,9 @@ The payload is placed by one hop and carried forward by the next. When the read 
 payload sits: use it to bound the data flow, not as an exact column name. Say where this write
 places the payload (``payload_field``) and where it takes it from (``consumes``); a description
 such as "the option value the plugin reads its settings from" is enough. Do not exclude a
-candidate merely because the SQL is dynamic or the exact column is not visible: exclude only when
+candidate merely because the SQL is dynamic or the exact column is not visible; but do exclude a
+candidate that clearly writes a different table or field than the description names (a slice that
+writes a post column cannot fill the plugin's settings option). Exclude only when
 the source provably writes a value that cannot reach that field. In a chain, hop 0 is the write that enters
 the payload, middle hops move it forward, and the last hop sets the rendered column. Never start a
 chain from a slice that writes the read table directly when the payload enters through another

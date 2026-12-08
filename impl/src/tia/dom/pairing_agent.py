@@ -984,8 +984,10 @@ def _db_read_packet(
             + ". Match a write slice that can put the payload into that field. The description "
             "bounds the data flow and is usually not an exact column name, so accept a candidate "
             "whose write plausibly fills the table or option the description names, even when the "
-            "exact SQL line is dynamic or not visible. Exclude only when the candidate provably "
-            "writes a value that cannot reach that field."
+            "exact SQL line is dynamic or not visible. Exclude a candidate that clearly writes a "
+            "different table or field than the description names: a slice that writes a post "
+            "column cannot fill the plugin's settings option. Exclude only when the candidate "
+            "provably writes a value that cannot reach that field."
         ),
     }
 
