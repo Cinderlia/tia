@@ -3882,20 +3882,44 @@ def _merge_query(url: str, values: dict[str, str]) -> str:
     return urlunsplit(parsed._replace(query=urlencode(query)))
 
 
-def _params_from_constraint(item: dict[str, str]) -> dict[str, str]:
-    """Pull name=value pairs out of a request constraint's action text."""
-    text = " ".join([item.get("action") or "", item.get("constraint") or "", item.get("wanted") or ""])
-    # "Send GET /?p=9008 instead of GET /?p=1" names the old value after the
-    # comparison; only the part before it describes the change to make.
-    text = re.split(r"\b(?:instead of|rather than)\b", text, maxsplit=1, flags=re.I)[0]
-    pairs: dict[str, str] = {}
-    for name, value in re.findall(r"([A-Za-z_][A-Za-z0-9_]*)=([^\s&,;]+)", text):
-        if name.lower() in {"http", "https"}:
+def _apply_request_ops(
+    ops: list[dict[str, Any]],
+    *,
+    url: str,
+    values: dict[str, str],
+) -> tuple[str, dict[str, str], list[dict[str, Any]]]:
+    """Apply the model's structured edits to the read request.
+
+    ``ops[].type`` says which side the edit belongs to: GET edits the URL query,
+    POST edits the request body values.  Nothing is inferred from prose.
+    """
+    parsed = urlsplit(url)
+    query = dict(parse_qsl(parsed.query, keep_blank_values=True))
+    body = dict(values or {})
+    applied: list[dict[str, Any]] = []
+    for op in ops or []:
+        kind = str(op.get("type") or "GET").strip().upper()
+        change = str(op.get("op") or "").strip().lower()
+        params = op.get("params")
+        if change not in {"add", "replace", "remove"} or kind not in {"GET", "POST"}:
             continue
-        if value.startswith("//"):
+        if not isinstance(params, dict):
             continue
-        pairs[name] = value
-    return pairs
+        target = query if kind == "GET" else body
+        for name, value in params.items():
+            name = str(name)
+            before = target.get(name)
+            if change == "remove":
+                target.pop(name, None)
+                after = None
+            else:
+                target[name] = str(value)
+                after = target[name]
+            applied.append(
+                {"type": kind, "op": change, "name": name, "before": before, "after": after}
+            )
+    new_url = urlunsplit(parsed._replace(query=urlencode(query)))
+    return new_url, body, applied
 
 
 async def _stage_i0_6_write_point(
@@ -4559,7 +4583,7 @@ async def _stage_i0_5_constraints(
     text: str,
     notes: dict[str, Any],
     stages: list[StageRecord],
-) -> tuple[list[dict[str, str]], str]:
+) -> tuple[list[dict[str, Any]], str]:
     """I0.5 Extra constraints: the row is in the database but not on the page.
 
     The read page worked for the trigger run, so the difference is state.  The
@@ -4578,7 +4602,7 @@ async def _stage_i0_5_constraints(
         data = await kernel.call(tool, arguments, **kwargs)
         return data if isinstance(data, dict) else {}
 
-    accepted: list[list[dict[str, str]]] = []
+    accepted: list[list[dict[str, Any]]] = []
     gave_up: list[str] = []
 
     def _accept(reply: dict[str, Any]) -> tuple[bool, str]:
@@ -4591,9 +4615,10 @@ async def _stage_i0_5_constraints(
         found = accept_constraints(reply)
         if not found:
             return False, (
-                "give at least one constraint as {kind: request|sql, "
-                "constraint, read_point: \"file:line\", why}; for kind=sql also "
-                "name table, column and the value the row needs"
+                "give at least one constraint as {kind: sql, ...} or "
+                "{kind: request, ops: [{op: add|replace|remove, type: GET|POST, "
+                "params: {name: value}}], why}; for kind=sql also name table, "
+                "column and the value the row needs"
             )
         accepted.append(found)
         return True, ""
@@ -5305,11 +5330,13 @@ async def _run_inject(
                 "[i0.5] constraints=" + json.dumps(found, ensure_ascii=False)[:600],
                 flush=True,
             )
-        request_params: dict[str, str] = {}
-        sql_items: list[dict[str, str]] = []
+        request_ops: list[dict[str, Any]] = []
+        sql_items: list[dict[str, Any]] = []
         for item in found:
             if item.get("kind") == "request":
-                request_params.update(_params_from_constraint(item))
+                ops = item.get("ops")
+                if isinstance(ops, list):
+                    request_ops.extend(ops)
             else:
                 sql_items.append(item)
         if sql_items:
@@ -5445,16 +5472,17 @@ async def _run_inject(
                 "I0.5",
                 f"{len(sql_items)} sql constraints sent through the app entry; I6 decides",
             )
-        if not request_params and not sql_items:
+        if not request_ops and not sql_items:
             break
-        merged_values = dict(verify_values or {})
-        merged_values.update(request_params)
-        verify_values = merged_values
-        verify_url = _merge_query(str(verify_url or ""), request_params)
-        notes["i0_5_request_params"] = request_params
+        verify_url, verify_values, applied_ops = _apply_request_ops(
+            request_ops,
+            url=str(verify_url or ""),
+            values=dict(verify_values or {}),
+        )
+        notes["i0_5_request_ops"] = applied_ops
         if os.environ.get("TIA_DEBUG"):
             print(
-                f"[i0.5] request_params={request_params} "
+                f"[i0.5] request_ops={applied_ops} "
                 f"verify_url={verify_url} sql_items={len(sql_items)}",
                 flush=True,
             )

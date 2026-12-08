@@ -18,6 +18,7 @@ from collections import Counter
 from typing import Any
 
 MAX_CONSTRAINTS = 5
+MAX_OPS = 8
 MAX_TRACE_CHARS = 6_000
 MAX_DIFF_CHARS = 2_400
 
@@ -63,8 +64,23 @@ A requirement that only names a column, without saying which concrete row, is
 incomplete: downstream cannot tell whether it acted on the right row. State the
 row and the value in plain language; do not reduce it to a template.
 
+For kind "request" do not describe the change in prose: put it in "ops", one
+entry per change to the read request that produced the page:
+  {"kind": "request",
+   "ops": [
+     {"op": "replace" | "add" | "remove", "type": "GET" | "POST",
+      "params": {"<name>": "<value>"}}],
+   "evidence": "file:line or the SQL predicate that proves it",
+   "why": "why this explains the difference"}
+"replace" overwrites a parameter that already exists, "add" adds a missing one,
+"remove" deletes one; "params" is a flat object of name to final value.
+
 Rules:
 - Only report constraints the evidence supports; an empty list is a valid answer.
+- Return every constraint the difference needs, in the order they must hold:
+  sql constraints are applied one after another through the application, then
+  the request constraints are applied to the read request for the next I6 run.
+  Several sql and several request entries in the same list are expected.
 - Never propose writing the target column directly; the constraint must be
   satisfiable through the application.
 """
@@ -149,14 +165,48 @@ def _clean(value: Any, limit: int = 200) -> str:
     return " ".join(str(value or "").split())[:limit]
 
 
-def accept_constraints(reply: Any) -> list[dict[str, str]]:
+OPERATIONS = ("add", "replace", "remove")
+TYPES = ("GET", "POST")
+
+
+def _clean_ops(raw: Any) -> list[dict[str, Any]]:
+    """Validate the structured request edits the model proposes."""
+    if not isinstance(raw, list):
+        return []
+    ops: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        op = str(item.get("op") or "").strip().lower()
+        kind = str(item.get("type") or "").strip().upper()
+        params = item.get("params")
+        if op not in OPERATIONS or kind not in TYPES:
+            continue
+        if not isinstance(params, dict):
+            continue
+        clean = {
+            _clean(name, 64): _clean(value, 300)
+            for name, value in params.items()
+            if _clean(name, 64)
+        }
+        if op != "remove" and not clean:
+            continue
+        if op == "remove" and not clean:
+            continue
+        ops.append({"op": op, "type": kind, "params": clean})
+        if len(ops) >= MAX_OPS:
+            break
+    return ops
+
+
+def accept_constraints(reply: Any) -> list[dict[str, Any]]:
     """Validate the model's constraint list; drop what cannot be executed."""
     if not isinstance(reply, dict):
         return []
     raw = reply.get("constraints")
     if not isinstance(raw, list):
         return []
-    accepted: list[dict[str, str]] = []
+    accepted: list[dict[str, Any]] = []
     for item in raw:
         if not isinstance(item, dict):
             continue
@@ -166,9 +216,20 @@ def accept_constraints(reply: Any) -> list[dict[str, str]]:
         constraint = _clean(
             item.get("requirement") or item.get("constraint"), 600
         )
+        ops: list[dict[str, Any]] = []
+        if kind == "request":
+            ops = _clean_ops(item.get("ops"))
+            if not ops:
+                continue
+            if not constraint:
+                constraint = " ".join(
+                    f"{op['type']} {op['op']} "
+                    + ", ".join(f"{name}={value}" for name, value in op["params"].items())
+                    for op in ops
+                )[:600]
         if not constraint:
             continue
-        row = {
+        row: dict[str, Any] = {
             "kind": kind,
             "requirement": constraint,
             "constraint": constraint,
@@ -176,6 +237,8 @@ def accept_constraints(reply: Any) -> list[dict[str, str]]:
             "why": _clean(item.get("why")),
             "action": _clean(item.get("action")),
         }
+        if ops:
+            row["ops"] = ops
         if kind == "sql":
             table = _clean(item.get("table"), 64)
             column = _clean(item.get("column"), 64)
