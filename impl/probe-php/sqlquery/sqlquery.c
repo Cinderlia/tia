@@ -17,6 +17,7 @@
 
 #include "php.h"
 #include "php_ini.h"
+#include "SAPI.h"
 #include "ext/standard/info.h"
 #include "ext/json/php_json.h"
 #include "ext/mysqlnd/mysqlnd.h"
@@ -27,11 +28,14 @@
 #include "zend_virtual_cwd.h"
 
 #include <stdio.h>
+#include <stdarg.h>
 #include <ctype.h>
 #include <string.h>
 #include <strings.h>
 #include <errno.h>
 #include <sys/stat.h>
+#include <unistd.h>
+#include <sys/time.h>
 
 #include "php_sqlquery.h"
 
@@ -39,8 +43,10 @@
 # define PHP_SQLQUERY_VERSION "0.1.0"
 #endif
 
-#define SQLQ_CONFIG_PATH "/tmp/sql_query.json"
-#define SQLQ_OUTPUT_DIR  "/tmp/sql"
+#define SQLQ_PROBE_DEFAULT_BASE "/tmp/tia-probes"
+#define SQLQ_PROBE_ENV          "TIA_PROBE_BASE"
+#define SQLQ_PROBE_HEADER       "HTTP_X_TIA_PROBE"
+#define SQLQ_PROBE_ID_LEN       12
 
 #define SQLQ_MAX_TARGETS 16
 
@@ -56,12 +62,15 @@ typedef struct {
 	bool active;
 	sqlq_target targets[SQLQ_MAX_TARGETS];
 	int target_count;
-	char *output_path;
+	bool all_mode;
+	char *probe_id;
+	char *result_path;
 } sqlq_config;
 
 typedef struct {
 	char *sql;
 	size_t sql_len;
+	char *stack_text;
 
 	bool prepared_match;
 	bool selected;
@@ -75,6 +84,8 @@ typedef struct {
 	double execute_ms;
 	double fetch_ms;
 	uint64_t row_count;
+	uint64_t meta_rows;
+	bool has_meta_rows;
 	uint64_t affected_rows;
 	uint64_t last_insert_id;
 	bool has_affected_rows;
@@ -105,6 +116,7 @@ static MYSQLND_CLASS_METHODS_TYPE(mysqlnd_res) sqlq_our_res_methods;
 
 static bool sqlq_hooked = false;
 static bool sqlq_request_active = false;
+static bool sqlq_request_checked = false;
 
 /* Prepared-statement SQL/state, keyed by MYSQLND_STMT_DATA*. */
 typedef struct {
@@ -140,6 +152,7 @@ static char *sqlq_pdo_execute_file = NULL;
 static zend_long sqlq_pdo_execute_line = 0;
 
 static void (*sqlq_orig_execute_internal)(zend_execute_data *execute_data, zval *return_value);
+static void sqlq_site_dtor(zval *zv);
 
 /* {{{ helpers */
 static double sqlq_ns_to_ms(uint64_t ns)
@@ -306,6 +319,16 @@ static int sqlq_query_selected(const char *sql, size_t len, bool prepared_match,
 	int i;
 	bool has_origin = false;
 
+	if (cfg.all_mode) {
+		if (stack_match != NULL) {
+			*stack_match = false;
+		}
+		if (origin_match != NULL) {
+			*origin_match = false;
+		}
+		return 0;
+	}
+
 	for (i = 0; i < cfg.target_count; i++) {
 		if (cfg.targets[i].origin_sql != NULL) {
 			has_origin = true;
@@ -330,6 +353,31 @@ static int sqlq_query_selected(const char *sql, size_t len, bool prepared_match,
 	return sm;
 }
 
+/* Snapshot the userland call stack (file:line frames) for the "all" mode. */
+static char *sqlq_stack_text(int max_depth)
+{
+	char buf[4096];
+	size_t used = 0;
+	zend_execute_data *ex = EG(current_execute_data);
+	int n = 0;
+
+	buf[0] = '\0';
+	while (ex != NULL && n < max_depth && used + 1 < sizeof(buf)) {
+		if (ex->func != NULL && ex->func->type == ZEND_USER_FUNCTION && ex->opline != NULL) {
+			const char *file = ZSTR_VAL(ex->func->op_array.filename);
+			int wrote = snprintf(buf + used, sizeof(buf) - used, "%s%s:%u",
+				n > 0 ? "|" : "", file, (unsigned)ex->opline->lineno);
+			if (wrote <= 0) {
+				break;
+			}
+			used += (size_t)wrote;
+			n++;
+		}
+		ex = ex->prev_execute_data;
+	}
+	return *buf ? estrdup(buf) : NULL;
+}
+
 static void sqlq_ctx_free(sqlq_ctx *ctx)
 {
 	if (ctx == NULL) {
@@ -349,6 +397,9 @@ static void sqlq_ctx_free(sqlq_ctx *ctx)
 	}
 	if (ctx->sql != NULL) {
 		efree(ctx->sql);
+	}
+	if (ctx->stack_text != NULL) {
+		efree(ctx->stack_text);
 	}
 	efree(ctx);
 }
@@ -453,6 +504,52 @@ static void sqlq_capture_current_row(sqlq_ctx *ctx, MYSQLND_RES *res)
 	}
 	add_next_index_zval(&ctx->rows, &row);
 	ctx->row_count++;
+}
+
+/* Record the row count even when the page never fetches a row (the classic
+ * `mysql_num_rows($recordset)` pattern).  The count is asked from mysqlnd
+ * after the result is stored, so it is a database fact. */
+static void sqlq_note_meta_rows(MYSQLND_RES *result, uint64_t rows)
+{
+	sqlq_ctx *ctx = NULL;
+
+	if (!sqlq_request_active || result == NULL) {
+		return;
+	}
+	if (result->stored_data != NULL && result->stored_data->stmt != NULL) {
+		ctx = zend_hash_index_find_ptr(&sqlq_stmt_current,
+			(zend_ulong)(uintptr_t)result->stored_data->stmt);
+	} else if (result->conn != NULL) {
+		ctx = zend_hash_index_find_ptr(&sqlq_conn_current,
+			(zend_ulong)(uintptr_t)result->conn);
+	}
+	if (ctx != NULL && ctx->selected && ctx->executed) {
+		ctx->meta_rows = rows;
+		ctx->has_meta_rows = true;
+	}
+}
+
+static uint64_t sqlq_res_num_rows(const MYSQLND_RES * const result)
+{
+	uint64_t rows = sqlq_orig_res_methods.num_rows(result);
+
+	sqlq_note_meta_rows((MYSQLND_RES *)result, rows);
+	return rows;
+}
+
+static uint64_t sqlq_stmt_num_rows(const MYSQLND_STMT * const stmt)
+{
+	uint64_t rows = sqlq_orig_stmt_methods.get_num_rows(stmt);
+
+	if (sqlq_request_active && stmt != NULL && stmt->data != NULL) {
+		sqlq_ctx *ctx = zend_hash_index_find_ptr(&sqlq_stmt_current,
+			(zend_ulong)(uintptr_t)stmt->data);
+		if (ctx != NULL && ctx->selected && ctx->executed) {
+			ctx->meta_rows = rows;
+			ctx->has_meta_rows = true;
+		}
+	}
+	return rows;
 }
 /* }}} */
 
@@ -713,13 +810,64 @@ static void sqlq_reset_config(void)
 			efree(cfg.targets[i].origin_sql);
 		}
 	}
-	if (cfg.output_path != NULL) {
-		efree(cfg.output_path);
+	if (cfg.probe_id != NULL) {
+		efree(cfg.probe_id);
+	}
+	if (cfg.result_path != NULL) {
+		efree(cfg.result_path);
 	}
 	memset(&cfg, 0, sizeof(cfg));
 }
 
-static bool sqlq_load_config(void)
+static char *sqlq_probe_header(void)
+{
+	zval *server;
+	zval *found;
+
+	zend_is_auto_global_str(ZEND_STRL("_SERVER"));
+	server = &PG(http_globals)[TRACK_VARS_SERVER];
+	if (server != NULL && Z_TYPE_P(server) == IS_ARRAY &&
+			(found = zend_hash_str_find(Z_ARRVAL_P(server),
+				"HTTP_X_TIA_PROBE", sizeof("HTTP_X_TIA_PROBE") - 1)) != NULL &&
+			Z_TYPE_P(found) == IS_STRING) {
+		return estrdup(Z_STRVAL_P(found));
+	}
+	return NULL;
+}
+
+static bool sqlq_valid_probe_id(const char *id)
+{
+	size_t i;
+
+	if (id == NULL || strlen(id) != SQLQ_PROBE_ID_LEN) {
+		return false;
+	}
+	for (i = 0; i < SQLQ_PROBE_ID_LEN; i++) {
+		char c = id[i];
+		if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static char *sqlq_probe_base(void)
+{
+	char *base = sapi_getenv(SQLQ_PROBE_ENV, sizeof(SQLQ_PROBE_ENV) - 1);
+	char *copy;
+
+	if (base != NULL && base[0] != '\0') {
+		copy = estrdup(base);
+	} else {
+		copy = estrdup(SQLQ_PROBE_DEFAULT_BASE);
+	}
+	if (base != NULL) {
+		efree(base);
+	}
+	return copy;
+}
+
+static bool sqlq_load_spec(const char *path)
 {
 	char *raw = NULL;
 	size_t raw_len = 0;
@@ -727,14 +875,10 @@ static bool sqlq_load_config(void)
 	zval *zfile;
 	zval *zline;
 	zval *ztargets;
-	zval *zoutput;
-	const char *output_name = "sql_result.json";
-	char *output_base = NULL;
-	size_t output_len;
 
 	sqlq_reset_config();
 
-	if (!sqlq_read_file(SQLQ_CONFIG_PATH, &raw, &raw_len)) {
+	if (!sqlq_read_file(path, &raw, &raw_len)) {
 		return false;
 	}
 	if (raw_len == 0) {
@@ -769,12 +913,9 @@ static bool sqlq_load_config(void)
 		zline = sqlq_array_find(&root, "line_number", sizeof("line_number") - 1);
 	}
 	ztargets = sqlq_array_find(&root, "targets", sizeof("targets") - 1);
-	zoutput = sqlq_array_find(&root, "output", sizeof("output") - 1);
-	if (zoutput == NULL) {
-		zoutput = sqlq_array_find(&root, "out", sizeof("out") - 1);
-	}
-	if (zoutput == NULL) {
-		zoutput = sqlq_array_find(&root, "output_file", sizeof("output_file") - 1);
+	{
+		zval *zall = sqlq_array_find(&root, "all", sizeof("all") - 1);
+		cfg.all_mode = zall != NULL && zend_is_true(zall);
 	}
 
 	if (ztargets != NULL && Z_TYPE_P(ztargets) == IS_ARRAY) {
@@ -819,7 +960,7 @@ static bool sqlq_load_config(void)
 			t->line = line;
 			t->file_real = sqlq_realpath_dup(t->file);
 		} ZEND_HASH_FOREACH_END();
-	} else {
+	} else if (!cfg.all_mode) {
 		if (zfile == NULL || Z_TYPE_P(zfile) != IS_STRING || Z_STRLEN_P(zfile) == 0) {
 			zval_ptr_dtor(&root);
 			return false;
@@ -835,56 +976,92 @@ static bool sqlq_load_config(void)
 			t->file_real = sqlq_realpath_dup(t->file);
 		}
 	}
-	if (cfg.target_count == 0) {
+	if (cfg.target_count == 0 && !cfg.all_mode) {
 		sqlq_reset_config();
 		zval_ptr_dtor(&root);
 		return false;
 	}
 
-	if (zoutput != NULL && Z_TYPE_P(zoutput) == IS_STRING && Z_STRLEN_P(zoutput) > 0) {
-		output_name = Z_STRVAL_P(zoutput);
-	}
-	output_len = strlen(output_name);
-	output_base = estrndup(output_name, output_len);
-	/* Keep the output inside /tmp/sql: strip any directory component. */
-	{
-		char *slash = strrchr(output_base, '/');
-		char *bslash = strrchr(output_base, '\\');
-		if (slash != NULL || bslash != NULL) {
-			char *last = slash;
-			if (bslash != NULL && (last == NULL || bslash > last)) {
-				last = bslash;
-			}
-			memmove(output_base, last + 1, strlen(last + 1) + 1);
-		}
-	}
-	output_len = strlen(output_base);
-	if (output_len == 0) {
-		efree(output_base);
-		output_base = estrdup("sql_result.json");
-		output_len = strlen(output_base);
-	}
-	if (output_len < 5 || strcmp(output_base + output_len - 5, ".json") != 0) {
-		char *with_ext = emalloc(output_len + 6);
-		memcpy(with_ext, output_base, output_len);
-		memcpy(with_ext + output_len, ".json", 6);
-		efree(output_base);
-		output_base = with_ext;
-	}
-	cfg.output_path = emalloc(strlen(SQLQ_OUTPUT_DIR) + 1 + strlen(output_base) + 1);
-	sprintf(cfg.output_path, "%s/%s", SQLQ_OUTPUT_DIR, output_base);
-	efree(output_base);
-
 	zval_ptr_dtor(&root);
 	cfg.active = true;
-
-	/* Make sure the output directory exists; failures stay silent. */
-	if (mkdir(SQLQ_OUTPUT_DIR, 0777) != 0 && errno != EEXIST) {
-		/* Nothing to do: writing will simply fail later. */
-	}
 	sqlq_load_origin_sql();
 	return true;
 }
+
+static bool sqlq_begin_probe_request(void)
+{
+	char *id = sqlq_probe_header();
+	char *base;
+	char *dir_path;
+	char *spec_path;
+	char *result_path;
+	struct timeval tv;
+	size_t dir_len;
+	size_t result_len;
+
+	if (id == NULL || !sqlq_valid_probe_id(id)) {
+		if (id != NULL) {
+			efree(id);
+		}
+		return false;
+	}
+
+	base = sqlq_probe_base();
+	dir_len = strlen(base) + 1 + strlen(id);
+	dir_path = emalloc(dir_len + 1);
+	snprintf(dir_path, dir_len + 1, "%s/%s", base, id);
+	spec_path = emalloc(dir_len + strlen("/spec.json") + 1);
+	snprintf(spec_path, dir_len + strlen("/spec.json") + 1, "%s/spec.json", dir_path);
+
+	if (!sqlq_load_spec(spec_path) || (!cfg.all_mode && cfg.target_count == 0)) {
+		efree(id);
+		efree(base);
+		efree(dir_path);
+		efree(spec_path);
+		return false;
+	}
+
+	gettimeofday(&tv, NULL);
+	result_len = dir_len + 96;
+	result_path = emalloc(result_len);
+	snprintf(result_path, result_len, "%s/result-%d-%ld_%06ld.json",
+		dir_path, (int)getpid(), (long)tv.tv_sec, (long)tv.tv_usec);
+
+	cfg.probe_id = estrdup(id);
+	cfg.result_path = result_path;
+	cfg.active = true;
+
+	efree(id);
+	efree(base);
+	efree(dir_path);
+	efree(spec_path);
+	return true;
+}
+
+/* Resolve the probe on the first query of the request. PHP_RINIT runs before
+ * the server variables are populated, so the request header can only be read
+ * once userland code is executing. */
+static bool sqlq_ensure_probe(void)
+{
+	if (sqlq_request_active) {
+		return true;
+	}
+	if (sqlq_request_checked) {
+		return false;
+	}
+	sqlq_request_checked = true;
+	if (!sqlq_hooked || !sqlq_begin_probe_request()) {
+		return false;
+	}
+	zend_hash_init(&sqlq_ps_states, 8, NULL, sqlq_ps_state_dtor, 0);
+	zend_hash_init(&sqlq_stmt_current, 8, NULL, NULL, 0);
+	zend_hash_init(&sqlq_conn_current, 4, NULL, NULL, 0);
+	zend_hash_init(&sqlq_records, 8, NULL, sqlq_ctx_dtor, 0);
+	zend_hash_init(&sqlq_prepare_sites, 8, NULL, sqlq_site_dtor, 0);
+	sqlq_request_active = true;
+	return true;
+}
+
 /* }}} */
 
 /* {{{ write-statement parsing (best effort) */
@@ -1534,7 +1711,15 @@ static void sqlq_add_ctx_to_queries(zval *queries, sqlq_ctx *ctx, uint32_t call_
 	add_assoc_bool(&q, "matched_at_prepare", ctx->prepared_match);
 	add_assoc_bool(&q, "matched_at_origin", ctx->matched_at_origin);
 	add_assoc_bool(&q, "matched_at_fetch", ctx->matched_at_fetch);
-	add_assoc_long(&q, "row_count", (zend_long)ctx->row_count);
+	if (cfg.all_mode) {
+		add_assoc_bool(&q, "all_mode", true);
+	}
+	if (ctx->stack_text != NULL) {
+		add_assoc_string(&q, "call_stack", ctx->stack_text);
+	}
+	add_assoc_long(&q, "row_count",
+		(zend_long)(ctx->has_meta_rows ? ctx->meta_rows : ctx->row_count));
+	add_assoc_bool(&q, "row_count_known", ctx->has_meta_rows || ctx->rows_init);
 	if (ctx->has_affected_rows) {
 		add_assoc_long(&q, "affected_rows", (zend_long)ctx->affected_rows);
 	}
@@ -1595,6 +1780,20 @@ static uint32_t sqlq_flush_output(void)
 	}
 
 	{
+		struct timeval tv;
+		gettimeofday(&tv, NULL);
+		add_assoc_string(&root, "probe_id", cfg.probe_id != NULL ? cfg.probe_id : "");
+		add_assoc_string(&root, "request_uri",
+			SG(request_info).request_uri != NULL ? SG(request_info).request_uri : "");
+		add_assoc_string(&root, "request_method",
+			SG(request_info).request_method != NULL ? SG(request_info).request_method : "");
+		add_assoc_double(&root, "request_time",
+			(double)tv.tv_sec + (double)tv.tv_usec / 1000000.0);
+		add_assoc_long(&root, "pid", (zend_long)getpid());
+		add_assoc_long(&root, "matched_queries", (zend_long)count);
+	}
+
+	{
 		zval targets;
 		int ti;
 		array_init(&targets);
@@ -1619,7 +1818,7 @@ static uint32_t sqlq_flush_output(void)
 			PHP_JSON_UNESCAPED_UNICODE | PHP_JSON_UNESCAPED_SLASHES |
 			PHP_JSON_PRETTY_PRINT | PHP_JSON_INVALID_UTF8_SUBSTITUTE,
 			512) == SUCCESS && encoded.s != NULL) {
-		FILE *fp = fopen(cfg.output_path, "wb");
+		FILE *fp = cfg.result_path != NULL ? fopen(cfg.result_path, "wb") : NULL;
 		if (fp != NULL) {
 			fwrite(ZSTR_VAL(encoded.s), 1, ZSTR_LEN(encoded.s), fp);
 			fclose(fp);
@@ -1631,50 +1830,6 @@ static uint32_t sqlq_flush_output(void)
 	return count;
 }
 
-static void sqlq_write_debug(uint32_t matched)
-{
-	FILE *fp;
-	zval *zv;
-	uint32_t i = 0;
-
-	if (!cfg.active || cfg.output_path == NULL) {
-		return;
-	}
-	fp = fopen("/tmp/sql/sqlquery_debug.log", "wb");
-	if (fp == NULL) {
-		return;
-	}
-	fprintf(fp, "target_count=%d\n", cfg.target_count);
-	{
-		int ti;
-		for (ti = 0; ti < cfg.target_count; ti++) {
-			fprintf(fp, "target[%d]=%s:%ld\n", ti,
-				cfg.targets[ti].file != NULL ? cfg.targets[ti].file : "",
-				(long)cfg.targets[ti].line);
-		}
-	}
-	fprintf(fp, "output=%s\n", cfg.output_path);
-	fprintf(fp, "matched_queries=%u\n", matched);
-	if (matched == 0) {
-		fprintf(fp, "result=no matching query executed in this request\n");
-	} else {
-		ZEND_HASH_MAP_FOREACH_VAL(&sqlq_records, zv) {
-			sqlq_ctx *ctx = (sqlq_ctx *)Z_PTR_P(zv);
-			if (ctx == NULL || !ctx->selected || !ctx->executed) {
-				continue;
-			}
-			i++;
-			fprintf(fp, "[%u] kind=%s rows=%llu target=%d", i,
-				ctx->is_ps ? "prepared" : "query",
-				(unsigned long long)ctx->row_count, ctx->target_index);
-			if (ctx->has_affected_rows) {
-				fprintf(fp, " affected_rows=%lld", (long long)ctx->affected_rows);
-			}
-			fprintf(fp, " sql=%.300s\n", ctx->sql != NULL ? ctx->sql : "");
-		} ZEND_HASH_FOREACH_END();
-	}
-	fclose(fp);
-}
 /* }}} */
 
 /* {{{ mysqlnd hooks */
@@ -1689,6 +1844,7 @@ static enum_func_status sqlq_stmt_prepare(MYSQLND_STMT *const s, const char *con
 	sqlq_ps_state *state;
 	zend_ulong key;
 
+	(void)sqlq_ensure_probe();
 	ret = sqlq_orig_stmt_methods.prepare(s, query, query_len);
 
 	if (!sqlq_request_active || s == NULL || s->data == NULL) {
@@ -1755,6 +1911,7 @@ static enum_func_status sqlq_stmt_execute(MYSQLND_STMT *const s)
 	ctx->prepared_match = prepared_match;
 	ctx->selected = selected;
 	ctx->target_index = target_idx;
+	ctx->stack_text = cfg.all_mode ? sqlq_stack_text(8) : NULL;
 	ctx->query_stack_match = stack_match;
 	ctx->matched_at_origin = origin_match;
 	ctx->executed = true;
@@ -1788,6 +1945,7 @@ static enum_func_status sqlq_conn_query(MYSQLND_CONN_DATA *conn, const char *con
 	sqlq_ctx *ctx;
 	zend_ulong key;
 
+	(void)sqlq_ensure_probe();
 	if (!sqlq_request_active || conn == NULL) {
 		return sqlq_orig_conn_methods.query(conn, query, query_len);
 	}
@@ -1812,6 +1970,7 @@ static enum_func_status sqlq_conn_query(MYSQLND_CONN_DATA *conn, const char *con
 	ctx->prepared_match = matched_by_prepare;
 	ctx->selected = selected;
 	ctx->target_index = target_idx;
+	ctx->stack_text = cfg.all_mode ? sqlq_stack_text(8) : NULL;
 	ctx->query_stack_match = stack_match;
 	ctx->matched_at_origin = origin_match;
 	ctx->executed = true;
@@ -1930,6 +2089,7 @@ static void sqlq_execute_internal(zend_execute_data *execute_data, zval *return_
 {
 	zend_function *func;
 
+	(void)sqlq_ensure_probe();
 	if (!sqlq_request_active || execute_data == NULL || execute_data->func == NULL) {
 		sqlq_call_original_internal(execute_data, return_value);
 		return;
@@ -1997,6 +2157,7 @@ static PHP_MINIT_FUNCTION(sqlquery)
 		memcpy(&sqlq_our_stmt_methods, stmt_methods, sizeof(sqlq_our_stmt_methods));
 		sqlq_our_stmt_methods.prepare = sqlq_stmt_prepare;
 		sqlq_our_stmt_methods.execute = sqlq_stmt_execute;
+		sqlq_our_stmt_methods.get_num_rows = sqlq_stmt_num_rows;
 		mysqlnd_stmt_set_methods(&sqlq_our_stmt_methods);
 	}
 
@@ -2013,6 +2174,7 @@ static PHP_MINIT_FUNCTION(sqlquery)
 		memcpy(&sqlq_orig_res_methods, res_methods, sizeof(sqlq_orig_res_methods));
 		memcpy(&sqlq_our_res_methods, res_methods, sizeof(sqlq_our_res_methods));
 		sqlq_our_res_methods.fetch_row = sqlq_res_fetch_row;
+		sqlq_our_res_methods.num_rows = sqlq_res_num_rows;
 		mysqlnd_result_set_methods(&sqlq_our_res_methods);
 	}
 
@@ -2050,19 +2212,7 @@ static PHP_RINIT_FUNCTION(sqlquery)
 	(void)module_number;
 
 	sqlq_request_active = false;
-	if (!sqlq_hooked) {
-		return SUCCESS;
-	}
-	if (!sqlq_load_config()) {
-		return SUCCESS;
-	}
-
-	zend_hash_init(&sqlq_ps_states, 8, NULL, sqlq_ps_state_dtor, 0);
-	zend_hash_init(&sqlq_stmt_current, 8, NULL, NULL, 0);
-	zend_hash_init(&sqlq_conn_current, 4, NULL, NULL, 0);
-	zend_hash_init(&sqlq_records, 8, NULL, sqlq_ctx_dtor, 0);
-	zend_hash_init(&sqlq_prepare_sites, 8, NULL, sqlq_site_dtor, 0);
-	sqlq_request_active = true;
+	sqlq_request_checked = false;
 	return SUCCESS;
 }
 
@@ -2072,8 +2222,7 @@ static PHP_RSHUTDOWN_FUNCTION(sqlquery)
 	(void)module_number;
 
 	if (sqlq_request_active) {
-		uint32_t matched = sqlq_flush_output();
-		sqlq_write_debug(matched);
+		sqlq_flush_output();
 		zend_hash_destroy(&sqlq_stmt_current);
 		zend_hash_destroy(&sqlq_conn_current);
 		zend_hash_destroy(&sqlq_ps_states);
@@ -2091,7 +2240,7 @@ static PHP_MINFO_FUNCTION(sqlquery)
 	php_info_print_table_header(2, "sqlquery support", "enabled");
 	php_info_print_table_row(2, "Version", PHP_SQLQUERY_VERSION);
 	php_info_print_table_row(2, "mysqlnd hooks", sqlq_hooked ? "installed" : "inactive");
-	php_info_print_table_row(2, "config file", SQLQ_CONFIG_PATH);
+	php_info_print_table_row(2, "probe base", SQLQ_PROBE_DEFAULT_BASE);
 	php_info_print_table_end();
 }
 /* }}} */
