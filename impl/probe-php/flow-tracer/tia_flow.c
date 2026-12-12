@@ -63,6 +63,7 @@ static zend_long flow_calls = 0;
 static zend_long flow_echoes = 0;
 static zend_long flow_hits = 0;
 static void (*flow_prev_internal)(zend_execute_data *, zval *) = NULL;
+static void (*flow_prev_execute_ex)(zend_execute_data *) = NULL;
 
 static void flow_reset(void)
 {
@@ -364,15 +365,52 @@ static zval *flow_operand(zend_execute_data *execute_data, const zend_op *opline
     return NULL;
 }
 
+
+static void flow_stack(zend_execute_data *frame, char *out, size_t out_size)
+{
+    zend_execute_data *cursor = frame;
+    size_t used = 0;
+    int depth = 0;
+    out[0] = '\0';
+    while (cursor != NULL && depth < 6) {
+        const char *name = "-";
+        char where[PATH_MAX + 32];
+        snprintf(where, sizeof(where), "?");
+        if (cursor->func != NULL) {
+            if (cursor->func->common.function_name != NULL) {
+                name = ZSTR_VAL(cursor->func->common.function_name);
+            } else if (ZEND_USER_CODE(cursor->func->type)) {
+                name = "{main}";
+            } else {
+                name = "{internal}";
+            }
+        }
+        if (cursor->opline != NULL && cursor->func != NULL &&
+            ZEND_USER_CODE(cursor->func->type)) {
+            snprintf(where, sizeof(where), "%s:%d",
+                ZSTR_VAL(cursor->func->op_array.filename), cursor->opline->lineno);
+        }
+        used += (size_t)snprintf(out + used, out_size > used ? out_size - used : 0,
+            "%s%s@%s", used > 0 ? " > " : "", name, where);
+        if (used >= out_size) {
+            break;
+        }
+        cursor = cursor->prev_execute_data;
+        depth++;
+    }
+}
+
 static void flow_note_hit(const char *kind, const char *func, int arg,
-    const char *caller, zval *value)
+    const char *caller, zval *value, zend_execute_data *frame)
 {
     char rendered[2048];
+    char stack[4096];
     flow_hits++;
     flow_render(value, rendered, sizeof(rendered));
+    flow_stack(frame, stack, sizeof(stack));
     if (flow_fp != NULL) {
-        fprintf(flow_fp, "hit=%s func=%s arg=%d caller=%s value=%s\n",
-            kind, func != NULL ? func : "-", arg, caller, rendered);
+        fprintf(flow_fp, "hit=%s func=%s arg=%d caller=%s value=%s stack=%s\n",
+            kind, func != NULL ? func : "-", arg, caller, rendered, stack);
     }
 }
 
@@ -405,14 +443,14 @@ static int flow_opcode_handler(zend_execute_data *execute_data)
             flow_log("echo", "file=%s:%ld value=%s", file, line, rendered);
         }
         if (flow_zval_has_tag(operand)) {
-            flow_note_hit("echo", "-", 0, file, operand);
+            flow_note_hit("echo", "-", 0, file, operand, execute_data);
         }
     } else if (opline->opcode == ZEND_RETURN) {
         operand = flow_operand(execute_data, opline, 0);
         if (flow_zval_has_tag(operand)) {
             flow_caller(execute_data, caller, sizeof(caller));
             flow_note_hit("return", ZSTR_VAL(execute_data->func->common.function_name),
-                0, caller, operand);
+                0, caller, operand, execute_data);
         }
     }
     return ZEND_USER_OPCODE_DISPATCH;
@@ -438,7 +476,7 @@ static void flow_execute_internal(zend_execute_data *execute_data, zval *return_
         for (i = 0; i < argc; i++) {
             zval *argument = ZEND_CALL_ARG(execute_data, i + 1);
             if (flow_zval_has_tag(argument)) {
-                flow_note_hit("call", funcname, (int)i + 1, caller, argument);
+                flow_note_hit("call", funcname, (int)i + 1, caller, argument, execute_data);
             }
         }
     }
@@ -450,7 +488,34 @@ static void flow_execute_internal(zend_execute_data *execute_data, zval *return_
     if (flow_active && flow_fp != NULL && return_value != NULL &&
         flow_zval_has_tag(return_value)) {
         flow_note_hit("call_return", execute_data->func->common.function_name != NULL
-            ? ZSTR_VAL(execute_data->func->common.function_name) : "-", 0, "", return_value);
+            ? ZSTR_VAL(execute_data->func->common.function_name) : "-", 0, "",
+            return_value, execute_data);
+    }
+}
+
+
+static void flow_execute_ex(zend_execute_data *execute_data)
+{
+    flow_ensure();
+    if (flow_active && flow_fp != NULL && execute_data != NULL &&
+        execute_data->func != NULL &&
+        execute_data->func->common.function_name != NULL) {
+        uint32_t argc = ZEND_CALL_NUM_ARGS(execute_data);
+        uint32_t i;
+        const char *name = ZSTR_VAL(execute_data->func->common.function_name);
+        char caller[PATH_MAX + 32];
+        flow_caller(execute_data, caller, sizeof(caller));
+        for (i = 0; i < argc; i++) {
+            zval *argument = ZEND_CALL_ARG(execute_data, i + 1);
+            if (flow_zval_has_tag(argument)) {
+                flow_note_hit("arg", name, (int)i + 1, caller, argument, execute_data);
+            }
+        }
+    }
+    if (flow_prev_execute_ex != NULL) {
+        flow_prev_execute_ex(execute_data);
+    } else {
+        execute_ex(execute_data);
     }
 }
 
@@ -462,6 +527,8 @@ PHP_MINIT_FUNCTION(tia_flow)
     }
     flow_prev_internal = zend_execute_internal;
     zend_execute_internal = flow_execute_internal;
+    flow_prev_execute_ex = zend_execute_ex;
+    zend_execute_ex = flow_execute_ex;
     return SUCCESS;
 }
 
