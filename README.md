@@ -59,6 +59,54 @@ Database credentials and the target application root are passed through environm
 (`TIA_DB_HOST`, `TIA_DB_PORT`, `TIA_DB_NAME`, `TIA_DB_USER`, `TIA_DB_PASSWORD`,
 `TIA_APP_ROOT`, `TIA_STORE`). Never commit credentials.
 
+## Second-order validation
+
+A second-order round needs two halves of evidence: the application reads a value from the
+database into an executed statement (trigger), and a remote user can make the application
+write that value into the table the read side renders (injection). The `pipeline` command
+drives both halves from one queue.
+
+Produce the trigger proof first and keep it as JSON:
+
+```bash
+uv run tia-agent trigger \
+  --slice path/to/read-slice.json \
+  --base-url http://127.0.0.1/app/ \
+  --result-out /tmp/trigger.json
+```
+
+Then pair the proven read with write-side slices and walk the injection queue. Write slices
+live under a directory whose sub-directories are chains, each ending in its own
+`taint-analysis-graphs.json`:
+
+```bash
+uv run tia-agent pipeline \
+  --trigger-result /tmp/trigger.json \
+  --write-slices path/to/write-slices \
+  --mode second \
+  --base-url http://127.0.0.1/app/ \
+  --limit 5 \
+  --run-id demo \
+  --store /tmp/demo.db \
+  --reports /tmp/demo-reports
+```
+
+`--mode` decides which slice kinds the queue consumes: `direct` (first-order only),
+`second` (second-order only), `direct-first` / `second-first` (one kind leads), `hybrid`.
+`--limit` caps the number of injection items, `--inject-workers` sets their concurrency.
+Drop `--trigger-result` to have the pipeline run the trigger stage itself; pass `--slices`
+for the raw trigger slices in that case.
+
+Useful switches while debugging a queue:
+
+```bash
+# Stop after pairing and inspect the ranked queue.
+uv run tia-agent pipeline ... --pair-only
+
+# Seed the queue, then walk it later without pairing again.
+uv run tia-agent pipeline ... --queue
+```
+
 ## Configuration
 
 Runtime settings live in `impl/config/local/`, which is git-ignored; only the two
