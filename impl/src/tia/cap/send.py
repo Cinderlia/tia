@@ -13,10 +13,10 @@ import contextlib
 import os
 import re
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from html import unescape
 from typing import Any
-from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit, urlunsplit
 
 from tia.cap.flow import FlowProbe, parse_hits, render_trail
 from tia.cap.placeholders import PAYLOAD, PAYLOAD_JSON, fill, has_placeholder
@@ -276,6 +276,77 @@ def _same_page(left: str, right: str) -> bool:
 
 
 
+def _entry_page(url: str) -> str:
+    """The page a form lives on: the request URL without its query."""
+    parts = urlsplit(url)
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+
+
+async def send_request(
+    kernel: Kernel,
+    template: RequestTemplate,
+    *,
+    payload: str | None = None,
+    target: dict[str, Any] | None = None,
+    case_id: str = "",
+    fill_tokens: bool = True,
+    arm_probe: bool = True,
+    trace_targets: list[dict[str, Any]] | None = None,
+    notes: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Send once; when the write point did not run, copy a link token and retry."""
+    evidence = await _send_once(
+        kernel,
+        template,
+        payload=payload,
+        target=target,
+        case_id=case_id,
+        fill_tokens=fill_tokens,
+        arm_probe=arm_probe,
+        trace_targets=trace_targets,
+        notes=notes,
+    )
+    response = evidence.get("response") or {}
+    if evidence.get("executed") or not response.get("status") or not (arm_probe and target):
+        return evidence
+    page = _entry_page(template.url)
+    tokens, _, _ = await page_tokens(kernel, url=page, account=template.account)
+    sent_values = {
+        **(evidence.get("values_query") or {}),
+        **(evidence.get("values_params") or {}),
+    }
+    fresh = {
+        name: value
+        for name, value in tokens.items()
+        if value and sent_values.get(name) != value
+    }
+    if not fresh:
+        return evidence
+    query = dict(template.query)
+    params = dict(template.params)
+    for name, value in fresh.items():
+        if template.method == "GET":
+            query[name] = value
+        else:
+            params[name] = value
+    retried = await _send_once(
+        kernel,
+        replace(template, query=query, params=params),
+        payload=payload,
+        target=target,
+        case_id=case_id,
+        fill_tokens=False,
+        arm_probe=arm_probe,
+        trace_targets=trace_targets,
+        notes=notes,
+    )
+    retried["link_token_retry"] = {
+        "tokens": sorted(fresh),
+        "first_status": response.get("status"),
+    }
+    return retried
+
+
 TOKEN_REFUSAL_MARKERS = (
     "are you sure you want to do this",
     "link you followed has expired",
@@ -395,7 +466,7 @@ def _unset_token(value: Any) -> bool:
     return not looks_like_token(text)
 
 
-async def send_request(
+async def _send_once(
     kernel: Kernel,
     template: RequestTemplate,
     *,
