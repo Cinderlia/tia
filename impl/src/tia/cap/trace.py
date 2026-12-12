@@ -18,7 +18,9 @@ import difflib
 import hashlib
 import json
 import os
+import random
 import re
+import string
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,6 +31,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from tia.ad.http import HttpClient, HttpResult
 from tia.ad.opcode_trace import (
+    PROBE_HEADER,
+    PROBE_ID_LEN,
     OpcodeTraceAdapter,
     TraceConfigError,
     TraceRequest,
@@ -51,6 +55,12 @@ def _unique_output(prefix: str, case_id: str) -> str:
     now = time.time_ns()
     case = "".join(ch if ch.isalnum() else "-" for ch in case_id[-6:])
     return f"{prefix}-{now // 1_000_000}-{now % 1_000_000:06d}-{os.getpid()}-{case}"
+
+def _roll_probe_id() -> str:
+    """One header value that names this trace request only."""
+
+    return "".join(random.choices(string.ascii_lowercase + string.digits, k=PROBE_ID_LEN))
+
 
 _LINE_RE = re.compile(r"^(?P<file>.*?):(?P<line>\d+) \| op=(?P<op>[A-Za-z0-9_]+)(?P<rest>.*)$")
 _PC_RE = re.compile(r" \| pc=(-?\d+)")
@@ -325,25 +335,23 @@ async def trace_run(arguments: dict[str, Any]) -> ToolOutput:
     target = resolved[0].file
 
     adapter = OpcodeTraceAdapter()
+    probe_id = _roll_probe_id()
     try:
-        canonical = adapter.normalize_name(
-            params.output or f"{_unique_output('trace', params.case_id)}.log"
+        config = adapter.arm_probe(
+            probe_id,
+            TraceRequest(
+                output="",
+                targets=tuple(resolved),
+                max_depth=params.max_depth,
+                max_lines=params.max_lines,
+            ),
         )
-    except TraceConfigError as exc:
-        raise _bad(str(exc)) from exc
-    request = TraceRequest(
-        output=canonical,
-        targets=tuple(resolved),
-        max_depth=params.max_depth,
-        max_lines=params.max_lines,
-    )
-    try:
-        config = adapter.arm(request)
     except TraceConfigError as exc:
         raise ToolError(ErrorCode.ENV_ERROR, str(exc), hint="Check /tmp write access") from exc
     request_params = dict(params.params)
     request_body = params.body
     request_headers = dict(params.headers)
+    request_headers[PROBE_HEADER] = probe_id
     if method != "GET" and request_body is None and request_params:
         request_body = urlencode(request_params)
         request_params = {}
@@ -360,9 +368,9 @@ async def trace_run(arguments: dict[str, Any]) -> ToolOutput:
             session_id, cookies = await renew_session(session_id)
             warnings.append("SESSION_RENEWED")
             http = await _fetch(url, method, request_params, request_body, request_headers, cookies)
-        text = adapter.read_output(canonical)
+        text = adapter.read_probe(probe_id).text
     finally:
-        adapter.disarm()
+        adapter.disarm_probe(probe_id)
     elapsed_ms = int((time.monotonic() - started) * 1000)
     if text is None:
         raise ToolError(
@@ -382,7 +390,7 @@ async def trace_run(arguments: dict[str, Any]) -> ToolOutput:
     summary = summarize(entries, markers)
     observed_at = now_iso()
     trace_id = "tr-" + hashlib.sha1(
-        f"{params.case_id}|{canonical}|{observed_at}".encode()
+        f"{params.case_id}|{probe_id}|{observed_at}".encode()
     ).hexdigest()[:12]
     directory = _trace_dir(params.case_id)
     directory.mkdir(parents=True, exist_ok=True)
@@ -398,7 +406,7 @@ async def trace_run(arguments: dict[str, Any]) -> ToolOutput:
         function=resolved[0].function,
         method=method,
         url=url,
-        output=canonical,
+        output=probe_id,
         raw_path=str(raw_path),
         sha256=hashlib.sha256(text.encode()).hexdigest(),
         total_lines=len(entries),
@@ -447,6 +455,7 @@ class TraceProbe:
         self.targets = targets
         self.max_lines = max_lines
         self.output = ""
+        self.probe_id = ""
         self._adapter: OpcodeTraceAdapter | None = None
         self._entries: list[TraceEntry] = []
 
@@ -466,27 +475,29 @@ class TraceProbe:
                 )
                 for item in self.targets
             ]
-            canonical = self._adapter.normalize_name(
-                f"{_unique_output('probe', self.case_id)}.log"
-            )
-            self._adapter.arm(
+            self.probe_id = _roll_probe_id()
+            self._adapter.arm_probe(
+                self.probe_id,
                 TraceRequest(
-                    output=canonical,
+                    output="",
                     targets=tuple(resolved),
                     max_lines=self.max_lines,
-                )
+                ),
             )
-            self.output = canonical
+            self.output = self.probe_id
             return True
         except (TraceConfigError, OSError, ValueError):
             self._adapter = None
             return False
 
+    def headers(self) -> dict[str, str]:
+        return {PROBE_HEADER: self.probe_id} if self.probe_id else {}
+
     async def finish(self) -> dict[str, Any]:
         if self._adapter is None or not self.output:
             return {}
         try:
-            text = self._adapter.read_output(self.output)
+            text = self._adapter.read_probe(self.probe_id).text
         except (TraceConfigError, OSError):
             text = None
         if not text:
@@ -538,7 +549,7 @@ class TraceProbe:
     def disarm(self) -> None:
         if self._adapter is not None:
             with contextlib.suppress(TraceConfigError, OSError):
-                self._adapter.disarm()
+                self._adapter.disarm_probe(self.probe_id)
             self._adapter = None
 
 

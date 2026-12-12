@@ -24,12 +24,15 @@
 
 #include "php.h"
 #include "php_ini.h"
+#include "SAPI.h"
 #include "ext/standard/info.h"
 #include "php_opcode_tracer.h"
 #include "zend_execute.h"
 #include "zend_vm.h"
 #include "zend_vm_opcodes.h"
 #include <limits.h>
+#include <unistd.h>
+#include <sys/time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,6 +49,10 @@
 #define TRACE_DEFAULT_EXCLUDE "NOP,EXT_STMT,EXT_FCALL_BEGIN,EXT_FCALL_END,EXT_NOP,TICKS"
 #define TRACE_MAX_STRING 4096
 #define TRACE_MAX_TARGETS 16
+#define TRACE_PROBE_ENV "TIA_TRACE_PROBE_BASE"
+#define TRACE_PROBE_DEFAULT_BASE "/tmp/tia-traces"
+#define TRACE_PROBE_HEADER "HTTP_X_TIA_TRACE"
+#define TRACE_PROBE_ID_LEN 12
 
 typedef struct {
     char file[PATH_MAX];
@@ -68,6 +75,8 @@ static FILE *trace_fp = NULL;
 static trace_config trace_cfg;
 static long trace_lines = 0;
 static zend_bool trace_truncated = 0;
+static zend_bool trace_checked = 0;
+static zend_bool trace_active = 0;
 
 static void trace_config_reset(trace_config *cfg)
 {
@@ -155,12 +164,8 @@ static int valid_output_name(const char *name)
     return 1;
 }
 
-static void trace_config_load(trace_config *cfg)
+static void trace_config_load(trace_config *cfg, const char *path, long default_max_lines)
 {
-    char path[PATH_MAX];
-    const char *env_path = getenv("TRACE_QUERY_CONFIG");
-    snprintf(path, sizeof(path), "%s", (env_path && *env_path) ? env_path : TRACE_DEFAULT_CONFIG);
-
     char buf[TRACE_MAX_STRING];
     FILE *fp = fopen(path, "rb");
     if (!fp) {
@@ -222,9 +227,134 @@ static void trace_config_load(trace_config *cfg)
     }
     json_get_string(buf, "output", cfg->output, sizeof(cfg->output));
     cfg->max_depth = json_get_long(buf, "max_depth", 0);
-    cfg->max_lines = json_get_long(buf, "max_lines", TRACE_DEFAULT_MAX_LINES);
-    if (cfg->max_lines <= 0) {
-        cfg->max_lines = TRACE_DEFAULT_MAX_LINES;
+    cfg->max_lines = json_get_long(buf, "max_lines", default_max_lines);
+    /* A zero cap means unlimited: the probe traces one request and the
+     * business code of a large application starts far beyond 200k lines. */
+    if (cfg->max_lines < 0) {
+        cfg->max_lines = default_max_lines;
+    }
+}
+
+/* --- per-request probe routing ---------------------------------------- */
+
+static char *trace_probe_header(void)
+{
+    zval *server;
+    zval *found;
+    char *env;
+
+    /* The SAPI environment is populated before the first opcode runs, while
+     * the auto-globals may still be empty at that point. */
+    env = sapi_getenv(TRACE_PROBE_HEADER, sizeof(TRACE_PROBE_HEADER) - 1);
+    if (env != NULL && env[0] != '\0') {
+        return env;
+    }
+    if (env != NULL) {
+        efree(env);
+    }
+    server = &PG(http_globals)[TRACK_VARS_SERVER];
+    if (server != NULL && Z_TYPE_P(server) == IS_ARRAY &&
+        (found = zend_hash_str_find(Z_ARRVAL_P(server),
+            TRACE_PROBE_HEADER, sizeof(TRACE_PROBE_HEADER) - 1)) != NULL &&
+        Z_TYPE_P(found) == IS_STRING) {
+        return estrdup(Z_STRVAL_P(found));
+    }
+    return NULL;
+}
+
+static int trace_valid_id(const char *id)
+{
+    size_t i;
+    size_t len;
+    if (id == NULL) {
+        return 0;
+    }
+    len = strlen(id);
+    if (len != TRACE_PROBE_ID_LEN) {
+        return 0;
+    }
+    for (i = 0; i < len; i++) {
+        char c = id[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void trace_probe_base(char *out, size_t out_size)
+{
+    char *env = sapi_getenv(TRACE_PROBE_ENV, sizeof(TRACE_PROBE_ENV) - 1);
+    if (env != NULL && env[0] != '\0') {
+        snprintf(out, out_size, "%s", env);
+        efree(env);
+    } else {
+        snprintf(out, out_size, "%s", TRACE_PROBE_DEFAULT_BASE);
+    }
+}
+
+/* PHP_RINIT runs before the server variables exist, so the header can only be
+ * read once the first opcode executes.  A probe request reads its config from
+ * <base>/<id>/config.json and writes trace-<pid>-<usec>.log there; a request
+ * without the header keeps the legacy single-config contract. */
+static void trace_ensure_open(void)
+{
+    char base[PATH_MAX];
+    char dir[PATH_MAX];
+    char config[PATH_MAX];
+    char path[PATH_MAX];
+    char *id;
+    struct timeval tv;
+    const char *outdir;
+
+    if (trace_checked) {
+        return;
+    }
+    trace_checked = 1;
+    id = trace_probe_header();
+    if (id != NULL && trace_valid_id(id)) {
+        trace_probe_base(base, sizeof(base));
+        mkdir(base, 0777);
+        chmod(base, 0777);
+        snprintf(dir, sizeof(dir), "%s/%s", base, id);
+        mkdir(dir, 0777);
+        chmod(dir, 0777);
+        snprintf(config, sizeof(config), "%s/config.json", dir);
+        trace_config_reset(&trace_cfg);
+        trace_config_load(&trace_cfg, config, 0);
+        gettimeofday(&tv, NULL);
+        snprintf(path, sizeof(path), "%s/trace-%d-%ld_%06ld.log",
+            dir, (int)getpid(), (long)tv.tv_sec, (long)tv.tv_usec);
+        trace_fp = fopen(path, "w");
+        trace_active = trace_fp != NULL;
+        if (trace_fp) {
+            setbuf(trace_fp, NULL);
+        }
+        efree(id);
+        return;
+    }
+    if (id != NULL) {
+        efree(id);
+    }
+    {
+        const char *env_path = getenv("TRACE_QUERY_CONFIG");
+        const char *fixed = (env_path && *env_path) ? env_path : TRACE_DEFAULT_CONFIG;
+        trace_config_reset(&trace_cfg);
+        trace_config_load(&trace_cfg, fixed, TRACE_DEFAULT_MAX_LINES);
+        if (!trace_cfg.output[0] || !valid_output_name(trace_cfg.output)) {
+            return;
+        }
+        outdir = getenv("TRACE_OUTPUT_DIR");
+        if (outdir == NULL || *outdir == '\0') {
+            outdir = TRACE_DEFAULT_DIR;
+        }
+        mkdir(outdir, 0777);
+        snprintf(path, sizeof(path), "%s/%s", outdir, trace_cfg.output);
+        trace_fp = fopen(path, "w");
+        trace_active = trace_fp != NULL;
+        if (trace_fp) {
+            setbuf(trace_fp, NULL);
+        }
     }
 }
 
@@ -320,6 +450,7 @@ static zend_always_inline long opcode_tracer_get_jump_target(
 
 static int opcode_tracer_handler(zend_execute_data *execute_data)
 {
+    trace_ensure_open();
     if (!trace_fp || trace_truncated || !execute_data || !execute_data->opline) {
         return ZEND_USER_OPCODE_DISPATCH;
     }
@@ -359,7 +490,7 @@ static int opcode_tracer_handler(zend_execute_data *execute_data)
     if (trace_opcode_excluded(opname)) {
         return ZEND_USER_OPCODE_DISPATCH;
     }
-    if (trace_lines >= trace_cfg.max_lines) {
+    if (trace_cfg.max_lines > 0 && trace_lines >= trace_cfg.max_lines) {
         fprintf(trace_fp, "#truncated max_lines=%ld\n", trace_cfg.max_lines);
         trace_truncated = 1;
         return ZEND_USER_OPCODE_DISPATCH;
@@ -459,21 +590,9 @@ PHP_RINIT_FUNCTION(opcode_tracer)
     trace_fp = NULL;
     trace_lines = 0;
     trace_truncated = 0;
+    trace_checked = 0;
+    trace_active = 0;
     trace_config_reset(&trace_cfg);
-    trace_config_load(&trace_cfg);
-    if (!trace_cfg.output[0] || !valid_output_name(trace_cfg.output)) {
-        return SUCCESS;
-    }
-    const char *dir = getenv("TRACE_OUTPUT_DIR");
-    if (!dir || !*dir) {
-        dir = TRACE_DEFAULT_DIR;
-    }
-    char path[PATH_MAX];
-    snprintf(path, sizeof(path), "%s/%s", dir, trace_cfg.output);
-    trace_fp = fopen(path, "w");
-    if (trace_fp) {
-        setbuf(trace_fp, NULL);
-    }
     return SUCCESS;
 }
 
@@ -498,6 +617,8 @@ PHP_MINFO_FUNCTION(opcode_tracer)
     php_info_print_table_row(2, "Version", PHP_OPCODE_TRACER_VERSION);
     php_info_print_table_row(2, "Config", TRACE_DEFAULT_CONFIG);
     php_info_print_table_row(2, "Output", TRACE_DEFAULT_DIR);
+    php_info_print_table_row(2, "Probe header", "X-TIA-Trace");
+    php_info_print_table_row(2, "Probe base", TRACE_PROBE_DEFAULT_BASE);
     php_info_print_table_end();
 }
 

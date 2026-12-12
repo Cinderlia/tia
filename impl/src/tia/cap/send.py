@@ -544,6 +544,11 @@ async def send_request(
     if trace_targets and case_id:
         probe = TraceProbe(case_id=case_id, targets=list(trace_targets))
         await probe.arm()
+        if probe.probe_id:
+            headers = dict(request.get("headers") or {})
+            headers.update(probe.headers())
+            request["headers"] = headers
+            evidence["request"]["headers"] = dict(headers)
     probe_id = ""
     armed = False
     if arm_probe and target:
