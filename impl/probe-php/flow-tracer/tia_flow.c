@@ -7,7 +7,7 @@
  * Per request it writes:
  *   - hit=call  : an internal function call whose argument carries the tag
  *   - hit=echo  : an echo/print whose value carries the tag
- *   - hit=ret   : a user function returning a value that carries the tag
+ *   - hit=return: a user function returning a value that carries the tag
  *   - call/echo : optional per-opcode lines when verbose=1
  *   - #summary  : opcodes / calls / echoes / hits
  *
@@ -63,7 +63,6 @@ static zend_long flow_calls = 0;
 static zend_long flow_echoes = 0;
 static zend_long flow_hits = 0;
 static void (*flow_prev_internal)(zend_execute_data *, zval *) = NULL;
-static void (*flow_prev_execute_ex)(zend_execute_data *) = NULL;
 
 static void flow_reset(void)
 {
@@ -372,7 +371,7 @@ static void flow_stack(zend_execute_data *frame, char *out, size_t out_size)
     size_t used = 0;
     int depth = 0;
     out[0] = '\0';
-    while (cursor != NULL && depth < 6) {
+    while (cursor != NULL && depth < 48) {
         const char *name = "-";
         char where[PATH_MAX + 32];
         snprintf(where, sizeof(where), "?");
@@ -401,16 +400,23 @@ static void flow_stack(zend_execute_data *frame, char *out, size_t out_size)
 }
 
 static void flow_note_hit(const char *kind, const char *func, int arg,
-    const char *caller, zval *value, zend_execute_data *frame)
+    zval *value, zend_execute_data *frame)
 {
     char rendered[2048];
-    char stack[4096];
+    char stack[8192];
     flow_hits++;
     flow_render(value, rendered, sizeof(rendered));
     flow_stack(frame, stack, sizeof(stack));
     if (flow_fp != NULL) {
-        fprintf(flow_fp, "hit=%s func=%s arg=%d caller=%s value=%s stack=%s\n",
-            kind, func != NULL ? func : "-", arg, caller, rendered, stack);
+        if (strcmp(kind, "call") == 0) {
+            fprintf(flow_fp, "hit=call func=%s arg=%d value=%s stack=%s\n",
+                func != NULL ? func : "-", arg, rendered, stack);
+        } else if (strcmp(kind, "call_return") == 0) {
+            fprintf(flow_fp, "hit=return func=%s value=%s stack=%s\n",
+                func != NULL ? func : "-", rendered, stack);
+        } else {
+            fprintf(flow_fp, "hit=%s value=%s stack=%s\n", kind, rendered, stack);
+        }
     }
 }
 
@@ -418,7 +424,6 @@ static int flow_opcode_handler(zend_execute_data *execute_data)
 {
     const zend_op *opline;
     zval *operand;
-    char caller[PATH_MAX + 32];
     const char *file;
     long line;
 
@@ -443,14 +448,13 @@ static int flow_opcode_handler(zend_execute_data *execute_data)
             flow_log("echo", "file=%s:%ld value=%s", file, line, rendered);
         }
         if (flow_zval_has_tag(operand)) {
-            flow_note_hit("echo", "-", 0, file, operand, execute_data);
+            flow_note_hit("echo", "-", 0, operand, execute_data);
         }
     } else if (opline->opcode == ZEND_RETURN) {
         operand = flow_operand(execute_data, opline, 0);
         if (flow_zval_has_tag(operand)) {
-            flow_caller(execute_data, caller, sizeof(caller));
             flow_note_hit("return", ZSTR_VAL(execute_data->func->common.function_name),
-                0, caller, operand, execute_data);
+                0, operand, execute_data);
         }
     }
     return ZEND_USER_OPCODE_DISPATCH;
@@ -476,7 +480,7 @@ static void flow_execute_internal(zend_execute_data *execute_data, zval *return_
         for (i = 0; i < argc; i++) {
             zval *argument = ZEND_CALL_ARG(execute_data, i + 1);
             if (flow_zval_has_tag(argument)) {
-                flow_note_hit("call", funcname, (int)i + 1, caller, argument, execute_data);
+                flow_note_hit("call", funcname, (int)i + 1, argument, execute_data);
             }
         }
     }
@@ -488,36 +492,11 @@ static void flow_execute_internal(zend_execute_data *execute_data, zval *return_
     if (flow_active && flow_fp != NULL && return_value != NULL &&
         flow_zval_has_tag(return_value)) {
         flow_note_hit("call_return", execute_data->func->common.function_name != NULL
-            ? ZSTR_VAL(execute_data->func->common.function_name) : "-", 0, "",
+            ? ZSTR_VAL(execute_data->func->common.function_name) : "-", 0,
             return_value, execute_data);
     }
 }
 
-
-static void flow_execute_ex(zend_execute_data *execute_data)
-{
-    flow_ensure();
-    if (flow_active && flow_fp != NULL && execute_data != NULL &&
-        execute_data->func != NULL &&
-        execute_data->func->common.function_name != NULL) {
-        uint32_t argc = ZEND_CALL_NUM_ARGS(execute_data);
-        uint32_t i;
-        const char *name = ZSTR_VAL(execute_data->func->common.function_name);
-        char caller[PATH_MAX + 32];
-        flow_caller(execute_data, caller, sizeof(caller));
-        for (i = 0; i < argc; i++) {
-            zval *argument = ZEND_CALL_ARG(execute_data, i + 1);
-            if (flow_zval_has_tag(argument)) {
-                flow_note_hit("arg", name, (int)i + 1, caller, argument, execute_data);
-            }
-        }
-    }
-    if (flow_prev_execute_ex != NULL) {
-        flow_prev_execute_ex(execute_data);
-    } else {
-        execute_ex(execute_data);
-    }
-}
 
 PHP_MINIT_FUNCTION(tia_flow)
 {
@@ -527,8 +506,6 @@ PHP_MINIT_FUNCTION(tia_flow)
     }
     flow_prev_internal = zend_execute_internal;
     zend_execute_internal = flow_execute_internal;
-    flow_prev_execute_ex = zend_execute_ex;
-    zend_execute_ex = flow_execute_ex;
     return SUCCESS;
 }
 
