@@ -21,7 +21,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import random
 import re
+import string
 import subprocess
 import sys
 import tempfile
@@ -33,7 +35,13 @@ from urllib.parse import urlencode, urljoin
 
 from tia.ad.http import HttpClient
 from tia.ad.login import login
-from tia.ad.opcode_trace import OpcodeTraceAdapter, TraceRequest, TraceTarget
+from tia.ad.opcode_trace import (
+    PROBE_HEADER,
+    PROBE_ID_LEN,
+    OpcodeTraceAdapter,
+    TraceRequest,
+    TraceTarget,
+)
 from tia.inf.accounts import Account, load_accounts
 
 BATCH = 16
@@ -414,7 +422,6 @@ def main() -> int:
 
         mapping: dict[str, list[dict[str, Any]]] = defaultdict(list)
         requests = 0
-        prefix = f"map-{os.getpid()}-"
         for index, endpoint in enumerate(endpoints):
             url = str(endpoint.get("url") or "")
             pool = {**page_tokens.get(url, {}), **_tokens_from_forms(by_action.get(url) or [])}
@@ -443,13 +450,24 @@ def main() -> int:
                             )
                             for name in batch
                         )
-                        name = f"{prefix}{index}-{method}-{batch_index}.log"
-                        adapter.delete_output(name)
+                        probe_id = "".join(
+                            random.choices(
+                                string.ascii_lowercase + string.digits, k=PROBE_ID_LEN
+                            )
+                        )
                         try:
-                            adapter.arm(TraceRequest(output=name, targets=targets, max_lines=4000))
+                            adapter.arm_probe(
+                                probe_id,
+                                TraceRequest(output=probe_id, targets=targets, max_lines=4000),
+                            )
                         except Exception as exc:  # noqa: BLE001 - offline helper
                             print(f"trace arm failed: {exc}", file=sys.stderr)
                             continue
+                        request_headers = {PROBE_HEADER: probe_id}
+                        if form:
+                            request_headers["Content-Type"] = (
+                                "application/x-www-form-urlencoded"
+                            )
                         response = None
                         try:
                             response = client.fetch(
@@ -457,7 +475,7 @@ def main() -> int:
                                 post_url,
                                 params=query,
                                 body=urlencode(form) if form else None,
-                                headers={'Content-Type': 'application/x-www-form-urlencoded'} if form else None,
+                                headers=request_headers,
                                 cookies=cookies,
                                 max_bytes=2048,
                             )
@@ -471,16 +489,16 @@ def main() -> int:
                                         post_url,
                                         params=query,
                                         body=urlencode(form) if form else None,
-                                        headers={'Content-Type': 'application/x-www-form-urlencoded'} if form else None,
+                                        headers=request_headers,
                                         cookies=cookies,
                                         max_bytes=2048,
                                     )
-                            raw = adapter.read_output(name) or ""
+                            raw = adapter.read_probe(probe_id).text or ""
                         except Exception as exc:  # noqa: BLE001 - offline helper
                             print(f"request failed {url}: {exc}", file=sys.stderr)
                             raw = ""
                         finally:
-                            adapter.disarm()
+                            adapter.disarm_probe(probe_id)
                         requests += 1
                         hits = executed_lines(raw)
                         if os.environ.get("TIA_MAP_DEBUG"):
