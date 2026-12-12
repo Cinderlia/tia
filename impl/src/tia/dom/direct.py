@@ -153,6 +153,7 @@ async def run_direct(
             "reason": best.get("executable_reason"),
             "chain_html": str(best.get("chain_html") or ""),
             "request": sent.get("request"),
+            "flow": sent.get("flow") or {},
         }
         attempts.append(record)
         return record
@@ -272,11 +273,13 @@ def _entry_feedback(attempt: dict[str, Any]) -> str:
     if isinstance(response, dict):
         occurrences = response.get("occurrences") or []
         excerpt = str(occurrences[0])[:300] if occurrences else ""
+    trail = str((attempt.get("flow") or {}).get("trail") or "")
     return (
         "the answer above did not show the value this run sent"
         f"; request: {json.dumps(request, ensure_ascii=False)[:800]}"
         f"; status: {attempt.get('status')}"
         + (f"; page said: {excerpt}" if excerpt else "")
+        + (f"; how the tag moved on that request:\n{trail}" if trail else "")
     )
 
 

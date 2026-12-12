@@ -2922,6 +2922,9 @@ def _hop_failure_feedback(
         f"response head: {body!r}",
         f"write-point probe statements: {len(sent.get('queries') or [])}",
     ]
+    trail = str((sent.get("flow") or {}).get("trail") or "")
+    if trail:
+        parts.append("how the tag moved on that request:\n" + trail)
     if tried:
         parts.append(
             "pages already fetched for token fields: " + "; ".join(str(item) for item in tried)

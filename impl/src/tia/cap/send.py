@@ -18,6 +18,7 @@ from html import unescape
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
+from tia.cap.flow import FlowProbe, parse_hits, render_trail
 from tia.cap.placeholders import PAYLOAD, PAYLOAD_JSON, fill, has_placeholder
 from tia.cap.tags import attach_tag, roll_tag
 from tia.cap.trace import TraceProbe
@@ -540,6 +541,18 @@ async def send_request(
             key: evidence[key]
             for key in ("method", "url", "account", "values_query", "values_params", "tag")
         }
+    flow: FlowProbe | None = None
+    if payload is not None and tag:
+        try:
+            flow = FlowProbe(tag=tag)
+            flow.arm()
+            headers = dict(request.get("headers") or {})
+            headers.update(flow.headers())
+            request["headers"] = headers
+            evidence["request"]["headers"] = dict(headers)
+        except Exception as exc:  # the flow probe is optional information
+            evidence["flow_error"] = str(exc)
+            flow = None
     probe: TraceProbe | None = None
     if trace_targets and case_id:
         probe = TraceProbe(case_id=case_id, targets=list(trace_targets))
@@ -610,6 +623,29 @@ async def send_request(
                 evidence["feedback"] = str((run or {}).get("warning") or "")
         return evidence
     finally:
+        if flow is not None:
+            try:
+                snapshot = flow.read()
+                hits = parse_hits(snapshot.text)
+                evidence["flow"] = {
+                    "probe_id": snapshot.probe_id,
+                    "summary": snapshot.summary,
+                    "hits": len(hits),
+                    "trail": render_trail(hits),
+                }
+                if notes is not None:
+                    trails = notes.setdefault("flow_trails", [])
+                    if isinstance(trails, list):
+                        trails.append(
+                            {
+                                "tag": tag,
+                                "url": final_url,
+                                "trail": evidence["flow"]["trail"],
+                            }
+                        )
+            except Exception as exc:  # the probe may not be loaded at all
+                evidence["flow_error"] = str(exc)
+            flow.disarm()
         if armed:
             with contextlib.suppress(ToolCallError, ToolError):
                 await kernel.call("probe_disarm", {"case_id": case_id, "probe_id": probe_id})

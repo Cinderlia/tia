@@ -117,6 +117,41 @@ def summarize_hits(hits: list[Hit]) -> dict[str, Any]:
     return {"total": len(hits), "by_kind": by_kind, "locations": len(files)}
 
 
+def _where(hit: Hit) -> str:
+    for frame in hit.frames:
+        if frame.file:
+            return f"{frame.file}:{frame.line}"
+    return ""
+
+
+def render_trail(
+    hits: list[Hit], *, max_hops: int = 40, max_value: int = 200
+) -> str:
+    """One compact line per hop: the function, where it ran, and its value.
+
+    Consecutive hops with the same value are marked as unchanged; a changed
+    value is shown as ``old -> new`` so a filter or a rewrite is visible.
+    """
+    lines: list[str] = []
+    previous: str | None = None
+    for hit in hits:
+        where = _where(hit)
+        shown = hit.value if len(hit.value) <= max_value else hit.value[:max_value] + "…"
+        label = hit.func if hit.kind != "echo" else "echo"
+        if hit.kind == "return":
+            label = f"{hit.func} (return)"
+        if previous is not None and hit.value == previous:
+            lines.append(f"{label} @ {where} = unchanged")
+        else:
+            arrow = "" if previous is None else "-> "
+            lines.append(f"{label} @ {where} = {arrow}{shown!r}")
+        previous = hit.value
+        if len(lines) >= max_hops:
+            lines.append(f"... {len(hits) - len(lines)} more hops")
+            break
+    return chr(10).join(lines)
+
+
 def roll_probe_id() -> str:
     return "".join(
         random.choices(string.ascii_lowercase + string.digits, k=PROBE_ID_LEN)
