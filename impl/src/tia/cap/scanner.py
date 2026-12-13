@@ -228,6 +228,8 @@ def katana_crawl(
         "depth": level,
     }
     (workdir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    if not keep_raw:
+        crawl_path.unlink(missing_ok=True)
     return summary
 
 
