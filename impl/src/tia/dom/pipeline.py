@@ -1324,7 +1324,8 @@ async def walk_injection_queue(
                 constraint_plan=constraint_plan,
                 read_notes=read_notes,
             )
-        except ToolCallError:
+        except Exception as exc:  # noqa: BLE001 - one bad case must not stop the queue
+            print(f"[inject] {item['item_id']} raised: {exc!r}", flush=True)
             store.archive_injection_item(str(item["item_id"]), "ERROR")
             continue
         if outcome is not None:

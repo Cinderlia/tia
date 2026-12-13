@@ -2061,6 +2061,9 @@ async def _stage_i6_accept(
     attempt_tag = _payload_tag(notes)
     if attempt_tag:
         tag = attempt_tag
+    # The read-page request the trigger proved, when the caller knows it.  The
+    # runtime evidence below records the method even when no read page ran.
+    entry_method = str((verify_entry or {}).get("method") or "GET").upper()
 
     def stage(name: str, ok: bool, note: str) -> None:
         stages.append(StageRecord(stage=name, ok=ok, note=note))
