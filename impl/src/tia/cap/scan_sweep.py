@@ -364,6 +364,8 @@ def sweep(
                             "first_source": window.first_source,
                             "last_sink": window.last_sink,
                             "kept": window.kept,
+                            "kept_raw": window.kept_raw,
+                            "internal_dropped": window.internal_dropped,
                             "total": window.total,
                             "nodes": window.nodes,
                         },

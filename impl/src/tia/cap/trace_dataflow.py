@@ -170,10 +170,45 @@ class Window:
     nodes: list[str]
     kept: int
     total: int
+    kept_raw: int = 0
+    internal_dropped: int = 0
 
 
 def _sink_key(hit: Hit) -> str:
     return f"{hit.file}:{hit.line}"
+
+
+def _is_sink_hit(hit: Hit) -> bool:
+    return hit.op in ("ZEND_ECHO", "ZEND_PRINT") or hit.func in OUTPUT_FUNCS
+
+
+def collapse(hits: list[Hit]) -> tuple[list[Hit], int]:
+    """Collapse intra-function steps, keeping only function boundaries.
+
+    A run of consecutive hits in the same function is represented by its
+    first and last step; the internal steps (a byte loop, a regex chain, a
+    parser loop) neither change the source nor the destination of the value,
+    so the caller/callee edges stay intact without them.
+    """
+
+    if not hits:
+        return [], 0
+    runs: list[tuple[str, list[Hit]]] = []
+    for hit in hits:
+        if runs and runs[-1][0] == hit.func:
+            runs[-1][1].append(hit)
+        else:
+            runs.append((hit.func, [hit]))
+    kept: list[Hit] = []
+    for func, group in runs:
+        if func == "" or len(group) == 1:
+            kept.extend(group)
+            continue
+        kept.append(group[0])
+        kept.extend(hit for hit in group[1:-1] if _is_sink_hit(hit))
+        kept.append(group[-1])
+    kept.sort(key=lambda hit: hit.seq)
+    return kept, len(hits) - len(kept)
 
 
 def trim(text: str, tag: str, extra_sinks: Iterable[str] = ()) -> Window:
@@ -222,7 +257,8 @@ def trim(text: str, tag: str, extra_sinks: Iterable[str] = ()) -> Window:
     end = max(sink_seqs, default=entries[-1][0])
     if end < start:
         end = entries[-1][0]
-    kept_hits = [hit for hit in hits if start <= hit.seq <= end]
+    raw_hits = [hit for hit in hits if start <= hit.seq <= end]
+    kept_hits, internal_dropped = collapse(raw_hits)
     first_source = ""
     if inputs:
         first = min(inputs, key=lambda item: item.seq)
@@ -244,4 +280,6 @@ def trim(text: str, tag: str, extra_sinks: Iterable[str] = ()) -> Window:
         nodes=nodes(kept_hits),
         kept=len(nodes(kept_hits)),
         total=total,
+        kept_raw=len(nodes(raw_hits)),
+        internal_dropped=internal_dropped,
     )
