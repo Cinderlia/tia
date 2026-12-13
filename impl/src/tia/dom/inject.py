@@ -64,6 +64,7 @@ from tia.cap.runtime_view import (
     render_diff as render_runtime_diff,
 )
 from tia.cap.runtime_view import snapshot as runtime_snapshot
+from tia.cap.scanner_hint import evidence_of, template_from_evidence
 from tia.cap.schema import fetch_brief, render_brief
 from tia.cap.send import (
     RequestTemplate,
@@ -1705,75 +1706,95 @@ async def _stage_i2_entry(
             "the request is made directly>, why: <source evidence>}."
         )
     )
-    await run_investigation(
-        model,
-        _investigate_call,
-        agent="inject",
-        stage="I2 locate write page",
-        task=(
-            (
-                "Name the request that performs this action through the page: "
-                + constraint_task
-                + ". The write point it must reach is "
-                + f"{sink_file}:{sink_line}: name the page whose submission runs "
-                "exactly that statement, not another handler that writes a similar "
-                "table. Put every value the request needs in query or params: "
-                "query holds the parameters the URL carries (routing, action "
-                "names), params holds the values the form posts. Never mix the two "
-                "objects."
-            )
-            if constraint_task
-            else (
-                "Find the page a real user fills in and submits so this sink "
-                "stores data, and name it with the HTTP method and the parameters "
-                "needed to open that page. The write point this slice reaches is "
-                f"{sink_file}:{sink_line}: locate the page whose submission runs "
-                "exactly that statement, not another handler that writes a similar "
-                "table. Put values the URL carries (routing, action names) in "
-                "query, and values the form posts in params. Never mix the two "
-                "objects. " + payload_rule + " If the page has no form, still name the request a "
-                "browser would make when it is submitted. " + example_shape + " When the "
-                "page address comes from a registration or routing call in the source, "
-                "read that call and use the address it implies; source evidence takes "
-                "priority. When the source gives no direct address, you may derive it "
-                "from an option name, a feature name or a title, and say in why which "
-                "of those you used. Applications "
-                "differ: one may open an admin page through a fixed script plus a page "
-                "parameter (for example WordPress opens a page registered with "
-                "add_management_page at tools.php?page=<menu slug>), another through its "
-                "own router. Treat that as an example only; the registration or routing "
-                "call in this application's source decides. The url you name must "
-            "be the request that executes the write (a form's action attribute), not the "
-            "page that renders the form; name that page as form_page. A normal submit may "
-                "guess; a give_up must rest on proof. "
-                "Reachability is decided at execution time: the harness sends the request "
-                "and arms the write point, so do not give up merely because the path "
-                "looks hard to reach in the source."
-            )
-        ),
-        context=chr(10).join(context_parts),
-        tools=[
-            "source_read",
-            "source_grep",
-            "includer_trace",
-            "endpoint_search",
-            "form_parse",
-            "flow_lookup",
-        ],
-        submit_schema=(
-            '{"method": "GET|POST", "url": "<absolute page url>", '
-            '"query": {"<GET parameter>": "<value>"}, '
-            '"params": {"<POST parameter>": "<value>"}, '
-            '"account": "<label or empty>", '
-            '"form_page": "<absolute page that renders the form, or empty>", '
-            '"pre_image": {"table": "<table the request updates>", '
-            '"where": {"<column>": "<value that identifies the row>"}}, '
-            '"why": "<what in the source proves it>"}'
-        ),
-        validate=_accept_write_page,
-        notes=notes,
-        prior=prior if prior is not None else prior_facts(notes),
-    )
+    hinted: dict[str, Any] | None = None
+    if feedback and notes.get("i2_scanner_hint"):
+        # the proved request failed once: the model gets the next attempt
+        notes["i2_hint_failed"] = True
+    if not notes.get("i2_hint_failed") and not constraint_task and carries_payload:
+        evidence = evidence_of(raw_slice)
+        if evidence is not None:
+            hinted = template_from_evidence(evidence, placeholder=PAYLOAD)
+    if hinted is not None:
+        ok_hint, why_hint = _accept_write_page(hinted)
+        if ok_hint and templates:
+            notes["i2_scanner_hint"] = {
+                "url": str(hinted.get("url") or ""),
+                "method": str(hinted.get("method") or ""),
+            }
+            stage("I2", True, "scanner write request " + str(hinted.get("method")) + " " + str(hinted.get("url")))
+        else:
+            notes["i2_hint_error"] = why_hint or "scanner request rejected"
+            hinted = None
+    if hinted is None:
+        await run_investigation(
+            model,
+            _investigate_call,
+            agent="inject",
+            stage="I2 locate write page",
+            task=(
+                (
+                    "Name the request that performs this action through the page: "
+                    + constraint_task
+                    + ". The write point it must reach is "
+                    + f"{sink_file}:{sink_line}: name the page whose submission runs "
+                    "exactly that statement, not another handler that writes a similar "
+                    "table. Put every value the request needs in query or params: "
+                    "query holds the parameters the URL carries (routing, action "
+                    "names), params holds the values the form posts. Never mix the two "
+                    "objects."
+                )
+                if constraint_task
+                else (
+                    "Find the page a real user fills in and submits so this sink "
+                    "stores data, and name it with the HTTP method and the parameters "
+                    "needed to open that page. The write point this slice reaches is "
+                    f"{sink_file}:{sink_line}: locate the page whose submission runs "
+                    "exactly that statement, not another handler that writes a similar "
+                    "table. Put values the URL carries (routing, action names) in "
+                    "query, and values the form posts in params. Never mix the two "
+                    "objects. " + payload_rule + " If the page has no form, still name the request a "
+                    "browser would make when it is submitted. " + example_shape + " When the "
+                    "page address comes from a registration or routing call in the source, "
+                    "read that call and use the address it implies; source evidence takes "
+                    "priority. When the source gives no direct address, you may derive it "
+                    "from an option name, a feature name or a title, and say in why which "
+                    "of those you used. Applications "
+                    "differ: one may open an admin page through a fixed script plus a page "
+                    "parameter (for example WordPress opens a page registered with "
+                    "add_management_page at tools.php?page=<menu slug>), another through its "
+                    "own router. Treat that as an example only; the registration or routing "
+                    "call in this application's source decides. The url you name must "
+                "be the request that executes the write (a form's action attribute), not the "
+                "page that renders the form; name that page as form_page. A normal submit may "
+                    "guess; a give_up must rest on proof. "
+                    "Reachability is decided at execution time: the harness sends the request "
+                    "and arms the write point, so do not give up merely because the path "
+                    "looks hard to reach in the source."
+                )
+            ),
+            context=chr(10).join(context_parts),
+            tools=[
+                "source_read",
+                "source_grep",
+                "includer_trace",
+                "endpoint_search",
+                "form_parse",
+                "flow_lookup",
+            ],
+            submit_schema=(
+                '{"method": "GET|POST", "url": "<absolute page url>", '
+                '"query": {"<GET parameter>": "<value>"}, '
+                '"params": {"<POST parameter>": "<value>"}, '
+                '"account": "<label or empty>", '
+                '"form_page": "<absolute page that renders the form, or empty>", '
+                '"pre_image": {"table": "<table the request updates>", '
+                '"where": {"<column>": "<value that identifies the row>"}}, '
+                '"why": "<what in the source proves it>"}'
+            ),
+            validate=_accept_write_page,
+            notes=notes,
+            prior=prior if prior is not None else prior_facts(notes),
+        )
     if not templates:
         stage("I2", False, "no write page was located")
         return [], [], {}, base_url, "PATH_UNREACHABLE"

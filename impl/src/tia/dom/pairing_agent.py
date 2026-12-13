@@ -140,6 +140,15 @@ def _has_sink(raw: dict[str, Any]) -> bool:
 
 
 
+def _is_scanner_proven(raw: dict[str, Any]) -> bool:
+    """The scanner proved this slice's hop: it carries the fact and the request."""
+
+    evidence = raw.get("evidence")
+    return str(raw.get("provenance") or "") == "scanner" and isinstance(evidence, dict) and bool(
+        evidence.get("request")
+    )
+
+
 def _sink_targets(entry: SliceEntry) -> list[tuple[str, str]]:
     """Columns a proven read slice renders, i.e. the targets a copy path must reach."""
     targets: list[tuple[str, str]] = []
@@ -1200,6 +1209,11 @@ async def build_llm_queue(
             excluded += 1
             continue
         score = int(value.get("score") or 0)
+        if _is_scanner_proven(rows_by_id.get(slice_id, {})):
+            # A slice the scanner already proved (its evidence carries the exact
+            # request and tag position) starts at 85: the model still ranks it,
+            # but cannot throw away the hop the facts confirmed.
+            score = max(score, 85)
         if score < cfg.min_keep_score:
             excluded += 1
             continue

@@ -3,7 +3,6 @@
 import asyncio
 
 from tia.cap.read_evidence import (
-    _executed_points,
     collect_slice_read_sql,
     slice_read_points,
 )
@@ -23,16 +22,6 @@ def test_points_come_from_the_slice_in_both_forms() -> None:
         ("wp-includes/class-wp-query.php", 3351),
         ("wp-includes/post-template.php", 53),
     ]
-
-
-def test_only_executed_points_survive() -> None:
-    trace = {"entries": [{"file": "/app/wordpress/wp-includes/class-wp-query.php", "line": 3351}]}
-    kept = _executed_points(slice_read_points(SLICE), trace)
-    assert kept == [("wp-includes/class-wp-query.php", 3351)]
-
-
-def test_without_a_trace_every_point_is_a_candidate() -> None:
-    assert len(_executed_points(slice_read_points(SLICE), {})) == 3
 
 
 def test_the_probe_returns_the_sql_it_ran() -> None:

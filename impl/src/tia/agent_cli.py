@@ -98,6 +98,11 @@ def _parser() -> argparse.ArgumentParser:
     main_cmd.add_argument("--cap", type=int, default=10, help="Injection queue cap (time control)")
     main_cmd.add_argument("--trigger-only", action="store_true", help="Run trigger only, no inject")
     main_cmd.add_argument("--write-slices", default=None, help="Write-side slices for the pairing queue")
+    main_cmd.add_argument(
+        "--scanner-facts",
+        default=None,
+        help="Scanner facts.jsonl; slices it proved carry their evidence (dual source)",
+    )
     main_cmd.add_argument("--json", action="store_true")
 
     pairing = sub.add_parser("pairing", help="Match read/write slices and rank the injection queue")
@@ -326,7 +331,7 @@ def _load_slices(path: str, family: str | None = None) -> list[dict[str, Any]]:
                 from tia.inf.navi import load_navi
 
                 grouped = load_navi(target)
-                return grouped["direct"] + grouped["second"]
+                return _with_scanner(grouped["direct"] + grouped["second"])
             from tia.inf.navi import family_slices, present_chains
 
             found = family_slices(target, family)
@@ -338,16 +343,30 @@ def _load_slices(path: str, family: str | None = None) -> list[dict[str, Any]]:
                 f"warning: no {family} slices in {target} (chains present: {chains})",
                 file=sys.stderr,
             )
-        return found
+        return _with_scanner(found)
     raw = json.loads(target.read_text(encoding="utf-8"))
     if isinstance(raw, list):
-        return [dict(item) for item in raw]
+        return _with_scanner([dict(item) for item in raw])
     if isinstance(raw, dict):
         for key in ("sinks", "slices"):
             if isinstance(raw.get(key), list):
-                return [dict(item) for item in raw[key]]
-        return [dict(raw)]
+                return _with_scanner([dict(item) for item in raw[key]])
+        return _with_scanner([dict(raw)])
     raise SystemExit("Slice file must be an object or array")
+
+
+_SCANNER_FACTS = ""
+
+
+def _with_scanner(slices: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Attach the scanner proof when the run was configured with its facts."""
+
+    if not _SCANNER_FACTS or not slices:
+        return slices
+    from tia.cap.slice_source import attach_evidence
+
+    attach_evidence(slices, _SCANNER_FACTS)
+    return slices
 
 
 def _load_write_slices(path: str) -> list[dict[str, Any]]:
@@ -956,6 +975,9 @@ def main(argv: list[str] | None = None) -> int:
         os.environ["TIA_LLM_PROFILE"] = args.llm_profile
     if getattr(args, "tool_log", None):
         os.environ["TIA_TOOL_LOG"] = args.tool_log
+    if getattr(args, "scanner_facts", None):
+        global _SCANNER_FACTS
+        _SCANNER_FACTS = str(args.scanner_facts)
     if args.version:
         print(f"tia-agent {__version__}")
         return 0

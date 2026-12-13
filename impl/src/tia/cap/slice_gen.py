@@ -285,10 +285,24 @@ def combine(slice_root: Path, facts_path: Path, out: Path, *, min_similarity: fl
 
     out.mkdir(parents=True, exist_ok=True)
     rows = merge_dir(slice_root, facts_path, out / "merged-raw.json", min_similarity=min_similarity)
+    facts = _load_facts(facts_path)
     collected: dict[str, list[dict[str, Any]]] = {chain: [] for chain in CHAINS}
+    dropped: list[dict[str, Any]] = []
     for row in rows:
         chain = CHAIN_ALIASES.get(str(row.get("chain") or ""), str(row.get("chain") or ""))
         if chain not in collected:
+            continue
+        if not row.get("matched") and not _row_sink_hit(row, facts):
+            # A slice the scanner never proved (no tag echo, no statement hit at
+            # its sink) is not generated at all: its evidence is the only thing
+            # that makes the quick path safe.
+            dropped.append(
+                {
+                    "chain": chain,
+                    "sink": str(row.get("sink") or ""),
+                    "reason": "no tag echo and no statement at the sink in the scanner facts",
+                }
+            )
             continue
         item = _make_slice(chain, _row_to_raw(row))
         if item is None:
@@ -298,8 +312,42 @@ def combine(slice_root: Path, facts_path: Path, out: Path, *, min_similarity: fl
         item["fact_tag"] = str(row.get("fact_tag") or "")
         collected[chain].append(item)
     counts = _write(collected, out)
+    if dropped:
+        (out / "dropped_slices.json").write_text(
+            json.dumps(dropped, indent=1, ensure_ascii=False), encoding="utf-8"
+        )
     counts["_matched"] = sum(1 for items in collected.values() for item in items if item.get("matched"))
+    counts["_dropped"] = len(dropped)
     return counts
+
+
+def _load_facts(path: Path) -> list[dict[str, Any]]:
+    facts: list[dict[str, Any]] = []
+    with path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                fact = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(fact, dict):
+                facts.append(fact)
+    return facts
+
+
+def _row_sink_hit(row: dict[str, Any], facts: list[dict[str, Any]]) -> bool:
+    from tia.cap.slice_source import fact_hits_sink
+
+    sink = str(row.get("sinkFile") or "")
+    line = int(row.get("sinkLine") or 0)
+    if not sink or not line:
+        match = re.match(r"^(.*):(\d+)", str(row.get("sink") or ""))
+        if not match:
+            return False
+        sink, line = match.group(1), int(match.group(2))
+    return any(fact_hits_sink(fact, sink, line) for fact in facts)
 
 
 def generate(root: Path, out: Path) -> dict[str, int]:

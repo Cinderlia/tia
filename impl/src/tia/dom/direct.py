@@ -22,6 +22,7 @@ from tia.ad.llm import LlmClient
 from tia.cap.endpoint_map import candidate_lines, load_map
 from tia.cap.investigate import prior_facts, run_investigation
 from tia.cap.probe import cleanup_case_probes
+from tia.cap.scanner_hint import evidence_of, template_from_evidence
 from tia.cap.send import RequestTemplate, TemplateError, parse_template, send_request
 from tia.cap.slice_view import slice_view
 from tia.cap.trace import trace_targets as build_trace_targets
@@ -358,6 +359,24 @@ async def _stage_d2_entry(
     feedback: str = "",
 ) -> RequestTemplate | None:
     """D2: the model names the request; local code only checks it can be sent."""
+    if feedback and notes.get("d2_scanner_hint"):
+        # The proved request was already tried and failed: use the model now.
+        notes["d2_hint_failed"] = True
+    if not notes.get("d2_hint_failed"):
+        evidence = evidence_of(slice_doc)
+        if evidence is not None:
+            hinted = template_from_evidence(evidence)
+            if hinted is not None:
+                try:
+                    parsed = parse_template(hinted, base_url=base_url, require_placeholder=True)
+                except TemplateError as exc:
+                    notes["d2_hint_error"] = str(exc)
+                else:
+                    notes["d2_scanner_hint"] = {"url": parsed.url, "method": parsed.method}
+                    stages.append(
+                        StageRecord("D2", True, f"scanner request {parsed.method} {parsed.url}")
+                    )
+                    return parsed
     model = LlmClient.from_env()
     if model is None:
         notes["d2_verdict"] = "ENV_ERROR"

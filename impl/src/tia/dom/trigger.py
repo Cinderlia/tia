@@ -674,6 +674,42 @@ async def _stage_p0_open(state: _TriggerState) -> TriggerResult | None:
     return None
 
 
+def _evidence_location(state: _TriggerState) -> Any:
+    """The request the scanner already proved for this sink, or None.
+
+    Only the naming/creation of the read request is skipped: the page is still
+    fetched here, the read point is still probed, and a failure falls back to
+    the normal P1 model loop.
+    """
+
+    evidence = state.slice_doc.get("evidence")
+    if not isinstance(evidence, dict):
+        return None
+    request = evidence.get("request") or {}
+    url = str(request.get("url") or "").strip()
+    if not url:
+        return None
+    place = evidence.get("placement") or {}
+    tag_param = str(place.get("param") or "")
+    values = request.get("values") or {}
+    params: dict[str, str] = {}
+    for name, value in values.items():
+        text = str(value)
+        if tag_param and name == tag_param and text == str(place.get("payload_tag") or text):
+            # the proved value is the tag itself: the payload slot is filled
+            # again by the inject stage, not by this read request
+            continue
+        params[str(name)] = text
+    reply = {
+        "url": url,
+        "method": str(request.get("method") or "GET"),
+        "params": params,
+        "account": str(request.get("account") or ""),
+        "why": "scanner-proved request",
+    }
+    return accept_location(reply, base_url=state.base_url, accounts=public_catalog(get_runtime().settings.accounts_path))
+
+
 async def _stage_p1_read_page(state: _TriggerState) -> TriggerResult | None:
     """P1 Locate read points and entry: source window, then the model names the page."""
     kernel = state.kernel
@@ -756,47 +792,58 @@ async def _stage_p1_read_page(state: _TriggerState) -> TriggerResult | None:
         )
     feedback = ""
     proven: dict[str, Any] = {}
+    hint = _evidence_location(state)
+    if hint is not None:
+        state.notes["p1_scanner_hint"] = {"url": hint.url, "method": hint.method}
     for _attempt in range(3):
         state.read_location = None
         state.notes.pop("p1_give_up", None)
-        accepted = await run_investigation(
-            LlmClient.from_env(),
-            _investigate_call,
-            agent="trigger",
-            stage="P1 locate read page",
-            task=(
-                "Find the page a real user opens so the row this sink renders becomes "
-                "visible, and name that page with the HTTP method and the parameters "
-                "needed to reach it. The parameters navigate the page: they are never "
-                "the payload, and never a probe value. If you are unsure, look at the "
-                "source window and the entry file before answering. A normal answer may "
-                'be a guess; if the evidence already proves that no reachable page renders '
-                'this sink, submit {"give_up": true, "why": "<the evidence>"} instead. '
-                "Examples: the sink is only reached from a CLI script, or the page requires "
-                "a role no account has. These are examples, not the only reasons. "
-                "Reachability is decided at execution time: the harness opens the page and "
-                "arms the probe, so do not give up merely because the sink looks hard to "
-                "reach in the source."
-            ),
-            context=chr(10).join(context_parts + ([feedback] if feedback else [])),
-            tools=[
-                "source_read",
-                "source_grep",
-                "includer_trace",
-                "endpoint_search",
-                "form_parse",
-                "flow_lookup",
-                "trace_run",
-            ],
-            submit_schema=(
-                '{"url": "<absolute page url>", "method": "GET|POST", '
-                '"params": {"<name>": "<value>"}, "account": "<label or empty>", '
-                '"confidence": 0-100, "why": "<what in the source proves it>"}'
-            ),
-            validate=_accept_page,
-            notes=state.notes,
-            prior=prior_facts(state.notes),
-        )
+        accepted: dict[str, Any] | None = None
+        use_hint = _attempt == 0 and hint is not None
+        if use_hint:
+            # The scanner proved this request: skip the naming step entirely and
+            # spend the first attempt opening exactly that page.
+            state.read_location = hint
+            state.notes["p1_scanner_hint"] = {"url": hint.url, "method": hint.method}
+        else:
+            accepted = await run_investigation(
+                LlmClient.from_env(),
+                _investigate_call,
+                agent="trigger",
+                stage="P1 locate read page",
+                task=(
+                    "Find the page a real user opens so the row this sink renders becomes "
+                    "visible, and name that page with the HTTP method and the parameters "
+                    "needed to reach it. The parameters navigate the page: they are never "
+                    "the payload, and never a probe value. If you are unsure, look at the "
+                    "source window and the entry file before answering. A normal answer may "
+                    'be a guess; if the evidence already proves that no reachable page renders '
+                    'this sink, submit {"give_up": true, "why": "<the evidence>"} instead. '
+                    "Examples: the sink is only reached from a CLI script, or the page requires "
+                    "a role no account has. These are examples, not the only reasons. "
+                    "Reachability is decided at execution time: the harness opens the page and "
+                    "arms the probe, so do not give up merely because the sink looks hard to "
+                    "reach in the source."
+                ),
+                context=chr(10).join(context_parts + ([feedback] if feedback else [])),
+                tools=[
+                    "source_read",
+                    "source_grep",
+                    "includer_trace",
+                    "endpoint_search",
+                    "form_parse",
+                    "flow_lookup",
+                    "trace_run",
+                ],
+                submit_schema=(
+                    '{"url": "<absolute page url>", "method": "GET|POST", '
+                    '"params": {"<name>": "<value>"}, "account": "<label or empty>", '
+                    '"confidence": 0-100, "why": "<what in the source proves it>"}'
+                ),
+                validate=_accept_page,
+                notes=state.notes,
+                prior=prior_facts(state.notes),
+            )
         if state.notes.get("p1_give_up"):
             return await _abandon(state, "P1")
         location = state.read_location
