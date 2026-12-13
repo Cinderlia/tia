@@ -35,3 +35,12 @@ targets:
     source: /app/xvwa
     path_prefix: /xvwa/
     depth: 3
+
+  - name: wordpress
+    base_url: http://172.28.8.69:8008/wordpress/
+    source: /app/wordpress
+    path_prefix: /wordpress/
+    accounts: artifacts/accounts/wordpress.yaml
+    account: wp-admin
+    depth: 2
+    exclude: 'admin-ajax\.php|xmlrpc\.php|wp-json|feed|trackback' 

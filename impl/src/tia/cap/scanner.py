@@ -66,6 +66,7 @@ class Target:
     path_prefix: str = "/"
     accounts: str = ""
     account: str = ""
+    exclude: str = ""
     depth: int = 3
 
 
@@ -151,13 +152,26 @@ def _account(target: Target) -> Any | None:
     raise RuntimeError(f"account {target.account!r} not in {target.accounts}")
 
 
-def katana_crawl(target: Target, *, depth: int | None = None, binary: str = "katana") -> dict[str, Any]:
-    """Crawl the noir seeds, re-logging in every chunk, and write the manifest."""
+def katana_crawl(
+    target: Target,
+    *,
+    depth: int | None = None,
+    binary: str = "katana",
+    keep_raw: bool = False,
+    from_noir: bool = True,
+) -> dict[str, Any]:
+    """Crawl the target, re-logging in every chunk, and write the manifest.
+
+    With ``from_noir=False`` the crawl starts from the base URL alone and lets
+    katana follow the site's own links."""
     workdir = target_dir(target.name)
-    noir_path = workdir / "noir.json"
-    if not noir_path.exists():
-        noir_scan(target)
-    seeds = noir_endpoints(noir_path, target)
+    if from_noir:
+        noir_path = workdir / "noir.json"
+        if not noir_path.exists():
+            noir_scan(target)
+        seeds = noir_endpoints(noir_path, target)
+    else:
+        seeds = [target.base_url]
     (workdir / "seeds.txt").write_text("\n".join(seeds), encoding="utf-8")
 
     account = _account(target)
@@ -179,7 +193,7 @@ def katana_crawl(target: Target, *, depth: int | None = None, binary: str = "kat
             "-c",
             "5",
             "-ct",
-            "90s",
+            "45s",
             "-timeout",
             "10",
             "-fr",
@@ -223,6 +237,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--target", default="", help="target name; empty means every target")
     parser.add_argument("--targets", type=Path, help="targets yaml (default impl/config/targets.yaml)")
     parser.add_argument("--depth", type=int, help="crawl depth (default from the target)")
+    parser.add_argument("--keep-raw", action="store_true", help="keep katana's raw jsonl records")
+    parser.add_argument("--no-seeds", action="store_true", help="ignore noir seeds, start from the base URL")
     args = parser.parse_args(argv)
 
     targets = load_targets(args.targets)
@@ -232,7 +248,16 @@ def main(argv: list[str] | None = None) -> int:
     for target in selected:
         if args.action in {"noir", "all"}:
             noir_scan(target)
-        summary = katana_crawl(target, depth=args.depth) if args.action != "noir" else None
+        summary = (
+            katana_crawl(
+                target,
+                depth=args.depth,
+                keep_raw=args.keep_raw,
+                from_noir=not args.no_seeds,
+            )
+            if args.action != "noir"
+            else None
+        )
         if summary:
             print(json.dumps(summary))
     return 0
