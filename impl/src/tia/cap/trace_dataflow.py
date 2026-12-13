@@ -208,7 +208,42 @@ def collapse(hits: list[Hit]) -> tuple[list[Hit], int]:
         kept.extend(hit for hit in group[1:-1] if _is_sink_hit(hit))
         kept.append(group[-1])
     kept.sort(key=lambda hit: hit.seq)
+    kept = _collapse_cycles(kept)
     return kept, len(hits) - len(kept)
+
+
+def _collapse_cycles(hits: list[Hit], max_period: int = 6) -> list[Hit]:
+    """Keep one iteration of each repeated same-function call cycle.
+
+    A loop over rows/tokens/attributes runs the same call sequence again and
+    again; the value still passes through those edges, but the repetition is
+    not new dataflow.  Sink hits inside a repeated block are never dropped.
+    """
+
+    out = list(hits)
+    changed = True
+    while changed:
+        changed = False
+        index = 0
+        while index < len(out):
+            advanced = False
+            for period in range(1, max_period + 1):
+                if index + 2 * period > len(out):
+                    break
+                first = [hit.func for hit in out[index : index + period]]
+                second = [hit.func for hit in out[index + period : index + 2 * period]]
+                if not first or first[0] == "" or first != second:
+                    continue
+                duplicate = out[index + period : index + 2 * period]
+                if any(_is_sink_hit(hit) for hit in duplicate):
+                    continue
+                del out[index + period : index + 2 * period]
+                changed = True
+                advanced = True
+                break
+            if not advanced:
+                index += 1
+    return out
 
 
 def trim(text: str, tag: str, extra_sinks: Iterable[str] = ()) -> Window:
