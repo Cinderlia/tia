@@ -16,6 +16,7 @@ from typing import Any
 
 import httpx
 
+from tia.ad.llm import llm_stage
 from tia.cap.llm_errors import classify_rejection, record_rejection
 from tia.cap.sqlparse import WriteStatement, parse_write
 from tia.schemas.envelope import ErrorCode, ToolError
@@ -351,10 +352,12 @@ async def plan_write_sql(
             error=feedback,
             pk=pk,
         )
-        reply = await model.complete_json(WRITE_PROMPT, prompt)
+        with llm_stage("P4a"):
+            reply = await model.complete_json(WRITE_PROMPT, prompt)
         detail = ""
         if not (isinstance(reply, dict) and reply.get("sql")):
-            reply, detail = await _raw_json(model, WRITE_PROMPT, prompt)
+            with llm_stage("P4a"):
+                reply, detail = await _raw_json(model, WRITE_PROMPT, prompt)
         template = str(reply.get("sql") or "").strip() if isinstance(reply, dict) else ""
         if not template:
             reason = str(reply.get("reason") or "") if isinstance(reply, dict) else ""

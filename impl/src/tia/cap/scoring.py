@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from tia.ad.llm import llm_stage
 from tia.inf.pair_cache import fingerprint
 
 RUBRIC_VERSION = "slice-score-v5"
@@ -240,7 +241,8 @@ async def score_records(
                 "candidates": [record["prompt"] for record in chunk],
             }
             try:
-                data = await model.complete_json(RUBRIC + "\n" + chosen, json.dumps(payload, ensure_ascii=False))
+                with llm_stage("scoring"):
+                    data = await model.complete_json(RUBRIC + "\n" + chosen, json.dumps(payload, ensure_ascii=False))
             except Exception:  # noqa: BLE001 - the prior is best effort
                 data = {}
             raw_scores = data.get("scores") if isinstance(data, dict) else None
@@ -472,9 +474,10 @@ async def judge_records(
             "candidates": [record["prompt"] for record in chunk],
         }
         try:
-            data = await model.complete_json(
-                prompt, json.dumps(payload, ensure_ascii=False)
-            )
+            with llm_stage("pairing"):
+                data = await model.complete_json(
+                    prompt, json.dumps(payload, ensure_ascii=False)
+                )
         except Exception:  # noqa: BLE001 - a silent model keeps the caller's default
             data = {}
         raw_items = data.get("candidates") if isinstance(data, dict) else None

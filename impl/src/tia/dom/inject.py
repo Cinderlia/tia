@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
 
-from tia.ad.llm import LlmClient
+from tia.ad.llm import LlmClient, llm_stage
 from tia.cap.cleanup import (
     cleanup_new_rows,
     cleanup_tagged_rows,
@@ -2347,6 +2347,7 @@ async def _stage_i6_accept(
                         ),
                         fallback_fields=queue[0] if queue else {},
                         fallback_method=entry_method,
+                        stage="I6",
                     )
                     if again is not None and again.source == "rejected":
                         notes["read_request_plan_rejection"] = again.rejection
@@ -2422,6 +2423,7 @@ async def _stage_i6_accept(
                     hint="the row was written but this request did not show it",
                     fallback_fields=values,
                     fallback_method=entry_method,
+                    stage="I6",
                 )
                 if again is not None and again.source == "rejected":
                     notes["read_request_plan_rejection"] = again.rejection
@@ -3378,7 +3380,8 @@ async def _plan_form_page(
         + (f"\n{feedback}" if feedback else "")
     )
     try:
-        reply = await model.complete_json(prompt, text[-6000:])
+        with llm_stage("I2"):
+            reply = await model.complete_json(prompt, text[-6000:])
     except Exception:  # noqa: BLE001 - a missing page must not kill the attempt
         return ""
     page = str(reply.get("form_page") or "").strip()
@@ -3439,7 +3442,8 @@ async def _replan_with_form(
         '"why": "<one sentence>", "form_page": "<page that rendered this form>"}'
     )
     try:
-        reply = await model.complete_json(prompt, text[-6000:])
+        with llm_stage("I2"):
+            reply = await model.complete_json(prompt, text[-6000:])
     except Exception:  # noqa: BLE001 - a bad rebuild must not kill the attempt
         return {}
     return reply if isinstance(reply, dict) else {}

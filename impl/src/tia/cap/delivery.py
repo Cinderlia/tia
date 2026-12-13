@@ -193,6 +193,7 @@ async def deliver(
             trace=trace_view,
             trace_diff=trace_diff,
             schema=schema,
+            stage="D2",
         )
         if plan is None or plan.source == "rejected":
             rejection = "" if plan is None else plan.rejection

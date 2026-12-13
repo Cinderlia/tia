@@ -12,7 +12,7 @@ import json
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
-from tia.ad.llm import LlmClient
+from tia.ad.llm import LlmClient, llm_stage
 from tia.orch.kernel import ToolCallError
 
 MAX_STEPS = 6
@@ -323,7 +323,8 @@ async def run_investigation(
             submit_schema=submit_schema,
             prior=prior,
         )
-        reply = _normalize_reply(await model.complete_json(SYSTEM, prompt), usable_tools)
+        with llm_stage(stage):
+            reply = _normalize_reply(await model.complete_json(SYSTEM, prompt), usable_tools)
         if not reply:
             history.append(
                 {

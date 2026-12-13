@@ -183,8 +183,11 @@ async def locate_page(
         "page_hint": page_hint[:3000],
         "feedback": feedback[:2000],
     }
+    from tia.ad.llm import llm_stage
+
     try:
-        reply = await model.complete_json(LOCATE_PROMPT, json.dumps(context, ensure_ascii=False))
+        with llm_stage("P1"):
+            reply = await model.complete_json(LOCATE_PROMPT, json.dumps(context, ensure_ascii=False))
     except Exception:  # noqa: BLE001 - a failed model call is not a verdict
         return None
     return accept_location(reply, base_url=base_url, accounts=accounts)

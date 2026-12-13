@@ -16,6 +16,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 from urllib.parse import urlencode
 
+from tia.ad.llm import llm_stage
 from tia.cap.conditions import Condition
 
 Call = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
@@ -103,7 +104,8 @@ async def plan_action(
         },
         ensure_ascii=False,
     )
-    reply = await planner.complete_json(_PLAN_SYSTEM, user)
+    with llm_stage("I0.5"):
+        reply = await planner.complete_json(_PLAN_SYSTEM, user)
     raw_candidates = reply.get("candidates") or []
     if not raw_candidates and reply.get("url"):
         raw_candidates = [{"url": reply.get("url"), "method": reply.get("method")}]

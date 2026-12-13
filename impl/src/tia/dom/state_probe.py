@@ -175,18 +175,19 @@ class _Unresolved(Exception):
 async def _model_review(prompt: str) -> dict[str, Any] | None:
     """Ask the bound model how to satisfy one foreign key (None without a model)."""
 
-    from tia.ad.llm import LlmClient
+    from tia.ad.llm import LlmClient, llm_stage
 
     model = LlmClient.from_env()
     if model is None:
         return None
     try:
-        reply = await model.complete_json(
-            "Decide how to satisfy a foreign key. Answer only with JSON: "
-            '{"reuse": <existing key or null>, "value": "<new parent value>"}. '
-            "Reuse an existing row when one fits; otherwise propose a value for the parent column.",
-            prompt,
-        )
+        with llm_stage("I0.6"):
+            reply = await model.complete_json(
+                "Decide how to satisfy a foreign key. Answer only with JSON: "
+                '{"reuse": <existing key or null>, "value": "<new parent value>"}. '
+                "Reuse an existing row when one fits; otherwise propose a value for the parent column.",
+                prompt,
+            )
     except Exception:
         return None
     return reply if isinstance(reply, dict) else None
@@ -441,10 +442,13 @@ def constant_review(model: Any | None = None) -> Any:
     if model is None:
         return None
 
+    from tia.ad.llm import llm_stage
+
     async def review(prompt: str) -> dict[str, Any]:
-        return await model.complete_json(
-            "You choose safe database constants. Reply with JSON only.", prompt
-        )
+        with llm_stage("I0.6"):
+            return await model.complete_json(
+                "You choose safe database constants. Reply with JSON only.", prompt
+            )
 
     return review
 

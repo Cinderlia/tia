@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
 
-from tia.ad.llm import LlmClient
+from tia.ad.llm import LlmClient, llm_stage
 from tia.cap.forms import PageForm
 from tia.cap.http import _file_fields
 from tia.schemas.envelope import ToolError
@@ -269,6 +269,7 @@ async def plan_request(
     trace: dict[str, Any] | None = None,
     trace_diff: dict[str, Any] | None = None,
     schema: str = "",
+    stage: str = "I2",
 ) -> PlannedRequest | None:
     """Ask the model for a request plan; validate it; fall back to a local fill."""
     allowed = {entry.name for form in forms for entry in form.fields}
@@ -278,8 +279,9 @@ async def plan_request(
         if names:
             allowed |= set(names)
     if client is not None:
-        reply = await client.complete_json(
-            _SYSTEM,
+        with llm_stage(stage):
+            reply = await client.complete_json(
+                _SYSTEM,
             _prompt(
                 goal=goal,
                 page_url=page_url,

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from tia.ad.llm import LlmClient
+from tia.ad.llm import LlmClient, llm_stage
 from tia.cap.tags import TAG_SLOT
 
 PAYLOAD_PROMPT = (
@@ -65,7 +65,8 @@ async def plan_payload(
         if part
     )
     try:
-        reply = await model.complete_json(PAYLOAD_PROMPT, context)
+        with llm_stage("P4b"):
+            reply = await model.complete_json(PAYLOAD_PROMPT, context)
     except Exception as exc:  # noqa: BLE001 - a model error is just feedback
         return "", f"{type(exc).__name__}: {exc}"
     payload = str(reply.get("payload") or "").strip()

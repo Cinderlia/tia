@@ -17,9 +17,12 @@ that worked, and silently falls back for models that do not accept it.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import json
 import logging
 import os
+import re
 import time
 from typing import Any
 
@@ -36,6 +39,31 @@ _STYLE_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
 #: Monotonic counter for the debug dump, so two calls in the same second keep
 #: their order and never overwrite each other.
 _CALL_SEQ = 0
+
+#: The pipeline stage the current call belongs to. Dumps are named after it so a
+#: run can be counted per stage without reading the prompt.
+_STAGE: contextvars.ContextVar[str] = contextvars.ContextVar("llm_stage", default="")
+
+
+@contextlib.contextmanager
+def llm_stage(name: str) -> Any:
+    """Name the stage the model calls inside the block belong to."""
+    token = _STAGE.set(name or "")
+    try:
+        yield
+    finally:
+        _STAGE.reset(token)
+
+
+def _stage_label() -> str:
+    """Turn ``I0.5 extra constraints`` into the file-safe token ``I0.5``."""
+    raw = _STAGE.get().strip()
+    if not raw:
+        return "llm"
+    first = re.split(r"\s+", raw, maxsplit=1)[0]
+    clean = re.sub(r"[^A-Za-z0-9._-]+", "", first)
+    return clean or "llm"
+
 
 class LlmClient:
     """Small chat-completions wrapper that only ever returns a JSON object."""
@@ -274,10 +302,12 @@ class LlmClient:
             os.makedirs(directory, exist_ok=True)
             _CALL_SEQ += 1
             stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns() % 1_000_000:06d}"
-            stem = f"{_CALL_SEQ:04d}-{stamp}-{self.model.replace('/', '_').replace(' ', '_')}"
+            stage = _stage_label()
+            stem = f"{stage}-{_CALL_SEQ:04d}-{stamp}-{self.model.replace('/', '_').replace(' ', '_')}"
             with open(os.path.join(directory, stem + "-request.json"), "w", encoding="utf-8") as handle:
                 json.dump(
                     {
+                        "stage": stage,
                         "model": self.model,
                         "base_url": self.base_url,
                         "request": request,
@@ -289,6 +319,7 @@ class LlmClient:
             with open(os.path.join(directory, stem + "-response.json"), "w", encoding="utf-8") as handle:
                 json.dump(
                     {
+                        "stage": stage,
                         "model": self.model,
                         "status": status,
                         "error": error,

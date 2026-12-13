@@ -28,7 +28,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
-from tia.ad.llm import LlmClient
+from tia.ad.llm import LlmClient, llm_stage
 from tia.cap.scoring import (
     PAIRING_PROMPT,
     PAIRING_RECURSIVE_PROMPT,
@@ -271,9 +271,10 @@ async def _score_constraint_candidates(
         ],
     }
     try:
-        reply = await model.complete_json(
-            CONSTRAINT_SCORE_PROMPT, json.dumps(payload, ensure_ascii=False)
-        )
+        with llm_stage("pairing"):
+            reply = await model.complete_json(
+                CONSTRAINT_SCORE_PROMPT, json.dumps(payload, ensure_ascii=False)
+            )
     except Exception:  # noqa: BLE001 - a score is a hint, the queue still works
         return
     scores = reply.get("scores") if isinstance(reply, dict) else None

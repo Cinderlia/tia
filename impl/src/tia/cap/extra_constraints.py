@@ -17,6 +17,8 @@ import re
 from collections import Counter
 from typing import Any
 
+from tia.ad.llm import llm_stage
+
 MAX_CONSTRAINTS = 5
 MAX_OPS = 8
 MAX_TRACE_CHARS = 6_000
@@ -284,9 +286,10 @@ async def derive_constraints(
         "source_window": compact(source_window, 2_000),
     }
     try:
-        reply = await model.complete_json(
-            CONSTRAINT_PROMPT, json.dumps(payload, ensure_ascii=False)
-        )
+        with llm_stage("I0.5"):
+            reply = await model.complete_json(
+                CONSTRAINT_PROMPT, json.dumps(payload, ensure_ascii=False)
+            )
     except Exception:  # pragma: no cover - the model layer already logs failures
         return []
     return accept_constraints(reply)
