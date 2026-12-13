@@ -212,28 +212,14 @@ def _graph_shape(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def generate(root: Path, out: Path) -> dict[str, int]:
-    """Write every contract chain of ``root`` under ``out`` (NAVI layout)."""
+def _write(collected: dict[str, list[dict[str, Any]]], out: Path) -> dict[str, int]:
+    """Write the six-chain root (graphs + slices + aggregate)."""
 
     out.mkdir(parents=True, exist_ok=True)
-    collected: dict[str, list[dict[str, Any]]] = {chain: [] for chain in CHAINS}
-    for chain, path in _chain_graphs(root).items():
-        target = CHAIN_ALIASES.get(chain, chain)
-        if target not in collected:
-            print(f"skip unknown chain: {chain}", file=sys.stderr)
-            continue
-        graph = json.loads(path.read_text(encoding="utf-8"))
-        for raw in graph.get("sinks") or []:
-            if not isinstance(raw, dict):
-                continue
-            item = _make_slice(target, raw)
-            if item is not None:
-                collected[target].append(item)
-
     counts: dict[str, int] = {}
     all_slices: list[dict[str, Any]] = []
     for chain in CHAINS:
-        items = collected[chain]
+        items = collected.get(chain) or []
         target = out / "navi" / chain
         target.mkdir(parents=True, exist_ok=True)
         (target / GRAPH_NAME).write_text(
@@ -255,6 +241,84 @@ def generate(root: Path, out: Path) -> dict[str, int]:
         encoding="utf-8",
     )
     return counts
+
+
+def _row_to_raw(row: dict[str, Any]) -> dict[str, Any]:
+    """A merge payload row -> the graph sink shape ``_make_slice`` reads."""
+
+    file_name = str(row.get("sinkFile") or "")
+    line = int(row.get("sinkLine") or 0)
+    code = str(row.get("sinkCode") or "")
+    if (not file_name or line <= 0) and row.get("slice_sink"):
+        file_name, line, code = split_loc(str(row["slice_sink"]))
+    nodes = []
+    for node in row.get("nodes") or []:
+        nodes.append(
+            {
+                "id": str(node.get("id") or ""),
+                "at": f'{node.get("file")}:{int(node.get("line") or 0)}',
+                "code": str(node.get("code") or ""),
+            }
+        )
+    edges = [
+        {"from": edge.get("src"), "to": edge.get("dst"), "kind": str(edge.get("kind") or "data")}
+        for edge in row.get("edges") or []
+    ]
+    return {
+        "kind": row.get("kind"),
+        "sink": f"{file_name}:{line}  {code}",
+        "params": row.get("params") or [],
+        "nodes": nodes,
+        "edges": edges,
+        "optionalGuards": row.get("optionalGuards") or [],
+    }
+
+
+def combine(slice_root: Path, facts_path: Path, out: Path, *, min_similarity: float = 0.8) -> dict[str, int]:
+    """Merge executed windows in, generate the rest, split everything by chain.
+
+    One root holds both: a slice with dataflow above the floor keeps its merged
+    nodes (``matched: true``), every other slice is regenerated with TIA roles.
+    """
+
+    from tia.cap.merge import merge_dir
+
+    out.mkdir(parents=True, exist_ok=True)
+    rows = merge_dir(slice_root, facts_path, out / "merged-raw.json", min_similarity=min_similarity)
+    collected: dict[str, list[dict[str, Any]]] = {chain: [] for chain in CHAINS}
+    for row in rows:
+        chain = CHAIN_ALIASES.get(str(row.get("chain") or ""), str(row.get("chain") or ""))
+        if chain not in collected:
+            continue
+        item = _make_slice(chain, _row_to_raw(row))
+        if item is None:
+            continue
+        item["matched"] = bool(row.get("matched"))
+        item["similarity"] = float(row.get("similarity") or 0.0)
+        item["fact_tag"] = str(row.get("fact_tag") or "")
+        collected[chain].append(item)
+    counts = _write(collected, out)
+    counts["_matched"] = sum(1 for items in collected.values() for item in items if item.get("matched"))
+    return counts
+
+
+def generate(root: Path, out: Path) -> dict[str, int]:
+    """Write every contract chain of ``root`` under ``out`` (NAVI layout)."""
+
+    collected: dict[str, list[dict[str, Any]]] = {chain: [] for chain in CHAINS}
+    for chain, path in _chain_graphs(root).items():
+        target = CHAIN_ALIASES.get(chain, chain)
+        if target not in collected:
+            print(f"skip unknown chain: {chain}", file=sys.stderr)
+            continue
+        graph = json.loads(path.read_text(encoding="utf-8"))
+        for raw in graph.get("sinks") or []:
+            if not isinstance(raw, dict):
+                continue
+            item = _make_slice(target, raw)
+            if item is not None:
+                collected[target].append(item)
+    return _write(collected, out)
 
 
 def main(argv: list[str] | None = None) -> int:

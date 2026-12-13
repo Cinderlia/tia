@@ -27,7 +27,6 @@ from tia.ad.opcode_trace import OpcodeTraceAdapter, TraceRequest, TraceTarget
 from tia.ad.sqlprobe import SqlProbeAdapter
 from tia.cap import domscan, trace_dataflow
 from tia.cap.flow import FlowProbe, summarize_hits
-from tia.cap.merge import merge_dir
 from tia.cap.scanner import Target, load_targets, repo_root, target_dir
 from tia.inf.accounts import load_accounts
 
@@ -422,9 +421,15 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = Path(summary["facts"]).parent if summary.get("facts") else Path(args.out)
     facts_path = out_dir / "facts.jsonl"
     if facts_path.exists() and any(args.slices.rglob("taint-analysis-graphs.json")):
-        merged_path = out_dir / "merged.json"
-        rows = merge_dir(args.slices, facts_path, merged_path)
-        print(f"merged {len(rows)} slice(s) -> {merged_path}")
+        from tia.cap.slice_gen import combine
+
+        slices_dir = out_dir / "slices"
+        counts = combine(args.slices, facts_path, slices_dir)
+        matched = counts.pop("_matched", 0)
+        print(
+            f"slices {sum(counts.values())} ({matched} matched, "
+            f"{sum(counts.values()) - matched} generated) -> {slices_dir}/navi"
+        )
     return 0
 
 

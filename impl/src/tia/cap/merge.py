@@ -356,6 +356,63 @@ def load_slice_dir(path: Path) -> list[tuple[str, dict[str, Any]]]:
     return slices
 
 
+def slice_structure(doc: dict[str, Any]) -> MergeResult:
+    """The slice as it stands, without any dataflow: keeps the chain shape."""
+
+    nodes: list[MergedNode] = []
+    for index, item in enumerate(doc.get("nodes") or []):
+        nodes.append(
+            MergedNode(
+                id=f"n{index + 1}",
+                file=str(item.get("file") or ""),
+                line=int(item.get("line") or 0),
+                code=str(item.get("code") or ""),
+                origin="slice",
+                index=index,
+                control=is_control(str(item.get("code") or "")),
+            )
+        )
+    edges: list[MergedEdge] = []
+    raw_edges = list(doc.get("edges") or [])
+    if raw_edges:
+        for edge in raw_edges:
+            try:
+                src, dst = int(edge.get("src")), int(edge.get("dst"))
+            except (TypeError, ValueError):
+                continue
+            edges.append(
+                MergedEdge(
+                    src=f"n{src + 1}",
+                    dst=f"n{dst + 1}",
+                    kind=str(edge.get("kind") or "data"),
+                    origin="slice",
+                )
+            )
+    else:
+        for index in range(len(nodes) - 1):
+            edges.append(
+                MergedEdge(
+                    src=nodes[index].id,
+                    dst=nodes[index + 1].id,
+                    kind="control" if (nodes[index].control or nodes[index + 1].control) else "data",
+                    origin="slice",
+                )
+            )
+    return MergeResult(
+        slice_index=0,
+        slice_sink=str(doc.get("sinkFile") or "") + ":" + str(doc.get("sinkLine") or ""),
+        fact_tag="",
+        similarity=0.0,
+        matched=0,
+        slice_nodes=len(nodes),
+        injected=0,
+        unmatched=0,
+        corrected=0,
+        nodes=nodes,
+        edges=edges,
+    )
+
+
 def merge_dir(
     slices_dir: Path,
     facts_path: Path,
@@ -363,7 +420,11 @@ def merge_dir(
     *,
     min_similarity: float = MIN_SIMILARITY,
 ) -> list[dict[str, Any]]:
-    """Best merge per slice; writes the merged graphs to ``out_path``."""
+    """Best merge per slice; writes the merged graphs to ``out_path``.
+
+    Every slice is kept: one that has no dataflow above the floor is written
+    with its original chain structure and ``matched: false``.
+    """
 
     facts = load_facts(facts_path)
     payload: list[dict[str, Any]] = []
@@ -374,16 +435,21 @@ def merge_dir(
             if (result := merge(doc, fact, min_similarity=min_similarity)) is not None
         ]
         candidates.sort(key=lambda result: (result.similarity, result.matched), reverse=True)
-        if not candidates:
-            continue
-        best = candidates[0]
+        best = candidates[0] if candidates else slice_structure(doc)
         payload.append(
             {
                 "chain": chain,
+                "kind": doc.get("kind"),
+                "params": list(doc.get("params") or []),
+                "optionalGuards": list(doc.get("optionalGuards") or []),
+                "sinkFile": doc.get("sinkFile"),
+                "sinkLine": doc.get("sinkLine"),
+                "sinkCode": doc.get("sinkCode"),
                 "slice_sink": best.slice_sink,
+                "matched": bool(candidates),
                 "fact_tag": best.fact_tag,
                 "similarity": best.similarity,
-                "matched": best.matched,
+                "matched_nodes": best.matched,
                 "slice_nodes": best.slice_nodes,
                 "injected": best.injected,
                 "unmatched": best.unmatched,
