@@ -572,6 +572,39 @@ def _hop_write_probe(
     }
 
 
+def _hop_wrote(probe: dict[str, Any], sent: dict[str, Any]) -> bool:
+    """True when a hop's write point changed the database and stored the tag."""
+
+    if probe.get("tag_rows"):
+        return True
+    for query in sent.get("queries") or []:
+        write = query.get("write") or {}
+        if not write:
+            continue
+        if int(query.get("affected_rows") or 0) > 0:
+            return True
+        if int(query.get("last_insert_id") or 0) > 0:
+            return True
+    return False
+
+
+def _hop_db_facts(probe: dict[str, Any], sent: dict[str, Any]) -> str:
+    """The database side of a hop whose write point ran but stored nothing."""
+
+    lines = ["the write point executed but the database did not change:"]
+    for query in sent.get("queries") or []:
+        write = query.get("write") or {}
+        if not write:
+            continue
+        lines.append(
+            f"write table={write.get('table')} affected_rows={query.get('affected_rows')} "
+            f"last_insert_id={query.get('last_insert_id')} "
+            f"columns={write.get('columns')}"
+        )
+    lines.append(f"rows carrying the tag: {len(probe.get('tag_rows') or [])}")
+    return "; ".join(lines)
+
+
 def _stage_trace(
     notes: dict[str, Any],
     stage: str,
@@ -2932,14 +2965,23 @@ def _hop_failure_feedback(
     response = sent.get("response") or {}
     body = str(response.get("body") or "")[:200]
     tried = notes.get("form_pages_tried") or []
+    executed = bool(sent.get("executed"))
     parts = [
-        "the previous request did not reach the write point "
-        f"{file_}:{line}",
+        (
+            f"the previous request reached the write point {file_}:{line} but did not store "
+            "the row the read page needs"
+            if executed
+            else f"the previous request did not reach the write point {file_}:{line}"
+        ),
         f"request: {sent.get('method')} {sent.get('url')}",
         f"status: {response.get('status')}",
         f"response head: {body!r}",
         f"write-point probe statements: {len(sent.get('queries') or [])}",
     ]
+    form = sent.get("observed_form") or notes.get("observed_form") or {}
+    fields = form.get("fields") if isinstance(form, dict) else None
+    if isinstance(fields, dict) and fields:
+        parts.append("the form on that page had fields: " + ", ".join(list(fields)[:30]))
     trail = str((sent.get("flow") or {}).get("trail") or "")
     if trail:
         parts.append("how the tag moved on that request:\n" + trail)
@@ -2972,6 +3014,7 @@ async def _walk_hops(
         if isinstance(item, dict) and int(item.get("hop", -1)) >= 0
     }
     marked = payload
+    hop_probe: dict[str, Any] = {}
     submitted: dict[str, Any] = {}
     delivery: Delivery | None = None
     summary: list[dict[str, Any]] = []
@@ -3092,19 +3135,53 @@ async def _walk_hops(
                     "failed_hop": hop.index,
                     "summary": "the hop request could not be built",
                 }
-            if sent.get("executed"):
+            hop_probe = _hop_write_probe(sent, file_, line, str(sent.get("tag") or ""))
+            if sent.get("executed") and _hop_wrote(hop_probe, sent):
                 break
             feedback = _hop_failure_feedback(sent, file_, line, notes)
+            if sent.get("executed"):
+                # The write point ran but the row it should store is not there:
+                # retry this hop with the database facts, never walk on to the
+                # next hop with a hole behind.
+                feedback += "; " + _hop_db_facts(hop_probe, sent)
+                notes["hop_retry_after_execution"] = (
+                    int(notes.get("hop_retry_after_execution") or 0) + 1
+                )
             notes["hop_reinvestigate"] = int(notes.get("hop_reinvestigate") or 0) + 1
-        if sent is None or not sent.get("executed"):
-            stages.append(StageRecord(f"I5.hop{hop.index}", False, "never reached its write point"))
+        executed = bool(sent and sent.get("executed"))
+        wrote = bool(sent and _hop_wrote(hop_probe, sent))
+        if not executed or not wrote:
+            stages.append(
+                StageRecord(
+                    f"I5.hop{hop.index}",
+                    False,
+                    "the write point stored nothing"
+                    if executed
+                    else "never reached its write point",
+                )
+            )
+            notes["hop_failure"] = {
+                "hop": hop.index,
+                "target": f"{file_}:{line}",
+                "executed": executed,
+                "wrote": wrote,
+                "tag_rows": len((hop_probe or {}).get("tag_rows") or []),
+                "reinvestigations": int(notes.get("hop_reinvestigate") or 0),
+                "database": _hop_db_facts(hop_probe or {}, sent or {}),
+            }
             return {
                 "failure": "WRITE_NOT_REACHED",
                 "failed_hop": hop.index,
-                "summary": "never reached its write point",
+                "db_state": notes.get("hop_write_targets") or [],
+                "summary": (
+                    "the write point ran but stored nothing"
+                    if executed
+                    else "never reached its write point"
+                ),
             }
+        # The failure branch returns above; every reachable path has a reply.
+        assert sent is not None
         sent_tag = str(sent.get("tag") or "")
-        hop_probe = _hop_write_probe(sent, file_, line, sent_tag)
         hop_probe["hop"] = hop.index
         notes.setdefault("hop_probes", []).append(hop_probe)
         # The last hop is the one I6 and I0.5 accept against.
