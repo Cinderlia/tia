@@ -295,7 +295,6 @@ def sweep(
                     trace_text,
                     tag,
                     extra_sink_keys,
-                    param=str(item.get("param") or ""),
                 )
                 raw_dir = workdir / "raw" / tag
                 raw_dir.mkdir(parents=True, exist_ok=True)

@@ -149,7 +149,7 @@ def summarize(hits: list[Hit], max_nodes: int = 40) -> str:
         text += f" ... (+{len(keys) - max_nodes} more)"
     return text
 
-INPUT_SOURCES = frozenset({"_GET", "_POST", "_REQUEST"})
+INPUT_SOURCES = frozenset({"_GET", "_POST", "_REQUEST", "_COOKIE", "_FILES", "_SERVER", "_ENV", "_SESSION"})
 OUTPUT_FUNCS = frozenset(
     {"printf", "vprintf", "print_r", "var_dump", "sprintf", "vsprintf", "fprintf", "file_put_contents"}
 )
@@ -176,7 +176,7 @@ def _sink_key(hit: Hit) -> str:
     return f"{hit.file}:{hit.line}"
 
 
-def trim(text: str, tag: str, extra_sinks: Iterable[str] = (), param: str = "") -> Window:
+def trim(text: str, tag: str, extra_sinks: Iterable[str] = ()) -> Window:
     """Cut the path at the first source and the last sink.
 
     ``extra_sinks`` are ``file:line`` anchors from another channel (the SQL
@@ -193,16 +193,7 @@ def trim(text: str, tag: str, extra_sinks: Iterable[str] = (), param: str = "") 
     total = len(nodes(hits))
     if not entries:
         return Window(0, 0, "", "", [], 0, total)
-    if param:
-        inputs = [
-            source
-            for source in sources
-            if source.name.split("[")[0] in INPUT_SOURCES and param in source.name
-        ]
-        if not inputs:
-            inputs = [source for source in sources if source.name.split("[")[0] in INPUT_SOURCES]
-    else:
-        inputs = [source for source in sources if source.name.split("[")[0] in INPUT_SOURCES]
+    inputs = sources
     start = min((source.seq for source in inputs), default=entries[0][0])
     trace_sink_seqs = {
         hit.seq
