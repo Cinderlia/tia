@@ -148,8 +148,9 @@ def sweep(
     limit: int = 60,
     grep: str = "",
     timeout: float = 15.0,
+    out: str = "",
 ) -> dict[str, Any]:
-    workdir = target_dir(target.name) / "sweep"
+    workdir = Path(out) if out else target_dir(target.name) / "sweep"
     workdir.mkdir(parents=True, exist_ok=True)
     manifest = json.loads((target_dir(target.name) / "manifest.json").read_text(encoding="utf-8"))
     account = None
@@ -168,9 +169,14 @@ def sweep(
     trace = OpcodeTraceAdapter()
     requests = _requests(manifest, limit, grep)
     facts_path = workdir / "facts.jsonl"
+    dropped_path = workdir / "dropped.jsonl"
     written = 0
+    discarded = 0
+    node_total = 0
+    node_max = 0
     with httpx.Client(cookies=session.cookies, follow_redirects=True, timeout=timeout) as client, \
-            facts_path.open("w", encoding="utf-8") as sink:
+            facts_path.open("w", encoding="utf-8") as sink, \
+            dropped_path.open("w", encoding="utf-8") as dropped:
         for index, item in enumerate(requests, start=1):
             tag = roll_tag()
             values = dict(item["values"])
@@ -234,6 +240,9 @@ def sweep(
                 trace_snapshot = trace.read_probe(trace_id)
                 trace_text = trace_snapshot.text or ""
                 trace_hits = trace_dataflow.extract(trace_text, tag)
+                tag_in_response = tag in response.text if response is not None else False
+                nodes = trace_dataflow.nodes(trace_hits)
+                tag_in_sql = any(s["tag_in_statement"] for s in statements)
                 fact = {
                     "tag": tag,
                     "request": {
@@ -247,23 +256,29 @@ def sweep(
                     "response": {
                         "status": response.status_code if response is not None else 0,
                         "bytes": len(response.content) if response is not None else 0,
-                        "tag_in_response": tag in response.text if response is not None else False,
+                        "tag_in_response": tag_in_response,
                         "error": error,
                     },
                     "flow": summarize_hits(hits),
                     "flow_hits": [hit.to_dict() for hit in hits[:50]],
                     "sql": statements,
-                    "tag_in_sql": any(s["tag_in_statement"] for s in statements),
+                    "tag_in_sql": tag_in_sql,
                     "trace": {
                         "chars": len(trace_text),
                         "lines": len(trace_text.splitlines()),
                         "hits": len(trace_hits),
-                        "nodes": trace_dataflow.nodes(trace_hits)[:80],
+                        "nodes": nodes,
                         "sequence": trace_dataflow.summarize(trace_hits, 40),
                     },
                 }
-                sink.write(json.dumps(fact, ensure_ascii=False) + "\n")
-                written += 1
+                if tag_in_response or tag_in_sql:
+                    node_total += len(nodes)
+                    node_max = max(node_max, len(nodes))
+                    sink.write(json.dumps(fact, ensure_ascii=False) + "\n")
+                    written += 1
+                else:
+                    dropped.write(json.dumps(fact, ensure_ascii=False) + "\n")
+                    discarded += 1
             finally:
                 flow.disarm()
                 sql.disarm(probe_id)
@@ -272,7 +287,11 @@ def sweep(
     summary = {
         "target": target.name,
         "requests": written,
+        "dropped": discarded,
+        "nodes_avg": round(node_total / written, 1) if written else 0,
+        "nodes_max": node_max,
         "facts": str(facts_path),
+        "dropped_facts": str(dropped_path),
     }
     (workdir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return summary
@@ -285,12 +304,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--slices", type=Path, required=True, help="directory with taint-analysis-graphs.json files")
     parser.add_argument("--limit", type=int, default=60)
     parser.add_argument("--grep", default="", help="only requests whose URL contains this text")
+    parser.add_argument("--out", default="", help="output directory (default artifacts/<target>/sweep)")
     args = parser.parse_args(argv)
     targets = load_targets(args.targets)
     if args.target not in targets:
         raise SystemExit(f"unknown target {args.target!r}")
     summary = sweep(
-        targets[args.target], slices=args.slices, limit=args.limit, grep=args.grep
+        targets[args.target], slices=args.slices, limit=args.limit, grep=args.grep, out=args.out
     )
     print(json.dumps(summary, indent=2))
     return 0
