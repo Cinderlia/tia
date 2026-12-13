@@ -1055,7 +1055,7 @@ static void trace_render_value(char *buf, size_t n, zval *zv)
             snprintf(buf, n, "null");
             break;
         case IS_ARRAY:
-            snprintf(buf, n, "array(%d)", zend_hash_num_elements(Z_ARRVAL_P(zv)));
+            snprintf(buf, n, "array");
             break;
         default:
             snprintf(buf, n, "type:%d", (int) Z_TYPE_P(zv));
@@ -1080,7 +1080,10 @@ static const char *trace_cv_superglobal_name(const zend_op_array *op_array, uint
     if (cv >= (uint32_t) op_array->last_var) {
         return NULL;
     }
-    const char *name = ZSTR_VAL(op_array->vars[cv]);
+    const char *name = op_array->vars[cv] ? ZSTR_VAL(op_array->vars[cv]) : NULL;
+    if (name == NULL) {
+        return NULL;
+    }
     if (strcmp(name, "_GET") == 0 || strcmp(name, "_POST") == 0 ||
         strcmp(name, "_REQUEST") == 0 || strcmp(name, "_COOKIE") == 0 ||
         strcmp(name, "_FILES") == 0 || strcmp(name, "_SERVER") == 0 ||
@@ -1088,6 +1091,43 @@ static const char *trace_cv_superglobal_name(const zend_op_array *op_array, uint
         return name;
     }
     return NULL;
+}
+
+static zval *trace_const_zval(const zend_op_array *op_array, const zend_op *opline, znode_op op)
+{
+    zval *cand;
+    if (op_array == NULL || op_array->literals == NULL) {
+        return NULL;
+    }
+#if ZEND_USE_ABS_CONST_ADDR
+    cand = op.zv;
+#else
+    cand = (zval *)((char *) opline + (int32_t) op.constant);
+#endif
+    if (cand < op_array->literals || cand >= op_array->literals + op_array->last_literal) {
+        return NULL;
+    }
+    return cand;
+}
+
+
+static int trace_op2_special(const zend_op *opline)
+{
+    switch (opline->opcode) {
+        case ZEND_INSTANCEOF:
+        case ZEND_NEW:
+        case ZEND_FETCH_CLASS:
+        case ZEND_INIT_FCALL:
+        case ZEND_INIT_FCALL_BY_NAME:
+        case ZEND_INIT_METHOD_CALL:
+        case ZEND_INIT_STATIC_METHOD_CALL:
+        case ZEND_INIT_DYNAMIC_CALL:
+        case ZEND_FETCH_CONSTANT:
+        case ZEND_DEFINED:
+            return opline->op2_type != IS_CONST;
+        default:
+            return 0;
+    }
 }
 
 static int opcode_tracer_handler(zend_execute_data *execute_data)
@@ -1154,7 +1194,7 @@ static int opcode_tracer_handler(zend_execute_data *execute_data)
         if (opline->op1_type == IS_CV || opline->op1_type == IS_TMP_VAR || opline->op1_type == IS_VAR) {
             zv = EX_VAR(opline->op1.var);
         } else if (opline->op1_type == IS_CONST) {
-            zv = RT_CONSTANT(opline, opline->op1);
+            zv = trace_const_zval(op_array, opline, opline->op1);
         }
         trace_render_value(o1, sizeof(o1), zv);
     } else if (opline->op1_type == IS_CV) {
@@ -1173,12 +1213,16 @@ static int opcode_tracer_handler(zend_execute_data *execute_data)
     }
     if (trace_cfg.all_mode) {
         zval *zv = NULL;
-        if (opline->op2_type == IS_CV || opline->op2_type == IS_TMP_VAR || opline->op2_type == IS_VAR) {
-            zv = EX_VAR(opline->op2.var);
-        } else if (opline->op2_type == IS_CONST) {
-            zv = RT_CONSTANT(opline, opline->op2);
+        if (trace_op2_special(opline)) {
+            snprintf(o2, sizeof(o2), "SPECIAL");
+        } else {
+            if (opline->op2_type == IS_CV || opline->op2_type == IS_TMP_VAR || opline->op2_type == IS_VAR) {
+                zv = EX_VAR(opline->op2.var);
+            } else if (opline->op2_type == IS_CONST) {
+                zv = trace_const_zval(op_array, opline, opline->op2);
+            }
+            trace_render_value(o2, sizeof(o2), zv);
         }
-        trace_render_value(o2, sizeof(o2), zv);
     } else if (opline->op2_type == IS_CV) {
         int cv = opline->op2.var;
         if (op_array && op_array->vars && cv >= 0 && cv < (int) op_array->last_var) {
@@ -1216,10 +1260,12 @@ static int opcode_tracer_handler(zend_execute_data *execute_data)
 #endif
     }
 
-    if (trace_cfg.all_mode && trace_cfg.tag[0] != 0 &&
+    if (0 && trace_cfg.all_mode && trace_cfg.tag[0] != 0 &&
         (opline->opcode == ZEND_ECHO)) {
         zval *echo_val = NULL;
-        if (opline->op1_type == IS_CV || opline->op1_type == IS_TMP_VAR || opline->op1_type == IS_VAR) {
+        if (opline->op1_type == IS_CV) {
+            echo_val = ZEND_CALL_VAR_NUM(execute_data, opline->op1.var);
+        } else if (opline->op1_type == IS_TMP_VAR || opline->op1_type == IS_VAR) {
             echo_val = EX_VAR(opline->op1.var);
         } else if (opline->op1_type == IS_CONST) {
             echo_val = RT_CONSTANT(opline, opline->op1);
@@ -1250,21 +1296,15 @@ static int opcode_tracer_handler(zend_execute_data *execute_data)
         }
     }
     const char *source_name = NULL;
-    if (trace_cfg.all_mode && trace_cfg.tag[0] != 0) {
-        if (opline->op1_type == IS_CV) {
+    if (0 && trace_cfg.all_mode && trace_cfg.tag[0] != 0) {
+        if (0 && opline->op1_type == IS_CV) {
             source_name = trace_cv_superglobal_name(op_array, opline->op1.var);
         }
-        if (source_name == NULL &&
+        if (0 && source_name == NULL &&
             (opline->opcode == ZEND_FETCH_DIM_R || opline->opcode == ZEND_FETCH_DIM_IS ||
              opline->opcode == ZEND_ASSIGN_DIM) &&
-            opline->op1_type == IS_CV && opline->op2_type == IS_CONST) {
-            const char *sg = trace_cv_superglobal_name(op_array, opline->op1.var);
-            zval *dim = RT_CONSTANT(opline, opline->op2);
-            if (sg != NULL && Z_TYPE_P(dim) == IS_STRING) {
-                static char dim_key[96];
-                snprintf(dim_key, sizeof(dim_key), "%s[%s]", sg, Z_STRVAL_P(dim));
-                source_name = dim_key;
-            }
+            opline->op1_type == IS_CV) {
+            source_name = trace_cv_superglobal_name(op_array, opline->op1.var);
         }
         if (source_name == NULL && opline->opcode == ZEND_FETCH_R && opline->op1_type == IS_CONST) {
             if (strcmp(o1, "_GET") == 0 || strcmp(o1, "_POST") == 0 ||
@@ -1368,6 +1408,7 @@ PHP_RSHUTDOWN_FUNCTION(opcode_tracer)
         fclose(trace_fp);
         trace_fp = NULL;
     }
+    zend_hash_destroy(&trace_sources);
     zm_deactivate_tia_flow(type, module_number);
     return SUCCESS;
 }
