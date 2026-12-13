@@ -25,6 +25,7 @@ import httpx
 from tia.ad.login import login
 from tia.ad.opcode_trace import OpcodeTraceAdapter, TraceRequest, TraceTarget
 from tia.ad.sqlprobe import SqlProbeAdapter
+from tia.cap import trace_dataflow
 from tia.cap.flow import FlowProbe, summarize_hits
 from tia.cap.scanner import Target, load_targets, repo_root, target_dir
 from tia.inf.accounts import load_accounts
@@ -174,28 +175,30 @@ def sweep(
             tag = roll_tag()
             values = dict(item["values"])
             values[item["param"]] = tag
-            basename = str(item["url"]).split("?")[0].rstrip("/").rsplit("/", 1)[-1]
-            targets = _slice_targets(
-                slices, target.source, str(item["param"]), basename
-            )
             flow = FlowProbe(tag=tag)
             flow.arm()
             probe_id = "".join(random.choices(string.ascii_lowercase + string.digits, k=12))
             _arm_sql(sql, probe_id)
             trace_id = "".join(random.choices(string.ascii_lowercase + string.digits, k=12))
             try:
-                if targets:
-                    trace.arm_probe(trace_id, TraceRequest(targets=targets, output=trace_id, max_lines=100000))
+                trace.arm_probe(
+                    trace_id,
+                    TraceRequest(output=trace_id, all_mode=True, tag=tag, max_lines=0),
+                )
                 headers = {
                     "X-TIA-Flow": flow.probe_id,
                     "X-TIA-Probe": probe_id,
+                    "X-TIA-Trace": trace_id,
                 }
-                if targets:
-                    headers["X-TIA-Trace"] = trace_id
-                if item["method"] == "GET":
-                    response = client.get(item["url"], params=values, headers=headers)
-                else:
-                    response = client.post(item["url"], data=values, headers=headers)
+                error = ""
+                try:
+                    if item["method"] == "GET":
+                        response = client.get(item["url"], params=values, headers=headers)
+                    else:
+                        response = client.post(item["url"], data=values, headers=headers)
+                except httpx.HTTPError as exc:
+                    response = None
+                    error = f"{type(exc).__name__}: {exc}"
                 flow.read()
                 hits = flow.hits()
                 results = sql.read_results(probe_id)
@@ -228,7 +231,9 @@ def sweep(
                             "rows": query.get("rows"),
                         }
                     )
-                trace_snapshot = trace.read_probe(trace_id) if targets else None
+                trace_snapshot = trace.read_probe(trace_id)
+                trace_text = trace_snapshot.text or ""
+                trace_hits = trace_dataflow.extract(trace_text, tag)
                 fact = {
                     "tag": tag,
                     "request": {
@@ -240,17 +245,21 @@ def sweep(
                         "account": target.account,
                     },
                     "response": {
-                        "status": response.status_code,
-                        "bytes": len(response.content),
-                        "tag_in_response": tag in response.text,
+                        "status": response.status_code if response is not None else 0,
+                        "bytes": len(response.content) if response is not None else 0,
+                        "tag_in_response": tag in response.text if response is not None else False,
+                        "error": error,
                     },
                     "flow": summarize_hits(hits),
                     "flow_hits": [hit.to_dict() for hit in hits[:50]],
                     "sql": statements,
                     "tag_in_sql": any(s["tag_in_statement"] for s in statements),
                     "trace": {
-                        "chars": len(trace_snapshot.text or "") if trace_snapshot else 0,
-                        "lines": len((trace_snapshot.text or "").splitlines()) if trace_snapshot else 0,
+                        "chars": len(trace_text),
+                        "lines": len(trace_text.splitlines()),
+                        "hits": len(trace_hits),
+                        "nodes": trace_dataflow.nodes(trace_hits)[:80],
+                        "sequence": trace_dataflow.summarize(trace_hits, 40),
                     },
                 }
                 sink.write(json.dumps(fact, ensure_ascii=False) + "\n")
@@ -258,8 +267,7 @@ def sweep(
             finally:
                 flow.disarm()
                 sql.disarm(probe_id)
-                if targets:
-                    trace.disarm_probe(trace_id)
+                trace.disarm_probe(trace_id)
             print(f"[sweep] {index}/{len(requests)} {item['method']} {item['url']} {item['param']} tag={tag}")
     summary = {
         "target": target.name,

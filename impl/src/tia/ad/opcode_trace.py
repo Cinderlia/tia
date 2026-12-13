@@ -59,6 +59,8 @@ class TraceRequest:
     max_depth: int = 0
     max_lines: int = DEFAULT_MAX_LINES
     exclude: str = ""
+    all_mode: bool = False
+    tag: str = ""
 
     def to_config(self) -> dict[str, Any]:
         config: dict[str, Any] = {
@@ -67,6 +69,10 @@ class TraceRequest:
             "max_lines": self.max_lines,
             "output": self.output,
         }
+        if self.all_mode:
+            config["all"] = 1
+        if self.tag:
+            config["tag"] = self.tag
         if self.exclude:
             config["exclude"] = self.exclude
         return config

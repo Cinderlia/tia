@@ -626,6 +626,8 @@ typedef struct {
     char output[256];
     long max_depth;
     long max_lines;
+    int all_mode;
+    char tag[64];
     trace_target targets[TRACE_MAX_TARGETS];
     int target_count;
 } trace_config;
@@ -786,6 +788,8 @@ static void trace_config_load(trace_config *cfg, const char *path, long default_
     }
     json_get_string(buf, "output", cfg->output, sizeof(cfg->output));
     cfg->max_depth = json_get_long(buf, "max_depth", 0);
+    cfg->all_mode = (int) json_get_long(buf, "all", 0);
+    json_get_string(buf, "tag", cfg->tag, sizeof(cfg->tag));
     cfg->max_lines = json_get_long(buf, "max_lines", default_max_lines);
     /* A zero cap means unlimited: the probe traces one request and the
      * business code of a large application starts far beyond 200k lines. */
@@ -1013,18 +1017,57 @@ static zend_always_inline long opcode_tracer_get_jump_target(
 #endif
 }
 
+static void trace_render_value(char *buf, size_t n, zval *zv)
+{
+    if (n == 0) {
+        return;
+    }
+    buf[0] = 0;
+    if (zv == NULL) {
+        return;
+    }
+    switch (Z_TYPE_P(zv)) {
+        case IS_STRING: {
+            size_t len = Z_STRLEN_P(zv);
+            if (len > n - 1) {
+                len = n - 1;
+            }
+            memcpy(buf, Z_STRVAL_P(zv), len);
+            buf[len] = 0;
+            break;
+        }
+        case IS_LONG:
+            snprintf(buf, n, "long:%ld", (long) Z_LVAL_P(zv));
+            break;
+        case IS_DOUBLE:
+            snprintf(buf, n, "double:%g", Z_DVAL_P(zv));
+            break;
+        case IS_TRUE:
+            snprintf(buf, n, "bool:true");
+            break;
+        case IS_FALSE:
+            snprintf(buf, n, "bool:false");
+            break;
+        case IS_NULL:
+            snprintf(buf, n, "null");
+            break;
+        case IS_ARRAY:
+            snprintf(buf, n, "array(%d)", zend_hash_num_elements(Z_ARRVAL_P(zv)));
+            break;
+        default:
+            snprintf(buf, n, "type:%d", (int) Z_TYPE_P(zv));
+            break;
+    }
+    for (char *q = buf; *q != 0; q++) {
+        if (*q == 10 || *q == 13) {
+            *q = ' ';
+        }
+    }
+}
+
 static int opcode_tracer_handler(zend_execute_data *execute_data)
 {
-    static int debug_hits = 0;
-    if (debug_hits < 2) {
-        trace_debug("handler entered");
-        debug_hits++;
-    }
     trace_ensure_open();
-    if (debug_hits < 3) {
-        trace_debug("handler hit fp=%d", trace_fp != NULL);
-        debug_hits++;
-    }
     if (!trace_fp || trace_truncated || !execute_data || !execute_data->opline) {
         return ZEND_USER_OPCODE_DISPATCH;
     }
@@ -1049,9 +1092,14 @@ static int opcode_tracer_handler(zend_execute_data *execute_data)
     if (execute_data->func->common.function_name) {
         funcname = ZSTR_VAL(execute_data->func->common.function_name);
     }
-    int target_index = trace_target_index(path_out, line, funcname);
-    if (target_index < 0) {
-        return ZEND_USER_OPCODE_DISPATCH;
+    int target_index;
+    if (trace_cfg.all_mode) {
+        target_index = -1;
+    } else {
+        target_index = trace_target_index(path_out, line, funcname);
+        if (target_index < 0) {
+            return ZEND_USER_OPCODE_DISPATCH;
+        }
     }
     int depth = trace_frame_depth(execute_data);
     if (trace_cfg.max_depth > 0 && depth > trace_cfg.max_depth) {
@@ -1064,6 +1112,7 @@ static int opcode_tracer_handler(zend_execute_data *execute_data)
     if (trace_opcode_excluded(opname)) {
         return ZEND_USER_OPCODE_DISPATCH;
     }
+
     if (trace_cfg.max_lines > 0 && trace_lines >= trace_cfg.max_lines) {
         fprintf(trace_fp, "#truncated max_lines=%ld\n", trace_cfg.max_lines);
         trace_truncated = 1;
@@ -1075,7 +1124,15 @@ static int opcode_tracer_handler(zend_execute_data *execute_data)
         opidx = (long)(opline - op_array->opcodes);
     }
     char o1[128] = {0}, o2[128] = {0}, res[64] = {0};
-    if (opline->op1_type == IS_CV) {
+    if (trace_cfg.all_mode) {
+        zval *zv = NULL;
+        if (opline->op1_type == IS_CV || opline->op1_type == IS_TMP_VAR || opline->op1_type == IS_VAR) {
+            zv = EX_VAR(opline->op1.var);
+        } else if (opline->op1_type == IS_CONST) {
+            zv = RT_CONSTANT(opline, opline->op1);
+        }
+        trace_render_value(o1, sizeof(o1), zv);
+    } else if (opline->op1_type == IS_CV) {
         int cv = opline->op1.var;
         if (op_array && op_array->vars && cv >= 0 && cv < (int) op_array->last_var) {
             snprintf(o1, sizeof(o1), "CV:%s", ZSTR_VAL(op_array->vars[cv]));
@@ -1089,7 +1146,15 @@ static int opcode_tracer_handler(zend_execute_data *execute_data)
     } else if (opline->op1_type == IS_VAR) {
         snprintf(o1, sizeof(o1), "VAR");
     }
-    if (opline->op2_type == IS_CV) {
+    if (trace_cfg.all_mode) {
+        zval *zv = NULL;
+        if (opline->op2_type == IS_CV || opline->op2_type == IS_TMP_VAR || opline->op2_type == IS_VAR) {
+            zv = EX_VAR(opline->op2.var);
+        } else if (opline->op2_type == IS_CONST) {
+            zv = RT_CONSTANT(opline, opline->op2);
+        }
+        trace_render_value(o2, sizeof(o2), zv);
+    } else if (opline->op2_type == IS_CV) {
         int cv = opline->op2.var;
         if (op_array && op_array->vars && cv >= 0 && cv < (int) op_array->last_var) {
             snprintf(o2, sizeof(o2), "CV:%s", ZSTR_VAL(op_array->vars[cv]));
@@ -1126,8 +1191,16 @@ static int opcode_tracer_handler(zend_execute_data *execute_data)
 #endif
     }
 
-    fprintf(trace_fp, "%s:%ld | op=%s | pc=%ld | depth=%d | target=%d",
-            path_out, line, opname, opidx, depth, target_index);
+    if (trace_cfg.all_mode && trace_cfg.tag[0] != 0 && strstr(o1, trace_cfg.tag) == NULL && strstr(o2, trace_cfg.tag) == NULL) {
+        return ZEND_USER_OPCODE_DISPATCH;
+    }
+    if (trace_cfg.all_mode) {
+        fprintf(trace_fp, "%s:%ld | op=%s | pc=%ld | depth=%d | all=1",
+                path_out, line, opname, opidx, depth);
+    } else {
+        fprintf(trace_fp, "%s:%ld | op=%s | pc=%ld | depth=%d | target=%d",
+                path_out, line, opname, opidx, depth, target_index);
+    }
     if (funcname) {
         fprintf(trace_fp, " | func=%s", funcname);
     }
