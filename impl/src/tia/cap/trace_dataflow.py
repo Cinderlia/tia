@@ -69,6 +69,59 @@ def extract(text: str, tag: str) -> list[Hit]:
     return hits
 
 
+@dataclass(frozen=True)
+class SourceHit:
+    """One executed opcode that reads a superglobal (a source anchor)."""
+
+    seq: int
+    file: str
+    line: int
+    op: str
+    depth: int
+    func: str
+    name: str
+
+
+_SOURCE_FIELD = re.compile(r"source=superglobal:([^ |]+)")
+
+
+def extract_sources(text: str) -> list[SourceHit]:
+    """Return the superglobal-read anchors the extension logged for a request."""
+
+    out: list[SourceHit] = []
+    seen: set[tuple[str, int]] = set()
+    if not text:
+        return out
+    for seq, raw in enumerate(text.splitlines()):
+        field = _SOURCE_FIELD.search(raw)
+        if field is None:
+            continue
+        head = _HEAD.match(raw)
+        if head is None:
+            continue
+        key = (head.group("file"), int(head.group("line")))
+        if key in seen:
+            continue
+        seen.add(key)
+        func = ""
+        for part in raw.split(" | "):
+            if part.startswith("func="):
+                func = part[5:]
+                break
+        out.append(
+            SourceHit(
+                seq=seq,
+                file=key[0],
+                line=key[1],
+                op=head.group("op").strip(),
+                depth=int(head.group("depth")),
+                func=func,
+                name=field.group(1),
+            )
+        )
+    return out
+
+
 def nodes(hits: list[Hit]) -> list[str]:
     """Ordered, de-duplicated ``file:line`` nodes that carried the tag."""
 

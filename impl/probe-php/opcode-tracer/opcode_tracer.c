@@ -638,6 +638,9 @@ static long trace_lines = 0;
 static zend_bool trace_truncated = 0;
 static zend_bool trace_checked = 0;
 static zend_bool trace_active = 0;
+/* Superglobal reads seen in this request, keyed by "file:line" so a loop does
+ * not repeat the same source anchor. */
+static HashTable trace_sources;
 
 static void trace_config_reset(trace_config *cfg)
 {
@@ -1065,6 +1068,28 @@ static void trace_render_value(char *buf, size_t n, zval *zv)
     }
 }
 
+static const char *trace_cv_superglobal_name(const zend_op_array *op_array, uint32_t var)
+{
+    if (op_array == NULL || op_array->vars == NULL) {
+        return NULL;
+    }
+    uint32_t cv = var;
+    if (cv >= (uint32_t) op_array->last_var) {
+        cv = EX_VAR_TO_NUM(var);
+    }
+    if (cv >= (uint32_t) op_array->last_var) {
+        return NULL;
+    }
+    const char *name = ZSTR_VAL(op_array->vars[cv]);
+    if (strcmp(name, "_GET") == 0 || strcmp(name, "_POST") == 0 ||
+        strcmp(name, "_REQUEST") == 0 || strcmp(name, "_COOKIE") == 0 ||
+        strcmp(name, "_FILES") == 0 || strcmp(name, "_SERVER") == 0 ||
+        strcmp(name, "_ENV") == 0 || strcmp(name, "_SESSION") == 0) {
+        return name;
+    }
+    return NULL;
+}
+
 static int opcode_tracer_handler(zend_execute_data *execute_data)
 {
     trace_ensure_open();
@@ -1191,8 +1216,39 @@ static int opcode_tracer_handler(zend_execute_data *execute_data)
 #endif
     }
 
-    if (trace_cfg.all_mode && trace_cfg.tag[0] != 0 && strstr(o1, trace_cfg.tag) == NULL && strstr(o2, trace_cfg.tag) == NULL) {
-        return ZEND_USER_OPCODE_DISPATCH;
+    const char *source_name = NULL;
+    if (trace_cfg.all_mode && trace_cfg.tag[0] != 0) {
+        if (opline->op1_type == IS_CV) {
+            source_name = trace_cv_superglobal_name(op_array, opline->op1.var);
+        }
+        if (source_name == NULL && opline->opcode == ZEND_FETCH_R && opline->op1_type == IS_CONST) {
+            if (strcmp(o1, "_GET") == 0 || strcmp(o1, "_POST") == 0 ||
+                strcmp(o1, "_REQUEST") == 0 || strcmp(o1, "_COOKIE") == 0 ||
+                strcmp(o1, "_FILES") == 0 || strcmp(o1, "_SERVER") == 0 ||
+                strcmp(o1, "_ENV") == 0 || strcmp(o1, "_SESSION") == 0) {
+                source_name = o1;
+            }
+        }
+        if (source_name != NULL) {
+            char key[PATH_MAX + 32];
+            snprintf(key, sizeof(key), "%s:%ld", path_out, line);
+            if (!zend_hash_str_exists(&trace_sources, key, strlen(key))) {
+                zend_hash_str_add_empty_element(&trace_sources, key, strlen(key));
+                fprintf(trace_fp, "%s:%ld | op=%s | pc=%ld | depth=%d | all=1 | source=superglobal:%s",
+                        path_out, line, opname, opidx, depth, source_name);
+                if (funcname) {
+                    fprintf(trace_fp, " | func=%s", funcname);
+                }
+                if (o1[0]) fprintf(trace_fp, " | o1=%s", o1);
+                if (o2[0]) fprintf(trace_fp, " | o2=%s", o2);
+                fprintf(trace_fp, "\n");
+                trace_lines++;
+            }
+            return ZEND_USER_OPCODE_DISPATCH;
+        }
+        if (strstr(o1, trace_cfg.tag) == NULL && strstr(o2, trace_cfg.tag) == NULL) {
+            return ZEND_USER_OPCODE_DISPATCH;
+        }
     }
     if (trace_cfg.all_mode) {
         fprintf(trace_fp, "%s:%ld | op=%s | pc=%ld | depth=%d | all=1",
@@ -1254,6 +1310,7 @@ PHP_RINIT_FUNCTION(opcode_tracer)
     trace_checked = 0;
     trace_active = 0;
     trace_config_reset(&trace_cfg);
+    zend_hash_init(&trace_sources, 16, NULL, NULL, 0);
     if (zm_activate_tia_flow(type, module_number) != SUCCESS) {
         return FAILURE;
     }

@@ -25,13 +25,39 @@ import httpx
 from tia.ad.login import login
 from tia.ad.opcode_trace import OpcodeTraceAdapter, TraceRequest, TraceTarget
 from tia.ad.sqlprobe import SqlProbeAdapter
-from tia.cap import trace_dataflow
+from tia.cap import domscan, trace_dataflow
 from tia.cap.flow import FlowProbe, summarize_hits
 from tia.cap.scanner import Target, load_targets, repo_root, target_dir
 from tia.inf.accounts import load_accounts
 
 MAX_PARAMS = 3
 MAX_TARGETS = 16
+
+
+OUTPUT_FUNCS = frozenset({"printf", "vprintf", "print_r", "var_dump"})
+
+
+def _tag_context(response: httpx.Response | None, tag: str) -> dict[str, Any]:
+    """The element chain that holds the tag: node path, ancestor names, fragment."""
+
+    if response is None or tag not in response.text:
+        return {}
+    if not domscan.is_html_content_type(response.headers.get("content-type", "")):
+        return {}
+    html = response.text
+    pos = html.find(tag)
+    document = domscan.parse(html)
+    node = document.node_at(pos)
+    if node is None:
+        return {}
+    fragment, truncated = domscan.chain_html(html, node, pos, pos + len(tag))
+    return {
+        "offset": pos,
+        "node_path": domscan.node_path(node),
+        "ancestors": domscan.dom_ancestors(node),
+        "fragment": fragment,
+        "truncated": truncated,
+    }
 
 
 def roll_tag() -> str:
@@ -216,7 +242,7 @@ def sweep(
                             queries.append(query)
                 for query in queries:
                     text = str(query.get("sql") or "")
-                    file_name = query.get("target_file") or ""
+                    file_name = str(query.get("target_file") or "")
                     line_no = query.get("target_line") or 0
                     if not file_name:
                         stack = str(query.get("call_stack") or "").splitlines()
@@ -228,21 +254,62 @@ def sweep(
                             except ValueError:
                                 continue
                             break
+                    if "|" in file_name:
+                        frames = [part for part in file_name.split("|") if part]
+                        file_name = frames[0] if frames else file_name
+                    offset = text.find(tag) if tag else -1
+                    snippet = (
+                        text[max(0, offset - 80): offset + len(tag) + 80] if offset >= 0 else ""
+                    )
                     statements.append(
                         {
                             "file": file_name or None,
                             "line": line_no or None,
                             "statement": text[:2000],
-                            "tag_in_statement": tag in text,
+                            "tag_in_statement": offset >= 0,
+                            "tag_offset": offset,
+                            "snippet": snippet,
                             "rows": query.get("rows"),
                         }
                     )
                 trace_snapshot = trace.read_probe(trace_id)
                 trace_text = trace_snapshot.text or ""
                 trace_hits = trace_dataflow.extract(trace_text, tag)
+                source_hits = trace_dataflow.extract_sources(trace_text)
                 tag_in_response = tag in response.text if response is not None else False
                 nodes = trace_dataflow.nodes(trace_hits)
                 tag_in_sql = any(s["tag_in_statement"] for s in statements)
+                sql_sinks = [s for s in statements if s["tag_in_statement"]]
+                output_sinks = [
+                    hit.to_dict()
+                    for hit in hits
+                    if hit.kind == "echo" or (hit.kind == "call" and hit.func in OUTPUT_FUNCS)
+                ]
+                tag_context = _tag_context(response, tag)
+                raw_dir = workdir / "raw" / tag
+                raw_dir.mkdir(parents=True, exist_ok=True)
+                (raw_dir / "request.json").write_text(
+                    json.dumps(
+                        {
+                            "kind": item["kind"],
+                            "method": item["method"],
+                            "url": item["url"],
+                            "param": item["param"],
+                            "values": values,
+                            "account": target.account,
+                            "request_headers": dict(response.request.headers) if response is not None else {},
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+                if response is not None:
+                    head = "\n".join(f"{k}: {v}" for k, v in response.headers.items())
+                    (raw_dir / "response.http").write_text(
+                        f"# status {response.status_code}\n{head}\n\n{response.text}", encoding="utf-8"
+                    )
+                (raw_dir / "trace.log").write_text(trace_text, encoding="utf-8")
                 fact = {
                     "tag": tag,
                     "request": {
@@ -256,20 +323,36 @@ def sweep(
                     "response": {
                         "status": response.status_code if response is not None else 0,
                         "bytes": len(response.content) if response is not None else 0,
+                        "content_type": response.headers.get("content-type", "") if response is not None else "",
                         "tag_in_response": tag_in_response,
+                        "tag_context": tag_context,
                         "error": error,
                     },
                     "flow": summarize_hits(hits),
                     "flow_hits": [hit.to_dict() for hit in hits[:50]],
+                    "sinks": {"xss": output_sinks, "sql": sql_sinks},
+                    "sources": [
+                        {
+                            "file": hit.file,
+                            "line": hit.line,
+                            "op": hit.op,
+                            "func": hit.func,
+                            "name": hit.name,
+                        }
+                        for hit in source_hits
+                    ],
                     "sql": statements,
                     "tag_in_sql": tag_in_sql,
                     "trace": {
                         "chars": len(trace_text),
                         "lines": len(trace_text.splitlines()),
                         "hits": len(trace_hits),
+                        "sources": len(source_hits),
                         "nodes": nodes,
                         "sequence": trace_dataflow.summarize(trace_hits, 40),
+                        "raw": str(raw_dir / "trace.log"),
                     },
+                    "raw_dir": str(raw_dir),
                 }
                 if tag_in_response or tag_in_sql:
                     node_total += len(nodes)

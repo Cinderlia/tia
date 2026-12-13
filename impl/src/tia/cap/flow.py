@@ -22,7 +22,7 @@ from tia.ad.flow_probe import (
     FlowSnapshot,
 )
 
-MAX_HITS = 500
+MAX_HITS = 5000
 _KIND = re.compile(r"^hit=(call|return|echo) (.*)$")
 _VALUE = re.compile(r'value="((?:[^"\\]|\\.)*)"')
 _FUNC = re.compile(r"func=(\S+)")
