@@ -60,6 +60,10 @@ from tia.cap.requests import (
     extract_token,
     nonces_from,
 )
+from tia.cap.runtime_view import (
+    render_diff as render_runtime_diff,
+)
+from tia.cap.runtime_view import snapshot as runtime_snapshot
 from tia.cap.schema import fetch_brief, render_brief
 from tia.cap.send import (
     RequestTemplate,
@@ -2441,6 +2445,18 @@ async def _stage_i6_accept(
             notes["verify_error"] = str(exc)
             verify = None
     found = bool(verify.get("found") if verify else False)
+    probe = notes.get("i6_probe") or {}
+    notes["runtime_inject"] = runtime_snapshot(
+        url=str(verify_url or getattr(form, "action", "") or ""),
+        method=str(notes.get("entry_method") or entry_method or "GET"),
+        http=(
+            {"status": probe.get("status")}
+            if probe.get("status") is not None
+            else {}
+        ),
+        statements=probe.get("queries"),
+        trace=notes.get("page_trace"),
+    )
     best = (verify or {}).get("best") or {}
     executable = bool(best.get("executable"))
     notes.update({"tag_in_page": found, "executable": executable, "context_kind": best.get("context_kind")})
@@ -4728,6 +4744,17 @@ async def _stage_i0_5_constraints(
             + str(last.get("table") or "?")
             + "."
             + ", ".join(str(name) for name in last.get("columns") or [])
+        )
+    runtime = render_runtime_diff(
+        notes.get("runtime_baseline"), notes.get("runtime_inject")
+    )
+    if runtime:
+        context_parts.append(
+            "RUNTIME DIFF (baseline = the trigger's read request, inject = this "
+            "case's read request; raw SQL, rows and executed points, no "
+            "interpretation):"
+            + chr(10)
+            + runtime
         )
     read_page = ""
     if isinstance(notes.get("read_evidence"), dict):

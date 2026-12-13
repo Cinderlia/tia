@@ -33,6 +33,7 @@ from tia.cap.locks import TableLocks
 from tia.cap.navigation import accept_location
 from tia.cap.probe import cleanup_case_probes
 from tia.cap.read_evidence import collect_slice_read_sql
+from tia.cap.runtime_view import snapshot as runtime_snapshot
 from tia.cap.schema import fetch_brief, render_brief
 from tia.cap.send import RequestTemplate, TemplateError, parse_template, send_request
 from tia.cap.session import renew_session
@@ -877,6 +878,16 @@ async def _stage_p1_read_page(state: _TriggerState) -> TriggerResult | None:
     state.notes["base_url"] = state.read_url
     state.notes["read_url"] = state.read_url
     state.notes["read_location"] = state.read_location.to_dict() if state.read_location else {}
+    state.notes["runtime_baseline"] = runtime_snapshot(
+        url=state.read_url,
+        method=str((state.read_location.method if state.read_location else "") or "GET"),
+        http={
+            "status": int(state.page.get("status", 0)),
+            "bytes": len(str(state.page.get("body", "")).encode("utf-8", "ignore")),
+        },
+        statements=proven.get("queries"),
+        trace=state.notes.get("page_trace"),
+    )
     state.notes["post_vars"] = post_vars
     statements = [str(item) for item in proven.get("statements") or []]
     if statements:
