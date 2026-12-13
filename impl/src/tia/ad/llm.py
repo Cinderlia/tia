@@ -33,6 +33,10 @@ _LOG = logging.getLogger(__name__)
 #: in this process: the failure mode should be probed once, not once per call.
 _STYLE_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
 
+#: Monotonic counter for the debug dump, so two calls in the same second keep
+#: their order and never overwrite each other.
+_CALL_SEQ = 0
+
 class LlmClient:
     """Small chat-completions wrapper that only ever returns a JSON object."""
 
@@ -142,10 +146,21 @@ class LlmClient:
                             # A dropped connection or a timeout is not an answer:
                             # send the very same request again before giving up.
                             _LOG.debug("llm request failed (%s): %s", attempt + 1, exc)
+                            self._dump_call(
+                                request={**payload, **style},
+                                status=None,
+                                text="",
+                                error=str(exc),
+                            )
                             if attempt >= 2:
                                 return {}
                             await asyncio.sleep(0.5 * (attempt + 1))
                             continue
+                        self._dump_call(
+                            request={**payload, **style},
+                            status=response.status_code,
+                            text=response.text or "",
+                        )
                         if response.status_code in (400, 422, 429):
                             body = response.text or ""
                             kind = classify_rejection(response.status_code, body)
@@ -208,7 +223,6 @@ class LlmClient:
                                 return {}
                             await asyncio.sleep(0.5 * (attempt + 1))
                             continue
-                        self._dump_reply(style=style, system=system, user=user, text=text)
                         if not text.strip():
                             # The endpoint answered 200 but the visible content
                             # is empty (thinking mode consumed the budget, or the
@@ -238,22 +252,46 @@ class LlmClient:
             _LOG.debug("llm guess skipped: %s", exc)
         return {}
 
-    def _dump_reply(self, *, style: dict[str, Any], system: str, user: str, text: str) -> None:
-        """Keep the raw request/reply pair when ``TIA_LLM_DEBUG`` is set."""
+    def _dump_call(
+        self,
+        *,
+        request: dict[str, Any],
+        status: int | None,
+        text: str,
+        error: str = "",
+    ) -> None:
+        """Write the raw request and the raw reply of one HTTP exchange.
+
+        ``TIA_LLM_DEBUG=1`` turns it on; ``TIA_LLM_DEBUG_DIR`` picks the folder
+        (default ``/tmp/tia-llm-debug``). Every exchange gets its own pair of
+        files so a prompt that went wrong can be read back byte for byte.
+        """
         if not os.environ.get("TIA_LLM_DEBUG"):
             return
+        global _CALL_SEQ
         directory = os.environ.get("TIA_LLM_DEBUG_DIR", "/tmp/tia-llm-debug")
         try:
             os.makedirs(directory, exist_ok=True)
+            _CALL_SEQ += 1
             stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns() % 1_000_000:06d}"
-            path = os.path.join(directory, f"{stamp}-{self.model.replace('/', '_')}.json")
-            with open(path, "w", encoding="utf-8") as handle:
+            stem = f"{_CALL_SEQ:04d}-{stamp}-{self.model.replace('/', '_').replace(' ', '_')}"
+            with open(os.path.join(directory, stem + "-request.json"), "w", encoding="utf-8") as handle:
                 json.dump(
                     {
                         "model": self.model,
-                        "style": style,
-                        "system": system,
-                        "user": user,
+                        "base_url": self.base_url,
+                        "request": request,
+                    },
+                    handle,
+                    ensure_ascii=False,
+                    indent=1,
+                )
+            with open(os.path.join(directory, stem + "-response.json"), "w", encoding="utf-8") as handle:
+                json.dump(
+                    {
+                        "model": self.model,
+                        "status": status,
+                        "error": error,
                         "reply": text,
                     },
                     handle,
