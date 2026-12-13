@@ -1,0 +1,37 @@
+# Targets for the scanner prepass (noir + katana).
+#
+# The paths are container paths: the checkout is mounted at /home/so/tia.
+# Reusable scan output is written to artifacts/<name>/ (gitignored).
+
+artifacts: artifacts
+
+targets:
+  - name: PhoenixCart
+    base_url: http://172.28.8.69:8008/PhoenixCart/
+    source: /app/PhoenixCart
+    path_prefix: /PhoenixCart/
+    accounts: artifacts/accounts/phoenix.yaml
+    account: customer
+    depth: 3
+
+  - name: dvwa
+    base_url: http://172.28.8.69:8008/dvwa/
+    source: /app/dvwa
+    path_prefix: /dvwa/
+    accounts: artifacts/accounts/dvwa.yaml
+    account: dvwa-admin
+    depth: 3
+
+  - name: bWAPP
+    base_url: http://172.28.8.69:8008/bWAPP/
+    source: /app/bWAPP
+    path_prefix: /bWAPP/
+    accounts: artifacts/accounts/bwapp.yaml
+    account: bwapp-user
+    depth: 3
+
+  - name: xvwa
+    base_url: http://172.28.8.69:8008/xvwa/
+    source: /app/xvwa
+    path_prefix: /xvwa/
+    depth: 3

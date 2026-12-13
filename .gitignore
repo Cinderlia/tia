@@ -28,6 +28,7 @@ htmlcov/
 .hypothesis/
 
 # ---- Runtime artifacts ----
+artifacts/
 impl/var/
 *.log
 logs/
