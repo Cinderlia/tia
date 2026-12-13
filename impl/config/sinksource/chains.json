@@ -1,0 +1,104 @@
+{
+  "application": "wordpress",
+  "chains": [
+    {
+      "name": "xss-direct",
+      "segments": [
+        {
+          "source": "default",
+          "sink": "Xss"
+        }
+      ]
+    },
+    {
+      "name": "xss-second-order",
+      "join": true,
+      "bridge": "wp",
+      "segments": [
+        {
+          "source": "default",
+          "sink": "sqlRead"
+        },
+        {
+          "source": "sqlRead",
+          "sink": "Xss"
+        }
+      ]
+    },
+    {
+      "name": "sqlwrite-direct",
+      "segments": [
+        {
+          "source": "default",
+          "sink": "sqlWrite"
+        }
+      ]
+    },
+    {
+      "name": "read-to-write",
+      "bridge": "wp",
+      "segments": [
+        {
+          "source": "sqlRead",
+          "sink": "sqlWriteLoose"
+        }
+      ]
+    },
+    {
+      "name": "sqlread-direct",
+      "segments": [
+        {
+          "source": "default",
+          "sink": "sqlRead"
+        }
+      ]
+    },
+    {
+      "name": "sqlwrite-second-order",
+      "join": true,
+      "bridge": "wp",
+      "segments": [
+        {
+          "source": "default",
+          "sink": "sqlRead"
+        },
+        {
+          "source": "sqlRead",
+          "sink": "sqlWriteLoose"
+        }
+      ]
+    },
+    {
+      "name": "wp-object",
+      "join": true,
+      "bridge": "wpRowToObject",
+      "segments": [
+        {
+          "source": "default",
+          "sink": "sqlRead",
+          "name": "read"
+        },
+        {
+          "source": "wpObject",
+          "sink": "Xss",
+          "name": "render"
+        }
+      ]
+    }
+  ],
+  "sink_classes": {
+    "Xss": [
+      "Xss"
+    ],
+    "sqlRead": [
+      "SqlInjection"
+    ],
+    "sqlWrite": [
+      "SqlInjection"
+    ],
+    "sqlWriteLoose": [
+      "SqlInjection"
+    ]
+  },
+  "note": "Chain vocabulary follows the slicer (navi).  'sqlRead' means a database read: for the second segment it is a source, and its sink class is the SQL read wrapper; 'sqlWrite'/'sqlWriteLoose' map to the SqlInjection sink class."
+}

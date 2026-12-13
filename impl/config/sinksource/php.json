@@ -1,0 +1,3343 @@
+{
+  "version": 1,
+  "note": "Merged from the Zipper taint specs (php only).",
+  "sources": {
+    "globals": [
+      {
+        "name": "_REQUEST"
+      },
+      {
+        "name": "_POST"
+      },
+      {
+        "name": "_GET"
+      },
+      {
+        "name": "HTTP_GET_VARS"
+      },
+      {
+        "name": "HTTP_POST_VARS"
+      },
+      {
+        "name": "HTTP_SERVER_VARS",
+        "allow_keys": [
+          "HTTP_REFERER",
+          "QUERY_STRING",
+          "PHP_SELF",
+          "argv"
+        ]
+      },
+      {
+        "name": "_SERVER",
+        "allow_keys": [
+          "HTTP_REFERER",
+          "QUERY_STRING",
+          "PHP_SELF",
+          "argv"
+        ]
+      }
+    ],
+    "functions": [
+      {
+        "name": "wp_get_original_referer"
+      },
+      {
+        "name": "get_http_origin"
+      },
+      {
+        "name": "get_search_query"
+      },
+      {
+        "name": "get_query_var"
+      },
+      {
+        "name": "wp_get_raw_referer"
+      },
+      {
+        "name": "wp_parse_auth_cookie"
+      },
+      {
+        "name": "wp_get_unapproved_comment_author_email"
+      },
+      {
+        "name": "wp_get_referer"
+      },
+      {
+        "name": "I"
+      }
+    ],
+    "methods": [
+      {
+        "typeName": null,
+        "receiverName": "$request",
+        "methodName": "getContent"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$request->query",
+        "methodName": "get"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$request->query",
+        "methodName": "all"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$request->request",
+        "methodName": "get"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$request->request",
+        "methodName": "all"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$request->cookies",
+        "methodName": "get"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$request->cookies",
+        "methodName": "all"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$request->headers",
+        "methodName": "get"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$request->headers",
+        "methodName": "all"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$request->attributes",
+        "methodName": "get"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$request->attributes",
+        "methodName": "all"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$request->files",
+        "methodName": "get"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$request->files",
+        "methodName": "all"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this->request",
+        "methodName": "getContent"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this->request->query",
+        "methodName": "get"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this->request->query",
+        "methodName": "all"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this->request->request",
+        "methodName": "get"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this->request->request",
+        "methodName": "all"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this->request->cookies",
+        "methodName": "get"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this->request->cookies",
+        "methodName": "all"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this->request->headers",
+        "methodName": "get"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this->request->headers",
+        "methodName": "all"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this->request->attributes",
+        "methodName": "get"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this->request->attributes",
+        "methodName": "all"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this->request->files",
+        "methodName": "get"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this->request->files",
+        "methodName": "all"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$request",
+        "methodName": "input"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$request",
+        "methodName": "all"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$request",
+        "methodName": "string"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$request",
+        "methodName": "boolean"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$request",
+        "methodName": "integer"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$request",
+        "methodName": "float"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$request",
+        "methodName": "json"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$request",
+        "methodName": "get"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$request",
+        "methodName": "only"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$request",
+        "methodName": "except"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$request",
+        "methodName": "validated"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$request",
+        "methodName": "header"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$request",
+        "methodName": "cookie"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$request",
+        "methodName": "query"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$request",
+        "methodName": "post"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$request",
+        "methodName": "file"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$request",
+        "methodName": "hasAny"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$request",
+        "methodName": "filled"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this->request",
+        "methodName": "input"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this->request",
+        "methodName": "all"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this->request",
+        "methodName": "string"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this->request",
+        "methodName": "boolean"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this->request",
+        "methodName": "integer"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this->request",
+        "methodName": "float"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this->request",
+        "methodName": "json"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this->request",
+        "methodName": "get"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this->request",
+        "methodName": "only"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this->request",
+        "methodName": "except"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this->request",
+        "methodName": "validated"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this->request",
+        "methodName": "header"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this->request",
+        "methodName": "cookie"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this->request",
+        "methodName": "query"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this->request",
+        "methodName": "post"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this->request",
+        "methodName": "file"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this->request",
+        "methodName": "hasAny"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this->request",
+        "methodName": "filled"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this",
+        "methodName": "input"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this",
+        "methodName": "all"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this",
+        "methodName": "string"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this",
+        "methodName": "boolean"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this",
+        "methodName": "integer"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this",
+        "methodName": "float"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this",
+        "methodName": "json"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this",
+        "methodName": "get"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this",
+        "methodName": "only"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this",
+        "methodName": "except"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this",
+        "methodName": "validated"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this",
+        "methodName": "header"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this",
+        "methodName": "cookie"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this",
+        "methodName": "query"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this",
+        "methodName": "post"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this",
+        "methodName": "file"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this",
+        "methodName": "hasAny"
+      },
+      {
+        "typeName": null,
+        "receiverName": "$this",
+        "methodName": "filled"
+      },
+      {
+        "typeName": "WP_REST_Attachments_Controller",
+        "receiverName": null,
+        "methodName": "upload_from_file"
+      },
+      {
+        "typeName": "WP_REST_Attachments_Controller",
+        "receiverName": null,
+        "methodName": "upload_from_data"
+      },
+      {
+        "typeName": "WP_Customize_Widgets",
+        "receiverName": null,
+        "methodName": "get_post_value"
+      },
+      {
+        "typeName": "WP_oEmbed_Controller",
+        "receiverName": null,
+        "methodName": "get_item"
+      },
+      {
+        "typeName": "WP_oEmbed_Controller",
+        "receiverName": null,
+        "methodName": "get_proxy_item"
+      },
+      {
+        "typeName": "WP_REST_Request",
+        "receiverName": null,
+        "methodName": "get_param"
+      },
+      {
+        "typeName": "WP_REST_Request",
+        "receiverName": null,
+        "methodName": "get_json_params"
+      },
+      {
+        "typeName": "WP_REST_Request",
+        "receiverName": null,
+        "methodName": "get_params"
+      },
+      {
+        "typeName": "WP_REST_Request",
+        "receiverName": null,
+        "methodName": "offsetGet"
+      },
+      {
+        "typeName": "WP_REST_Request",
+        "receiverName": null,
+        "methodName": "get_file_params"
+      },
+      {
+        "typeName": "WP_REST_Request",
+        "receiverName": null,
+        "methodName": "get_body"
+      },
+      {
+        "typeName": "WP_REST_Request",
+        "receiverName": null,
+        "methodName": "get_body_params"
+      },
+      {
+        "typeName": "WP_REST_Request",
+        "receiverName": null,
+        "methodName": "get_headers"
+      },
+      {
+        "typeName": "WP_REST_Request",
+        "receiverName": null,
+        "methodName": "get_query_params"
+      },
+      {
+        "typeName": "WP_REST_Request",
+        "receiverName": null,
+        "methodName": "get_header"
+      },
+      {
+        "typeName": "WP_REST_Request",
+        "receiverName": null,
+        "methodName": "get_url_params"
+      },
+      {
+        "typeName": "WP_REST_Server",
+        "receiverName": null,
+        "methodName": "get_headers"
+      },
+      {
+        "typeName": "WP_REST_Server",
+        "receiverName": null,
+        "methodName": "get_raw_data"
+      },
+      {
+        "typeName": "WP_Customize_Setting",
+        "receiverName": null,
+        "methodName": "post_value"
+      },
+      {
+        "typeName": "WP_Query",
+        "receiverName": "$wp_query",
+        "methodName": "get"
+      },
+      {
+        "typeName": "WP_Community_Events",
+        "receiverName": null,
+        "methodName": "get_unsafe_client_ip"
+      },
+      {
+        "typeName": "WP_Customize_Manager",
+        "receiverName": "$wp_customize",
+        "methodName": "post_value"
+      },
+      {
+        "typeName": "WP_Customize_Manager",
+        "receiverName": "$wp_customize",
+        "methodName": "add_dynamic_settings"
+      },
+      {
+        "typeName": "WP_Customize_Manager",
+        "receiverName": "$wp_customize",
+        "methodName": "unsanitized_post_values"
+      },
+      {
+        "receiverName": "$this->input",
+        "methodName": "get"
+      },
+      {
+        "receiverName": "$this->input",
+        "methodName": "post"
+      },
+      {
+        "receiverName": "$this->input",
+        "methodName": "cookie"
+      },
+      {
+        "receiverName": "$this->input",
+        "methodName": "server"
+      }
+    ],
+    "sql_queries": {
+      "functions": [
+        {
+          "name": "sqlQuery"
+        },
+        {
+          "name": "sqlQueryNoLog"
+        },
+        {
+          "name": "sqlQueryNoLogIgnoreError"
+        },
+        {
+          "name": "sqlStatement"
+        },
+        {
+          "name": "sqlStatementNoLog"
+        },
+        {
+          "name": "sqlStatementThrowException"
+        },
+        {
+          "name": "formFetch"
+        },
+        {
+          "name": "fetchRecords"
+        },
+        {
+          "name": "fetchSingleValue"
+        },
+        {
+          "name": "fetchTableColumn"
+        },
+        {
+          "name": "dbQuery"
+        },
+        {
+          "name": "db_select"
+        },
+        {
+          "name": "runQuery"
+        },
+        {
+          "name": "runQueryArray"
+        },
+        {
+          "name": "runQuerySingleResult"
+        },
+        {
+          "name": "mysqli_query",
+          "args": [
+            2
+          ]
+        },
+        {
+          "name": "mysqli_real_query",
+          "args": [
+            2
+          ]
+        },
+        {
+          "name": "mysqli_multi_query",
+          "args": [
+            2
+          ]
+        },
+        {
+          "name": "mysql_query",
+          "args": [
+            1
+          ]
+        },
+        {
+          "name": "pg_query",
+          "args": [
+            2
+          ]
+        },
+        {
+          "name": "pg_query_params",
+          "args": [
+            3
+          ]
+        },
+        {
+          "name": "sqlite_query",
+          "args": [
+            2
+          ]
+        },
+        {
+          "name": "mssql_query",
+          "args": [
+            2
+          ]
+        },
+        {
+          "name": "sqlsrv_query",
+          "args": [
+            2
+          ]
+        },
+        {
+          "name": "odbc_exec",
+          "args": [
+            2
+          ]
+        },
+        {
+          "name": "db2_exec",
+          "args": [
+            2
+          ]
+        }
+      ],
+      "methods": [
+        {
+          "typeName": null,
+          "receiverName": "$wpdb",
+          "methodName": "query"
+        },
+        {
+          "typeName": null,
+          "receiverName": "$wpdb",
+          "methodName": "get_results"
+        },
+        {
+          "typeName": null,
+          "receiverName": "$wpdb",
+          "methodName": "get_row"
+        },
+        {
+          "typeName": null,
+          "receiverName": "$wpdb",
+          "methodName": "get_var"
+        },
+        {
+          "typeName": null,
+          "receiverName": "$wpdb",
+          "methodName": "get_col"
+        },
+        {
+          "typeName": null,
+          "receiverName": null,
+          "methodName": "getAll"
+        },
+        {
+          "typeName": null,
+          "receiverName": null,
+          "methodName": "getRow"
+        },
+        {
+          "typeName": null,
+          "receiverName": null,
+          "methodName": "getOne"
+        },
+        {
+          "typeName": null,
+          "receiverName": null,
+          "methodName": "getAssoc"
+        },
+        {
+          "typeName": null,
+          "receiverName": null,
+          "methodName": "fetchRow"
+        },
+        {
+          "typeName": null,
+          "receiverName": null,
+          "methodName": "fetchArray"
+        },
+        {
+          "typeName": null,
+          "receiverName": null,
+          "methodName": "fetchAssoc"
+        },
+        {
+          "typeName": null,
+          "receiverName": null,
+          "methodName": "fetchRecords"
+        },
+        {
+          "typeName": null,
+          "receiverName": null,
+          "methodName": "fetchSingleValue"
+        },
+        {
+          "typeName": null,
+          "receiverName": null,
+          "methodName": "fetchTableColumn"
+        },
+        {
+          "typeName": null,
+          "receiverName": null,
+          "methodName": "runQuery"
+        },
+        {
+          "typeName": null,
+          "receiverName": null,
+          "methodName": "runQueryArray"
+        },
+        {
+          "typeName": null,
+          "receiverName": null,
+          "methodName": "runQuerySingleResult"
+        },
+        {
+          "typeName": null,
+          "receiverName": null,
+          "methodName": "query",
+          "args": [
+            1
+          ]
+        },
+        {
+          "typeName": null,
+          "receiverName": null,
+          "methodName": "prepare",
+          "args": [
+            1
+          ]
+        },
+        {
+          "typeName": null,
+          "receiverName": null,
+          "methodName": "execute",
+          "args": []
+        },
+        {
+          "typeName": null,
+          "receiverName": null,
+          "methodName": "exec",
+          "args": [
+            1
+          ]
+        },
+        {
+          "typeName": null,
+          "receiverName": null,
+          "methodName": "fetch",
+          "args": []
+        },
+        {
+          "typeName": null,
+          "receiverName": null,
+          "methodName": "fetchAll",
+          "args": []
+        },
+        {
+          "typeName": null,
+          "receiverName": null,
+          "methodName": "fetch_assoc",
+          "args": []
+        },
+        {
+          "typeName": null,
+          "receiverName": null,
+          "methodName": "fetch_row",
+          "args": []
+        },
+        {
+          "typeName": null,
+          "receiverName": null,
+          "methodName": "fetch_array",
+          "args": []
+        },
+        {
+          "typeName": null,
+          "receiverName": null,
+          "methodName": "fetch_object",
+          "args": []
+        },
+        {
+          "typeName": null,
+          "receiverName": null,
+          "methodName": "fetchColumn",
+          "args": []
+        },
+        {
+          "typeName": null,
+          "receiverName": null,
+          "methodName": "get_row",
+          "args": null
+        },
+        {
+          "typeName": null,
+          "receiverName": null,
+          "methodName": "get_results",
+          "args": null
+        },
+        {
+          "typeName": null,
+          "receiverName": null,
+          "methodName": "get_var",
+          "args": null
+        },
+        {
+          "typeName": null,
+          "receiverName": null,
+          "methodName": "get_col",
+          "args": null
+        }
+      ]
+    },
+    "origins": {
+      "builtin": {
+        "globals": 7,
+        "functions": 0,
+        "methods": 80
+      },
+      "wordpress": {
+        "globals": 0,
+        "functions": 8,
+        "methods": 24
+      },
+      "codeigniter": {
+        "globals": 0,
+        "functions": 0,
+        "methods": 4
+      },
+      "thinkphp": {
+        "globals": 0,
+        "functions": 1,
+        "methods": 0
+      },
+      "custom": {
+        "globals": 7,
+        "functions": 0,
+        "methods": 0
+      }
+    }
+  },
+  "sinks": {
+    "classes": {
+      "Xss": {
+        "functions": [
+          {
+            "name": "echo"
+          },
+          {
+            "name": "print",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "print_r",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "exit",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "die",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "printf"
+          },
+          {
+            "name": "vprintf"
+          },
+          {
+            "name": "trigger_error",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "user_error",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "odbc_result_all",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "ovrimos_result_all",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "ifx_htmltbl_result",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "var_dump",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "var_export",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "highlight_string",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "readfile",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "fpassthru",
+            "args": [
+              1
+            ]
+          }
+        ],
+        "methods": [
+          {
+            "methodName": "view",
+            "receiverName": "$this->load",
+            "args": [
+              2
+            ]
+          }
+        ]
+      },
+      "CmdInjection": {
+        "functions": [
+          {
+            "name": "backticks",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "exec",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "expect_popen",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "passthru",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "pcntl_exec",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "popen",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "proc_open",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "shell_exec",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "system",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "mail",
+            "args": [
+              5
+            ]
+          },
+          {
+            "name": "mb_send_mail",
+            "args": [
+              5
+            ]
+          },
+          {
+            "name": "w32api_invoke_function",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "w32api_register_function",
+            "args": [
+              2
+            ]
+          }
+        ],
+        "methods": []
+      },
+      "CodeInjection": {
+        "functions": [
+          {
+            "name": "fputs",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "file_put_contents",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "assert",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "create_function",
+            "args": [
+              1,
+              2
+            ]
+          },
+          {
+            "name": "eval",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "mb_ereg_replace",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "mb_eregi_replace",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "preg_filter",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "preg_replace",
+            "args": [
+              2
+            ]
+          }
+        ],
+        "methods": []
+      },
+      "SqlInjection": {
+        "functions": [
+          {
+            "name": "dba_open",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "dba_popen",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "dba_insert",
+            "args": [
+              1,
+              2
+            ]
+          },
+          {
+            "name": "dba_fetch",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "dba_delete",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "dbx_query",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "odbc_do",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "odbc_exec",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "odbc_execute",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "db2_exec",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "db2_execute",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "fbsql_db_query",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "fbsql_query",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "ibase_query",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "ibase_execute",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "ifx_query",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "ifx_do",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "ingres_query",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "ingres_execute",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "ingres_unbuffered_query",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "msql_db_query",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "msql_query",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "msql",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "mssql_query",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "mssql_execute",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "mysql_db_query",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "mysql_query",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "mysql_unbuffered_query",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "mysqli_stmt_execute",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "mysqli_query",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "mysqli_real_query",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "mysqli_master_query",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "mysqli_multi_query",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "oci_execute",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "ociexecute",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "ovrimos_exec",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "ovrimos_execute",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "ora_do",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "ora_exec",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "pg_query",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "pg_send_query",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "pg_send_query_params",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "pg_send_prepare",
+            "args": [
+              3
+            ]
+          },
+          {
+            "name": "pg_prepare",
+            "args": [
+              3
+            ]
+          },
+          {
+            "name": "sqlite_open",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "sqlite_popen",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "sqlite_array_query",
+            "args": [
+              1,
+              2
+            ]
+          },
+          {
+            "name": "arrayQuery",
+            "args": [
+              1,
+              2
+            ]
+          },
+          {
+            "name": "singleQuery",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "sqlite_query",
+            "args": [
+              1,
+              2
+            ]
+          },
+          {
+            "name": "sqlite_exec",
+            "args": [
+              1,
+              2
+            ]
+          },
+          {
+            "name": "sqlite_single_query",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "sqlite_unbuffered_query",
+            "args": [
+              1,
+              2
+            ]
+          },
+          {
+            "name": "sybase_query",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "sybase_unbuffered_query",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "drop_index",
+            "args": [
+              1,
+              2
+            ]
+          },
+          {
+            "name": "maybe_drop_column",
+            "args": [
+              1,
+              3
+            ]
+          },
+          {
+            "name": "dbDelta",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "maybe_create_table",
+            "args": [
+              2
+            ]
+          }
+        ],
+        "methods": [
+          {
+            "typeName": "PDO",
+            "methodName": "query",
+            "args": [
+              1
+            ]
+          },
+          {
+            "typeName": "PDO",
+            "methodName": "exec",
+            "args": [
+              1
+            ]
+          },
+          {
+            "typeName": "mysqli",
+            "methodName": "query",
+            "args": [
+              1
+            ]
+          },
+          {
+            "typeName": "mysqli",
+            "methodName": "real_query",
+            "args": [
+              1
+            ]
+          },
+          {
+            "typeName": "mysqli",
+            "methodName": "multi_query",
+            "args": [
+              1
+            ]
+          },
+          {
+            "typeName": "wpdb",
+            "receiverName": "$wpdb",
+            "methodName": "replace",
+            "args": [
+              1
+            ]
+          },
+          {
+            "typeName": "wpdb",
+            "receiverName": "$wpdb",
+            "methodName": "insert",
+            "args": [
+              1
+            ]
+          },
+          {
+            "typeName": "wpdb",
+            "receiverName": "$wpdb",
+            "methodName": "update",
+            "args": [
+              1
+            ]
+          },
+          {
+            "typeName": "wpdb",
+            "receiverName": "$wpdb",
+            "methodName": "delete",
+            "args": [
+              1
+            ]
+          },
+          {
+            "typeName": "wpdb",
+            "receiverName": "$wpdb",
+            "methodName": "query",
+            "args": [
+              1
+            ]
+          },
+          {
+            "typeName": "wpdb",
+            "receiverName": "$wpdb",
+            "methodName": "get_var",
+            "args": [
+              1
+            ]
+          },
+          {
+            "typeName": "wpdb",
+            "receiverName": "$wpdb",
+            "methodName": "get_col",
+            "args": [
+              1
+            ]
+          },
+          {
+            "typeName": "wpdb",
+            "receiverName": "$wpdb",
+            "methodName": "get_results",
+            "args": [
+              1
+            ]
+          },
+          {
+            "typeName": "wpdb",
+            "receiverName": "$wpdb",
+            "methodName": "get_row",
+            "args": [
+              1
+            ]
+          },
+          {
+            "typeName": "wpdb",
+            "receiverName": "$wpdb",
+            "methodName": "_insert_replace_helper",
+            "args": [
+              1
+            ]
+          },
+          {
+            "methodName": "query",
+            "args": [
+              1
+            ]
+          },
+          {
+            "methodName": "simple_query",
+            "receiverName": "$this->db",
+            "args": [
+              1
+            ]
+          },
+          {
+            "methodName": "select",
+            "receiverName": "$this->db",
+            "args": [
+              1
+            ]
+          },
+          {
+            "methodName": "from",
+            "receiverName": "$this->db",
+            "args": [
+              1
+            ]
+          },
+          {
+            "methodName": "where",
+            "receiverName": "$this->db",
+            "args": [
+              1
+            ]
+          }
+        ]
+      },
+      "FileInclusion": {
+        "functions": [
+          {
+            "name": "include",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "include_once",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "require",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "require_once",
+            "args": [
+              1
+            ]
+          }
+        ],
+        "methods": []
+      },
+      "FileManipulation": {
+        "functions": [
+          {
+            "name": "fputs",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "file_put_contents",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "fopen",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "file_get_contents",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "readfile",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "file",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "copy",
+            "args": [
+              1,
+              2
+            ]
+          },
+          {
+            "name": "rename",
+            "args": [
+              1,
+              2
+            ]
+          },
+          {
+            "name": "move_uploaded_file",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "chdir",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "chmod",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "chown",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "chgrp",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "mkdir",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "rmdir",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "symlink",
+            "args": [
+              1,
+              2
+            ]
+          },
+          {
+            "name": "link",
+            "args": [
+              1,
+              2
+            ]
+          },
+          {
+            "name": "touch",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "gzfile",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "gzopen",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "readgzfile",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "finfo_file",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "wp_delete_file",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "unzip_file",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "wp_handle_upload",
+            "args": [
+              1
+            ]
+          }
+        ],
+        "methods": [
+          {
+            "typeName": "finfo",
+            "methodName": "file",
+            "args": [
+              1
+            ]
+          },
+          {
+            "typeName": "WP_Filesystem_Base",
+            "receiverName": "$wp_filesystem",
+            "methodName": "chdir",
+            "args": [
+              1
+            ]
+          },
+          {
+            "typeName": "WP_Filesystem_Base",
+            "receiverName": "$wp_filesystem",
+            "methodName": "chgrp",
+            "args": [
+              1
+            ]
+          },
+          {
+            "typeName": "WP_Filesystem_Base",
+            "receiverName": "$wp_filesystem",
+            "methodName": "chmod",
+            "args": [
+              1
+            ]
+          },
+          {
+            "typeName": "WP_Filesystem_Base",
+            "receiverName": "$wp_filesystem",
+            "methodName": "chown",
+            "args": [
+              1
+            ]
+          },
+          {
+            "typeName": "WP_Filesystem_Base",
+            "receiverName": "$wp_filesystem",
+            "methodName": "copy",
+            "args": [
+              1,
+              2
+            ]
+          },
+          {
+            "typeName": "WP_Filesystem_Base",
+            "receiverName": "$wp_filesystem",
+            "methodName": "delete",
+            "args": [
+              1
+            ]
+          },
+          {
+            "typeName": "WP_Filesystem_Base",
+            "receiverName": "$wp_filesystem",
+            "methodName": "mkdir",
+            "args": [
+              1
+            ]
+          },
+          {
+            "typeName": "WP_Filesystem_Base",
+            "receiverName": "$wp_filesystem",
+            "methodName": "move",
+            "args": [
+              1,
+              2
+            ]
+          },
+          {
+            "typeName": "WP_Filesystem_Base",
+            "receiverName": "$wp_filesystem",
+            "methodName": "put_contents",
+            "args": [
+              2
+            ]
+          },
+          {
+            "typeName": "WP_Filesystem_Base",
+            "receiverName": "$wp_filesystem",
+            "methodName": "rmdir",
+            "args": [
+              1
+            ]
+          },
+          {
+            "typeName": "WP_Filesystem_Base",
+            "receiverName": "$wp_filesystem",
+            "methodName": "touch",
+            "args": [
+              1
+            ]
+          },
+          {
+            "typeName": "WP_Filesystem_Base",
+            "receiverName": "$wp_filesystem",
+            "methodName": "get_contents",
+            "args": [
+              1
+            ]
+          },
+          {
+            "typeName": "WP_Filesystem_Base",
+            "receiverName": "$wp_filesystem",
+            "methodName": "get_contents_array",
+            "args": [
+              1
+            ]
+          }
+        ]
+      },
+      "ObjectInjection": {
+        "functions": [
+          {
+            "name": "unserialize",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "maybe_unserialize",
+            "args": [
+              1
+            ]
+          }
+        ],
+        "methods": []
+      },
+      "Ssrf": {
+        "functions": [
+          {
+            "name": "file_get_contents",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "readfile",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "file",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "filesize",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "copy",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "touch",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "gzfile",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "gzopen",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "readgzfile",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "mime_content_type",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "fsockopen",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "pfsockopen",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "curl_init",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "get_headers",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "fopen",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "simplexml_load_file",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "exif_read_data",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "exif_imagetype",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "getimagesize",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "imagecreatefrombmp",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "imagecreatefromgd",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "imagecreatefromgd2",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "imagecreatefromgd2part",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "imagecreatefromgif",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "imagecreatefromjpeg",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "imagecreatefrompng",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "imagecreatefromwbmp",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "imagecreatefromwebp",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "imagecreatefromxbm",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "imagecreatefromxpm",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "imageloadfont",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "get_meta_tags",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "php_strip_whitespace",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "highlight_file",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "error_log",
+            "args": [
+              3
+            ]
+          },
+          {
+            "name": "scandir",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "is_readable",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "filemtime",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "filetype",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "filegroup",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "fileowner",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "is_link",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "parse_ini_file",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "is_executable",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "file_put_contents",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "file_exists",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "fileatime",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "is_dir",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "is_file",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "is_writable",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "is_writeable",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "filectime",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "fileinode",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "fileperms",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "lstat",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "stat",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "mkdir",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "rmdir",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "lchgrp",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "chgrp",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "lchown",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "chmod",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "chown",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "rename",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "stream_socket_client",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "mysqli_connect",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "pg_connect",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "md5_file",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "sha1_file",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "hash_file",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "hash_update_file",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "tidy_parse_file",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "tidy_repair_file",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "finfo_file",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "socket_connect",
+            "args": [
+              2
+            ]
+          },
+          {
+            "name": "ftp_connect",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "include",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "include_once",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "require",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "require_once",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "wp_remote_get",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "wp_remote_post",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "wp_remote_request",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "wp_remote_head",
+            "args": [
+              1
+            ]
+          }
+        ],
+        "methods": [
+          {
+            "typeName": "DOMDocument",
+            "methodName": "load",
+            "args": [
+              1
+            ]
+          },
+          {
+            "typeName": "DOMDocument",
+            "methodName": "loadHTMLFile",
+            "args": [
+              1
+            ]
+          },
+          {
+            "typeName": "XMLReader",
+            "methodName": "open",
+            "args": [
+              1
+            ]
+          },
+          {
+            "typeName": "tidy",
+            "methodName": "parseFile",
+            "args": [
+              1
+            ]
+          },
+          {
+            "typeName": "tidy",
+            "methodName": "repairFile",
+            "args": [
+              1
+            ]
+          },
+          {
+            "typeName": "finfo",
+            "methodName": "file",
+            "args": [
+              1
+            ]
+          },
+          {
+            "typeName": "SoapClient",
+            "methodName": "__construct",
+            "args": [
+              2
+            ]
+          },
+          {
+            "typeName": "PDO",
+            "methodName": "__construct",
+            "args": [
+              1
+            ]
+          }
+        ]
+      },
+      "LogicFlaws": {
+        "functions": [
+          {
+            "name": "add_user_meta",
+            "args": [
+              2,
+              3
+            ]
+          },
+          {
+            "name": "update_user_meta",
+            "args": [
+              2,
+              3
+            ]
+          },
+          {
+            "name": "wp_insert_user",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "wp_update_user",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "wp_set_password",
+            "args": [
+              1,
+              2
+            ]
+          },
+          {
+            "name": "reset_password",
+            "args": [
+              1,
+              2
+            ]
+          },
+          {
+            "name": "add_option",
+            "args": [
+              1,
+              2
+            ]
+          },
+          {
+            "name": "update_option",
+            "args": [
+              1,
+              2
+            ]
+          },
+          {
+            "name": "add_site_option",
+            "args": [
+              1,
+              2
+            ]
+          },
+          {
+            "name": "update_site_option",
+            "args": [
+              1,
+              2
+            ]
+          },
+          {
+            "name": "wp_set_auth_cookie",
+            "args": [
+              1
+            ]
+          },
+          {
+            "name": "wp_set_current_user",
+            "args": [
+              1
+            ]
+          }
+        ],
+        "methods": [
+          {
+            "typeName": "WP_User",
+            "methodName": "add_role",
+            "args": [
+              1
+            ]
+          },
+          {
+            "typeName": "WP_User",
+            "methodName": "set_role",
+            "args": [
+              1
+            ]
+          }
+        ]
+      }
+    },
+    "origins": {
+      "builtin": [
+        "CmdInjection",
+        "CodeInjection",
+        "FileInclusion",
+        "FileManipulation",
+        "ObjectInjection",
+        "SqlInjection",
+        "Ssrf",
+        "Xss"
+      ],
+      "wordpress": [
+        "FileManipulation",
+        "LogicFlaws",
+        "ObjectInjection",
+        "SqlInjection",
+        "Ssrf"
+      ],
+      "codeigniter": [
+        "CmdInjection",
+        "CodeInjection",
+        "FileInclusion",
+        "SqlInjection",
+        "Xss"
+      ]
+    }
+  },
+  "sanitizers": {
+    "builtin": {
+      "typeSanitizer": [
+        "<operator>.plus",
+        "<operator>.minus",
+        "<operator>.multiplication",
+        "<operator>.division",
+        "<operator>.modulo",
+        "<operator>.cast",
+        "<operator>.equals",
+        "<operator>.notEquals",
+        "<operator>.identical",
+        "<operator>.notIdentical",
+        "<operator>.spaceship",
+        "constant",
+        "define",
+        "empty",
+        "is_bool",
+        "is_double",
+        "is_float",
+        "is_real",
+        "is_long",
+        "is_int",
+        "is_integer",
+        "is_null",
+        "is_numeric",
+        "is_finite",
+        "is_infinite",
+        "isset",
+        "ctype_alnum",
+        "ctype_alpha",
+        "ctype_cntrl",
+        "ctype_digit",
+        "ctype_xdigit",
+        "ctype_upper",
+        "ctype_lower",
+        "ctype_space",
+        "in_array",
+        "intval",
+        "floatval",
+        "doubleval",
+        "round",
+        "floor",
+        "strlen",
+        "strrpos",
+        "strpos",
+        "strftime",
+        "strtotime",
+        "md5",
+        "md5_file",
+        "sha1",
+        "sha1_file",
+        "crypt",
+        "crc32",
+        "hash",
+        "mhash",
+        "hash_hmac",
+        "password_hash",
+        "sizeof",
+        "count",
+        "levenshtein",
+        "abs",
+        "bindec",
+        "decbin",
+        "dechex",
+        "decoct",
+        "hexdec",
+        "rand",
+        "metaphone",
+        "tempnam",
+        "soundex",
+        "money_format",
+        "number_format",
+        "date_format",
+        "filetype",
+        "nl_langinfo",
+        "getservbyport",
+        "getprotobynumber",
+        "filesize",
+        "mktime",
+        "is_writable"
+      ],
+      "genericSanitizer": [
+        "dirname",
+        "number_format",
+        "date",
+        "filter_var",
+        "filter_input",
+        "gettype",
+        "filterVar",
+        "filterInput",
+        "escapeAttribute",
+        "escapeHTML",
+        "escapeHtml",
+        "escapeHTMLAttribute",
+        "escapeHtmlAttribute",
+        "esc_html",
+        "esc_attr",
+        "esc_url",
+        "esc_url_raw",
+        "esc_textarea",
+        "esc_js",
+        "esc_html__",
+        "esc_attr__",
+        "esc_html_e",
+        "esc_attr_e",
+        "wp_kses",
+        "wp_kses_post",
+        "wp_kses_data",
+        "sanitize_text_field",
+        "sanitize_textarea_field",
+        "sanitize_email",
+        "sanitize_key",
+        "sanitize_title",
+        "sanitize_user",
+        "sanitize_file_name",
+        "wp_strip_all_tags"
+      ],
+      "vulnSanitizer": {
+        "Xss": {
+          "functions": [
+            "htmlspecialchars",
+            "htmlentities",
+            "strip_tags",
+            "rawurlencode",
+            "urlencode"
+          ],
+          "methods": [],
+          "regexes": [
+            "/[<>]/",
+            "/[^a-zA-Z_]/",
+            "/^0-9a-zA-Z_/"
+          ]
+        },
+        "CmdInjection": {
+          "functions": [
+            "escapeshellarg",
+            "escapeshellcmd"
+          ],
+          "methods": [],
+          "regexes": []
+        },
+        "SqlInjection": {
+          "functions": [
+            "addslashes",
+            "mysqli_real_escape_string",
+            "mysqli_escape_string",
+            "mysql_escape_string"
+          ],
+          "methods": [
+            {
+              "typeName": "mysqli",
+              "methodName": "escape_string"
+            },
+            {
+              "typeName": "mysqli",
+              "methodName": "real_escape_string"
+            }
+          ],
+          "regexes": []
+        },
+        "FileInclusion": {
+          "functions": [
+            "dirname",
+            "basename"
+          ],
+          "methods": [],
+          "regexes": [
+            "/[^a-zA-Z_]/",
+            "/[^a-z0-9_]/"
+          ]
+        }
+      }
+    },
+    "wordpress": {
+      "typeSanitizer": [
+        "wp_localize_script",
+        "absint",
+        "rest_sanitize_boolean",
+        "is_email",
+        "validate_file",
+        "validate_plugin"
+      ],
+      "genericSanitizer": [
+        "rest_sanitize_value_from_schema",
+        "rest_sanitize_request_arg",
+        "sanitize_option",
+        "sanitize_meta",
+        "sanitize_term_field",
+        "_deep_replace",
+        "_get_plugin_data_markup_translate",
+        "antispambot",
+        "get_term_to_edit",
+        "number_format_i18n",
+        "rest_parse_request_arg",
+        "sanitize_category",
+        "sanitize_category_field",
+        "sanitize_email",
+        "sanitize_hex_color",
+        "sanitize_hex_color_no_hash",
+        "sanitize_key",
+        "sanitize_mime_type",
+        "sanitize_post",
+        "sanitize_meta",
+        "sanitize_term",
+        "sanitize_term_field",
+        "sanitize_text_field",
+        "sanitize_textarea_field",
+        "sanitize_title",
+        "sanitize_title_with_dashes",
+        "sanitize_title_for_query",
+        "sanitize_user",
+        "remove_query_arg",
+        "maybe_hash_hex_color",
+        "sync_category_tag_slugs",
+        "taxonomy_meta_box_sanitize_cb_checkboxes",
+        "taxonomy_meta_box_sanitize_cb_input",
+        "twentyfifteen_sanitize_color_scheme",
+        "twentyfourteen_sanitize_layout",
+        "twentyseventeen_sanitize_colorscheme",
+        "twentyseventeen_sanitize_page_layout",
+        "twentysixteen_sanitize_color_scheme",
+        "twentyeleven_theme_options_validate",
+        "twentynineteen_sanitize_color_option",
+        "urlencode_deep",
+        "wp_check_invalid_utf8",
+        "wp_json_encode",
+        "wp_parse_list",
+        "wp_parse_slug_list",
+        "wp_sanitize_redirect",
+        "wp_staticize_emoji"
+      ],
+      "vulnSanitizer": {
+        "Xss": {
+          "functions": [
+            "attribute_escape",
+            "convert_chars",
+            "esc_attr",
+            "esc_attr__",
+            "esc_attr_e",
+            "esc_attr_x",
+            "esc_html",
+            "esc_html__",
+            "esc_html_e",
+            "esc_html_x",
+            "esc_js",
+            "esc_textarea",
+            "esc_url",
+            "esc_url_raw",
+            "esc_xml",
+            "filter_block_content",
+            "filter_block_kses",
+            "filter_block_kses_value",
+            "format_for_editor",
+            "format_to_edit",
+            "funky_javascript_fix",
+            "htmlentities2",
+            "js_escape",
+            "balanceTags",
+            "force_balance_tags",
+            "clean_url",
+            "ent2ncr",
+            "the_title_attribute",
+            "wp_filter_post_kses",
+            "wp_kses_attr",
+            "wp_kses_attr_check",
+            "wp_kses_hair",
+            "wp_kses_hook",
+            "wp_kses_post_deep",
+            "wp_kses_split",
+            "wp_kses_stripslashes",
+            "sanitize_html_class",
+            "sanitize_url",
+            "tag_escape",
+            "wp_check_jsonp_callback",
+            "wp_htmledit_pre",
+            "wp_kses",
+            "wp_kses_allowed_html",
+            "wp_kses_bad_protocol",
+            "wp_kses_bad_protocol_once",
+            "wp_kses_data",
+            "wp_kses_decode_entities",
+            "wp_kses_js_entities",
+            "wp_kses_named_entities",
+            "wp_kses_no_null",
+            "wp_kses_normalize_entities",
+            "wp_kses_normalize_entities2",
+            "wp_kses_normalize_entities3",
+            "wp_kses_post",
+            "wp_kses_split2",
+            "wp_pre_kses_block_attributes",
+            "wp_filter_nohtml_kses",
+            "wp_filter_oembed_result",
+            "wp_specialchars",
+            "wp_strip_all_tags"
+          ],
+          "methods": [
+            {
+              "typeName": "SimplePie_Item",
+              "receiverName": null,
+              "methodName": "sanitize"
+            },
+            {
+              "typeName": "WP_Theme",
+              "receiverName": null,
+              "methodName": "sanitize_header"
+            },
+            {
+              "typeName": "WP_SimplePie_Sanitize_KSES",
+              "receiverName": null,
+              "methodName": "sanitize"
+            },
+            {
+              "typeName": "SimplePie_Sanitize",
+              "receiverName": null,
+              "methodName": "sanitize"
+            },
+            {
+              "typeName": "WP_Widget_Media",
+              "receiverName": null,
+              "methodName": "sanitize_token_list"
+            },
+            {
+              "typeName": "Text_Diff_Renderer_inline",
+              "receiverName": null,
+              "methodName": "_encode"
+            }
+          ],
+          "regexes": []
+        },
+        "SqlInjection": {
+          "functions": [
+            "esc_sql",
+            "like_escape",
+            "sanitize_sql_orderby"
+          ],
+          "methods": [
+            {
+              "typeName": "wpdb",
+              "receiverName": "$wpdb",
+              "methodName": "prepare",
+              "excludeArgs": [
+                1
+              ]
+            },
+            {
+              "typeName": "wpdb",
+              "receiverName": "$wpdb",
+              "methodName": "esc_like"
+            },
+            {
+              "typeName": "wpdb",
+              "receiverName": "$wpdb",
+              "methodName": "escape"
+            },
+            {
+              "typeName": "wpdb",
+              "receiverName": "$wpdb",
+              "methodName": "escape_by_ref"
+            },
+            {
+              "typeName": "wpdb",
+              "receiverName": "$wpdb",
+              "methodName": "strip_invalid_text"
+            },
+            {
+              "typeName": "wpdb",
+              "receiverName": "$wpdb",
+              "methodName": "strip_invalid_text_for_column"
+            },
+            {
+              "typeName": "wpdb",
+              "receiverName": "$wpdb",
+              "methodName": "strip_invalid_text_from_query"
+            },
+            {
+              "typeName": "wpdb",
+              "receiverName": "$wpdb",
+              "methodName": "_real_escape"
+            },
+            {
+              "typeName": "wpdb",
+              "receiverName": "$wpdb",
+              "methodName": "_escape"
+            },
+            {
+              "typeName": "wpdb",
+              "receiverName": "$wpdb",
+              "methodName": "_weak_escape"
+            }
+          ],
+          "regexes": []
+        },
+        "FileInclusion": {
+          "functions": [
+            "sanitize_file_name"
+          ],
+          "methods": [],
+          "regexes": []
+        },
+        "FileManipulation": {
+          "functions": [
+            "sanitize_file_name"
+          ],
+          "methods": [],
+          "regexes": []
+        },
+        "Ssrf": {
+          "functions": [
+            "sanitize_file_name",
+            "wp_safe_remote_get",
+            "wp_safe_remote_post",
+            "wp_safe_remote_request",
+            "wp_safe_remote_head"
+          ],
+          "methods": [],
+          "regexes": []
+        }
+      }
+    },
+    "codeigniter": {
+      "typeSanitizer": [
+        "is_php",
+        "is_really_writable"
+      ],
+      "genericSanitizer": [],
+      "vulnSanitizer": {
+        "Xss": {
+          "functions": [
+            "html_escape"
+          ],
+          "methods": [
+            {
+              "receiverName": "$this->security",
+              "methodName": "xss_clean"
+            },
+            {
+              "receiverName": "$this",
+              "methodName": "escape"
+            }
+          ],
+          "regexes": []
+        },
+        "CmdInjection": {
+          "functions": [],
+          "methods": [
+            {
+              "receiverName": "$this->db",
+              "methodName": "escape"
+            },
+            {
+              "receiverName": "$this->db",
+              "methodName": "escape_str"
+            },
+            {
+              "receiverName": "$this->db",
+              "methodName": "escape_like_str"
+            }
+          ],
+          "regexes": []
+        },
+        "SqlInjection": {
+          "functions": [],
+          "methods": [
+            {
+              "receiverName": "$this->db",
+              "methodName": "escape"
+            },
+            {
+              "receiverName": "$this->db",
+              "methodName": "escape_str"
+            },
+            {
+              "receiverName": "$this->db",
+              "methodName": "escape_like_str"
+            }
+          ],
+          "regexes": []
+        },
+        "FileInclusion": {
+          "functions": [],
+          "methods": [],
+          "regexes": []
+        }
+      }
+    },
+    "ecommerce-codeigniter-bootstrap": {
+      "typeSanitizer": [],
+      "genericSanitizer": [],
+      "vulnSanitizer": {
+        "Xss": {
+          "functions": [],
+          "methods": [],
+          "regexes": []
+        },
+        "CmdInjection": {
+          "functions": [],
+          "methods": [],
+          "regexes": []
+        },
+        "SqlInjection": {
+          "functions": [],
+          "methods": [
+            {
+              "receiverName": "$this->db",
+              "methodName": "where"
+            }
+          ],
+          "regexes": []
+        },
+        "FileInclusion": {
+          "functions": [],
+          "methods": [],
+          "regexes": []
+        }
+      }
+    },
+    "joomla": {
+      "typeSanitizer": [],
+      "genericSanitizer": [],
+      "vulnSanitizer": {
+        "Xss": {
+          "functions": [
+            "_"
+          ],
+          "methods": [
+            {
+              "receiverName": "$request",
+              "methodName": "getCmd"
+            }
+          ],
+          "regexes": []
+        },
+        "CmdInjection": {
+          "functions": [],
+          "methods": [],
+          "regexes": []
+        },
+        "SqlInjection": {
+          "functions": [],
+          "methods": [],
+          "regexes": []
+        },
+        "FileInclusion": {
+          "functions": [],
+          "methods": [],
+          "regexes": []
+        }
+      }
+    },
+    "oscommerce2": {
+      "typeSanitizer": [],
+      "genericSanitizer": [
+        "display_links",
+        "zen_db_prepare_input"
+      ],
+      "vulnSanitizer": {
+        "Xss": {
+          "functions": [
+            "zen_parse_input_field_data",
+            "tep_output_string_protected",
+            "tep_output_string"
+          ],
+          "methods": [],
+          "regexes": []
+        },
+        "CmdInjection": {
+          "functions": [],
+          "methods": [],
+          "regexes": []
+        },
+        "SqlInjection": {
+          "functions": [],
+          "methods": [],
+          "regexes": []
+        },
+        "FileInclusion": {
+          "functions": [],
+          "methods": [],
+          "regexes": []
+        }
+      }
+    },
+    "zencart": {
+      "typeSanitizer": [],
+      "genericSanitizer": [
+        "zen_db_input"
+      ],
+      "vulnSanitizer": {
+        "Xss": {
+          "functions": [
+            "zen_draw_hidden_field",
+            "zen_image"
+          ],
+          "methods": [],
+          "regexes": []
+        },
+        "CmdInjection": {
+          "functions": [],
+          "methods": [],
+          "regexes": []
+        },
+        "SqlInjection": {
+          "functions": [],
+          "methods": [
+            {
+              "receiverName": "$db",
+              "methodName": "bindVars"
+            },
+            {
+              "receiverName": "$this",
+              "methodName": "getBindVarValue"
+            }
+          ],
+          "regexes": []
+        },
+        "FileInclusion": {
+          "functions": [],
+          "methods": [],
+          "regexes": []
+        }
+      }
+    }
+  }
+}
