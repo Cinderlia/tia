@@ -34,7 +34,6 @@ MAX_PARAMS = 3
 MAX_TARGETS = 16
 
 
-OUTPUT_FUNCS = frozenset({"printf", "vprintf", "print_r", "var_dump"})
 
 
 def _tag_context(response: httpx.Response | None, tag: str) -> dict[str, Any]:
@@ -200,6 +199,7 @@ def sweep(
     discarded = 0
     node_total = 0
     node_max = 0
+    trimmed_total = 0
     with httpx.Client(cookies=session.cookies, follow_redirects=True, timeout=timeout) as client, \
             facts_path.open("w", encoding="utf-8") as sink, \
             dropped_path.open("w", encoding="utf-8") as dropped:
@@ -283,9 +283,20 @@ def sweep(
                 output_sinks = [
                     hit.to_dict()
                     for hit in hits
-                    if hit.kind == "echo" or (hit.kind == "call" and hit.func in OUTPUT_FUNCS)
+                    if hit.kind == "echo" or (hit.kind == "call" and hit.func in trace_dataflow.OUTPUT_FUNCS)
                 ]
                 tag_context = _tag_context(response, tag)
+                extra_sink_keys = [
+                    f"{s['file']}:{s['line']}"
+                    for s in sql_sinks
+                    if s.get("file") and s.get("line")
+                ]
+                window = trace_dataflow.trim(
+                    trace_text,
+                    tag,
+                    extra_sink_keys,
+                    param=str(item.get("param") or ""),
+                )
                 raw_dir = workdir / "raw" / tag
                 raw_dir.mkdir(parents=True, exist_ok=True)
                 (raw_dir / "request.json").write_text(
@@ -349,6 +360,14 @@ def sweep(
                         "hits": len(trace_hits),
                         "sources": len(source_hits),
                         "nodes": nodes,
+                        "window": {
+                            "start_seq": window.start_seq,
+                            "first_source": window.first_source,
+                            "last_sink": window.last_sink,
+                            "kept": window.kept,
+                            "total": window.total,
+                            "nodes": window.nodes,
+                        },
                         "sequence": trace_dataflow.summarize(trace_hits, 40),
                         "raw": str(raw_dir / "trace.log"),
                     },
@@ -357,6 +376,7 @@ def sweep(
                 if tag_in_response or tag_in_sql:
                     node_total += len(nodes)
                     node_max = max(node_max, len(nodes))
+                    trimmed_total += len(window.nodes)
                     sink.write(json.dumps(fact, ensure_ascii=False) + "\n")
                     written += 1
                 else:
@@ -373,6 +393,7 @@ def sweep(
         "dropped": discarded,
         "nodes_avg": round(node_total / written, 1) if written else 0,
         "nodes_max": node_max,
+        "nodes_trimmed_avg": round(trimmed_total / written, 1) if written else 0,
         "facts": str(facts_path),
         "dropped_facts": str(dropped_path),
     }

@@ -1216,10 +1216,55 @@ static int opcode_tracer_handler(zend_execute_data *execute_data)
 #endif
     }
 
+    if (trace_cfg.all_mode && trace_cfg.tag[0] != 0 &&
+        (opline->opcode == ZEND_ECHO)) {
+        zval *echo_val = NULL;
+        if (opline->op1_type == IS_CV || opline->op1_type == IS_TMP_VAR || opline->op1_type == IS_VAR) {
+            echo_val = EX_VAR(opline->op1.var);
+        } else if (opline->op1_type == IS_CONST) {
+            echo_val = RT_CONSTANT(opline, opline->op1);
+        }
+        if (echo_val != NULL && Z_TYPE_P(echo_val) == IS_STRING) {
+            const char *hay = Z_STRVAL_P(echo_val);
+            size_t hay_len = Z_STRLEN_P(echo_val);
+            const char *found = zend_memnstr(hay, trace_cfg.tag, strlen(trace_cfg.tag), hay + hay_len);
+            if (found != NULL) {
+                size_t offset = (size_t)(found - hay);
+                size_t from = offset > 80 ? offset - 80 : 0;
+                size_t to = offset + 80 < hay_len ? offset + 80 : hay_len;
+                char snippet[256];
+                size_t n = to - from;
+                if (n > sizeof(snippet) - 1) n = sizeof(snippet) - 1;
+                memcpy(snippet, hay + from, n);
+                snippet[n] = 0;
+                for (size_t k = 0; k < n; k++) {
+                    if (snippet[k] == '\n' || snippet[k] == '\r' || snippet[k] == '|') snippet[k] = ' ';
+                }
+                fprintf(trace_fp, "%s:%ld | op=%s | pc=%ld | depth=%d | all=1 | sink=echo | off=%zu",
+                        path_out, line, opname, opidx, depth, offset);
+                if (funcname) fprintf(trace_fp, " | func=%s", funcname);
+                fprintf(trace_fp, " | o1=%s\n", snippet);
+                trace_lines++;
+                return ZEND_USER_OPCODE_DISPATCH;
+            }
+        }
+    }
     const char *source_name = NULL;
     if (trace_cfg.all_mode && trace_cfg.tag[0] != 0) {
         if (opline->op1_type == IS_CV) {
             source_name = trace_cv_superglobal_name(op_array, opline->op1.var);
+        }
+        if (source_name == NULL &&
+            (opline->opcode == ZEND_FETCH_DIM_R || opline->opcode == ZEND_FETCH_DIM_IS ||
+             opline->opcode == ZEND_ASSIGN_DIM) &&
+            opline->op1_type == IS_CV && opline->op2_type == IS_CONST) {
+            const char *sg = trace_cv_superglobal_name(op_array, opline->op1.var);
+            zval *dim = RT_CONSTANT(opline, opline->op2);
+            if (sg != NULL && Z_TYPE_P(dim) == IS_STRING) {
+                static char dim_key[96];
+                snprintf(dim_key, sizeof(dim_key), "%s[%s]", sg, Z_STRVAL_P(dim));
+                source_name = dim_key;
+            }
         }
         if (source_name == NULL && opline->opcode == ZEND_FETCH_R && opline->op1_type == IS_CONST) {
             if (strcmp(o1, "_GET") == 0 || strcmp(o1, "_POST") == 0 ||

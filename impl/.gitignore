@@ -1,0 +1,25 @@
+__pycache__/
+*.py[cod]
+.venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+
+# PHP extension build output (phpize/make)
+probe-php/opcode-tracer/Makefile
+probe-php/opcode-tracer/Makefile.fragments
+probe-php/opcode-tracer/Makefile.objects
+probe-php/opcode-tracer/autom4te.cache/
+probe-php/opcode-tracer/config.h
+probe-php/opcode-tracer/config.h.in
+probe-php/opcode-tracer/config.nice
+probe-php/opcode-tracer/config.status
+probe-php/opcode-tracer/configure
+probe-php/opcode-tracer/configure.ac
+probe-php/opcode-tracer/libtool
+probe-php/opcode-tracer/modules/
+probe-php/opcode-tracer/opcode_tracer.dep
+probe-php/opcode-tracer/opcode_tracer.la
+probe-php/opcode-tracer/opcode_tracer.lo
+probe-php/opcode-tracer/run-tests.php
+probe-php/opcode-tracer/.libs/

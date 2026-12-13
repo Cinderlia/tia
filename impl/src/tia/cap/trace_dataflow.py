@@ -14,6 +14,7 @@ the pass.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 _HEAD = re.compile(
@@ -147,3 +148,109 @@ def summarize(hits: list[Hit], max_nodes: int = 40) -> str:
     if len(keys) > max_nodes:
         text += f" ... (+{len(keys) - max_nodes} more)"
     return text
+
+INPUT_SOURCES = frozenset({"_GET", "_POST", "_REQUEST"})
+OUTPUT_FUNCS = frozenset(
+    {"printf", "vprintf", "print_r", "var_dump", "sprintf", "vsprintf", "fprintf", "file_put_contents"}
+)
+
+
+@dataclass(frozen=True)
+class Window:
+    """The part of the executed path a request is allowed to explain.
+
+    Start at the first superglobal read (``source``) and stop after the last
+    output/SQL sink (``sink``); a missing side leaves that end untouched.
+    """
+
+    start_seq: int
+    end_seq: int
+    first_source: str
+    last_sink: str
+    nodes: list[str]
+    kept: int
+    total: int
+
+
+def _sink_key(hit: Hit) -> str:
+    return f"{hit.file}:{hit.line}"
+
+
+def trim(text: str, tag: str, extra_sinks: Iterable[str] = (), param: str = "") -> Window:
+    """Cut the path at the first source and the last sink.
+
+    ``extra_sinks`` are ``file:line`` anchors from another channel (the SQL
+    probe) that the trace itself does not mark as output.
+    """
+
+    hits = extract(text, tag)
+    sources = extract_sources(text)
+    entries: list[tuple[int, str, int]] = []
+    for seq, raw in enumerate(text.splitlines()):
+        head = _HEAD.match(raw)
+        if head is not None:
+            entries.append((seq, head.group("file"), int(head.group("line"))))
+    total = len(nodes(hits))
+    if not entries:
+        return Window(0, 0, "", "", [], 0, total)
+    if param:
+        inputs = [
+            source
+            for source in sources
+            if source.name.split("[")[0] in INPUT_SOURCES and param in source.name
+        ]
+        if not inputs:
+            inputs = [source for source in sources if source.name.split("[")[0] in INPUT_SOURCES]
+    else:
+        inputs = [source for source in sources if source.name.split("[")[0] in INPUT_SOURCES]
+    start = min((source.seq for source in inputs), default=entries[0][0])
+    trace_sink_seqs = {
+        hit.seq
+        for hit in hits
+        if hit.op in ("ZEND_ECHO", "ZEND_PRINT") or hit.func in OUTPUT_FUNCS
+    }
+    anchors = {_sink_key(hit) for hit in hits if hit.seq in trace_sink_seqs}
+    anchors.update(extra_sinks)
+    extra_seqs: list[int] = []
+    for anchor in extra_sinks:
+        file_name, _, raw_line = anchor.rpartition(":")
+        try:
+            wanted = int(raw_line)
+        except ValueError:
+            continue
+        candidates = [
+            (abs(line - wanted), seq, file_name)
+            for seq, name, line in entries
+            if name == file_name
+        ]
+        if candidates:
+            extra_seqs.append(min(candidates)[1])
+    sink_seqs = [seq for seq, file_name, line in entries if f"{file_name}:{line}" in anchors]
+    sink_seqs.extend(trace_sink_seqs)
+    sink_seqs.extend(extra_seqs)
+    end = max(sink_seqs, default=entries[-1][0])
+    if end < start:
+        end = entries[-1][0]
+    kept_hits = [hit for hit in hits if start <= hit.seq <= end]
+    first_source = ""
+    if inputs:
+        first = min(inputs, key=lambda item: item.seq)
+        first_source = f"{first.file}:{first.line}"
+    last_sink = ""
+    if sink_seqs:
+        final = max(sink_seqs)
+        match = next(
+            (entry for entry in entries if entry[0] == final),
+            None,
+        )
+        if match is not None:
+            last_sink = f"{match[1]}:{match[2]}"
+    return Window(
+        start_seq=start,
+        end_seq=end,
+        first_source=first_source,
+        last_sink=last_sink,
+        nodes=nodes(kept_hits),
+        kept=len(nodes(kept_hits)),
+        total=total,
+    )
