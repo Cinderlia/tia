@@ -1,0 +1,292 @@
+"""Tag sweep: send each discovered page/form with one tagged parameter.
+
+For every request the sweep arms three per-request probes and records what the
+application did with the tag:
+
+* ``tia_flow``  - where the tag travelled (call/return/echo hops, with stacks);
+* ``sqlquery``  - every SQL statement the request executed, with ``file:line``;
+* ``opcode``    - which slice nodes (file:line) executed.
+
+The facts are written to ``artifacts/<target>/sweep/facts.jsonl`` and are
+aligned by tag, so a slice can be checked against real execution later.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import string
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from tia.ad.login import login
+from tia.ad.opcode_trace import OpcodeTraceAdapter, TraceRequest, TraceTarget
+from tia.ad.sqlprobe import SqlProbeAdapter
+from tia.cap.flow import FlowProbe, summarize_hits
+from tia.cap.scanner import Target, load_targets, repo_root, target_dir
+from tia.inf.accounts import load_accounts
+
+MAX_PARAMS = 3
+MAX_TARGETS = 16
+
+
+def roll_tag() -> str:
+    letters = string.ascii_lowercase + string.digits
+    return "z" + "".join(random.choices(letters, k=4))
+
+
+def _slice_targets(
+    slices: Path, source: str, param: str = "", prefer: str = ""
+) -> tuple[TraceTarget, ...]:
+    found: dict[str, TraceTarget] = {}
+    for path in sorted(slices.rglob("*.json")):
+        try:
+            document = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(document, dict):
+            continue
+        def where_of(item: Any) -> tuple[str, int]:
+            if isinstance(item, str):
+                where = item.partition(" ")[0]
+            elif isinstance(item, dict):
+                where = str(item.get("sink") or "").partition(" ")[0]
+                if not where:
+                    where = f"{item.get('file') or ''}:{item.get('line') or 0}"
+                if not where or where == ":":
+                    where = str(item.get("at") or "")
+            else:
+                return "", 0
+            name, _, raw = where.rpartition(":")
+            if name and not name.startswith("/"):
+                name = f"{source.rstrip('/')}/{name}"
+            try:
+                return name, int(raw)
+            except ValueError:
+                return name, 0
+
+        for sink in document.get("sinks") or []:
+            if param and isinstance(sink, dict):
+                names = [str(item) for item in sink.get("params") or []]
+                if names and param not in names:
+                    continue
+            name, line = where_of(sink)
+            if name and line > 0:
+                found[f"{name}:{line}"] = TraceTarget(file=name, line_from=line, line_to=line)
+        for sink in document.get("sinks") or []:
+            if isinstance(sink, dict):
+                for node in sink.get("nodes") or []:
+                    name, line = where_of(node)
+                    if name and line > 0:
+                        found[f"{name}:{line}"] = TraceTarget(file=name, line_from=line, line_to=line)
+    ordered = list(found.values())
+    if prefer:
+        preferred = [item for item in ordered if item.file.endswith(prefer)]
+        ordered = preferred + [item for item in ordered if item not in preferred]
+    return tuple(ordered[:MAX_TARGETS])
+
+
+def _sample(params: dict[str, Any]) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for name, spec in (params or {}).items():
+        samples = (spec or {}).get("samples") or []
+        values[str(name)] = str(samples[0]) if samples else "1"
+    return values
+
+
+def _requests(manifest: dict[str, Any], limit: int, grep: str = "") -> list[dict[str, Any]]:
+    """One request per (page|form, visible parameter) pair."""
+    out: list[dict[str, Any]] = []
+    for page in manifest.get("pages") or []:
+        url = str(page.get("url") or "")
+        params = page.get("params") or {}
+        base = _sample(params)
+        for name in list(base)[:MAX_PARAMS]:
+            out.append({"kind": "page", "method": "GET", "url": url, "param": name, "values": base})
+    for form in manifest.get("forms") or []:
+        action = str(form.get("action") or "")
+        params = form.get("params") or {}
+        base = _sample(params)
+        method = str(form.get("method") or "POST").upper()
+        for name in list(base)[:MAX_PARAMS]:
+            out.append(
+                {
+                    "kind": "form",
+                    "method": method,
+                    "url": action,
+                    "param": name,
+                    "values": base,
+                }
+            )
+    if grep:
+        out = [item for item in out if grep in item["url"]]
+    return out[:limit]
+
+
+def _arm_sql(adapter: SqlProbeAdapter, probe_id: str) -> str:
+    directory = adapter.probe_dir(probe_id)
+    directory.mkdir(parents=True, exist_ok=True)
+    directory.chmod(0o777)
+    spec = {
+        "probe_id": probe_id,
+        "case_id": "sweep",
+        "all": True,
+    }
+    (directory / "spec.json").write_text(json.dumps(spec), encoding="utf-8")
+    (directory / "spec.json").chmod(0o644)
+    return probe_id
+
+
+def sweep(
+    target: Target,
+    *,
+    slices: Path,
+    limit: int = 60,
+    grep: str = "",
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    workdir = target_dir(target.name) / "sweep"
+    workdir.mkdir(parents=True, exist_ok=True)
+    manifest = json.loads((target_dir(target.name) / "manifest.json").read_text(encoding="utf-8"))
+    account = None
+    accounts_path = Path(target.accounts)
+    if not accounts_path.is_absolute():
+        accounts_path = repo_root() / accounts_path
+    for candidate in load_accounts(accounts_path):
+        if candidate.label == target.account:
+            account = candidate
+            break
+    if account is None:
+        raise RuntimeError(f"account {target.account!r} not found")
+    session = login(account)
+
+    sql = SqlProbeAdapter()
+    trace = OpcodeTraceAdapter()
+    requests = _requests(manifest, limit, grep)
+    facts_path = workdir / "facts.jsonl"
+    written = 0
+    with httpx.Client(cookies=session.cookies, follow_redirects=True, timeout=timeout) as client, \
+            facts_path.open("w", encoding="utf-8") as sink:
+        for index, item in enumerate(requests, start=1):
+            tag = roll_tag()
+            values = dict(item["values"])
+            values[item["param"]] = tag
+            basename = str(item["url"]).split("?")[0].rstrip("/").rsplit("/", 1)[-1]
+            targets = _slice_targets(
+                slices, target.source, str(item["param"]), basename
+            )
+            flow = FlowProbe(tag=tag)
+            flow.arm()
+            probe_id = "".join(random.choices(string.ascii_lowercase + string.digits, k=12))
+            _arm_sql(sql, probe_id)
+            trace_id = "".join(random.choices(string.ascii_lowercase + string.digits, k=12))
+            try:
+                if targets:
+                    trace.arm_probe(trace_id, TraceRequest(targets=targets, output=trace_id, max_lines=100000))
+                headers = {
+                    "X-TIA-Flow": flow.probe_id,
+                    "X-TIA-Probe": probe_id,
+                }
+                if targets:
+                    headers["X-TIA-Trace"] = trace_id
+                if item["method"] == "GET":
+                    response = client.get(item["url"], params=values, headers=headers)
+                else:
+                    response = client.post(item["url"], data=values, headers=headers)
+                flow.read()
+                hits = flow.hits()
+                results = sql.read_results(probe_id)
+                statements = []
+                queries: list[dict[str, Any]] = []
+                for result in results:
+                    for query in result.get("queries") or []:
+                        if isinstance(query, dict):
+                            queries.append(query)
+                for query in queries:
+                    text = str(query.get("sql") or "")
+                    file_name = query.get("target_file") or ""
+                    line_no = query.get("target_line") or 0
+                    if not file_name:
+                        stack = str(query.get("call_stack") or "").splitlines()
+                        for frame in stack:
+                            head, _, _rest = frame.partition(" | ")
+                            name, _, raw = head.rpartition(":")
+                            try:
+                                file_name, line_no = name, int(raw)
+                            except ValueError:
+                                continue
+                            break
+                    statements.append(
+                        {
+                            "file": file_name or None,
+                            "line": line_no or None,
+                            "statement": text[:2000],
+                            "tag_in_statement": tag in text,
+                            "rows": query.get("rows"),
+                        }
+                    )
+                trace_snapshot = trace.read_probe(trace_id) if targets else None
+                fact = {
+                    "tag": tag,
+                    "request": {
+                        "kind": item["kind"],
+                        "method": item["method"],
+                        "url": item["url"],
+                        "param": item["param"],
+                        "values": values,
+                        "account": target.account,
+                    },
+                    "response": {
+                        "status": response.status_code,
+                        "bytes": len(response.content),
+                        "tag_in_response": tag in response.text,
+                    },
+                    "flow": summarize_hits(hits),
+                    "flow_hits": [hit.to_dict() for hit in hits[:50]],
+                    "sql": statements,
+                    "tag_in_sql": any(s["tag_in_statement"] for s in statements),
+                    "trace": {
+                        "chars": len(trace_snapshot.text or "") if trace_snapshot else 0,
+                        "lines": len((trace_snapshot.text or "").splitlines()) if trace_snapshot else 0,
+                    },
+                }
+                sink.write(json.dumps(fact, ensure_ascii=False) + "\n")
+                written += 1
+            finally:
+                flow.disarm()
+                sql.disarm(probe_id)
+                if targets:
+                    trace.disarm_probe(trace_id)
+            print(f"[sweep] {index}/{len(requests)} {item['method']} {item['url']} {item['param']} tag={tag}")
+    summary = {
+        "target": target.name,
+        "requests": written,
+        "facts": str(facts_path),
+    }
+    (workdir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--target", required=True)
+    parser.add_argument("--targets", type=Path, help="targets yaml (default impl/config/targets.yaml)")
+    parser.add_argument("--slices", type=Path, required=True, help="directory with taint-analysis-graphs.json files")
+    parser.add_argument("--limit", type=int, default=60)
+    parser.add_argument("--grep", default="", help="only requests whose URL contains this text")
+    args = parser.parse_args(argv)
+    targets = load_targets(args.targets)
+    if args.target not in targets:
+        raise SystemExit(f"unknown target {args.target!r}")
+    summary = sweep(
+        targets[args.target], slices=args.slices, limit=args.limit, grep=args.grep
+    )
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
