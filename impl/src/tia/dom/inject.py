@@ -4726,6 +4726,31 @@ async def _stage_i0_5_constraints(
         return [], "I0_5_EXHAUSTED"
     notes["i0_5_attempts"] = attempts + 1
 
+    fake = (os.environ.get("TIA_FAKE_I0_5") or "").strip()
+    if fake:
+        # Debug backdoor: replace the I0.5 model answer with a fixed JSON
+        # constraint list (path or inline JSON) to exercise I0.7/I2.1.
+        try:
+            source = Path(fake).read_text(encoding="utf-8") if Path(fake).is_file() else fake
+            payload = json.loads(source)
+        except (OSError, json.JSONDecodeError) as exc:
+            stages.append(
+                StageRecord(stage="I0.5", ok=False, note=f"FAKE_I0_5 invalid: {exc}")
+            )
+            return [], "FAKE_I0_5_INVALID"
+        items = payload.get("constraints") if isinstance(payload, dict) else payload
+        constraints = [dict(item) for item in (items or []) if isinstance(item, dict)]
+        notes["i0_5_fake"] = True
+        _stage_trace(notes, "I0.5", f"FAKE constraints={len(constraints)} from TIA_FAKE_I0_5")
+        stages.append(
+            StageRecord(
+                stage="I0.5",
+                ok=bool(constraints),
+                note=f"FAKE from TIA_FAKE_I0_5: {len(constraints)} constraint(s)",
+            )
+        )
+        return constraints, ""
+
     async def call(
         tool: str, arguments: dict[str, Any], **kwargs: Any
     ) -> dict[str, Any]:
@@ -5574,6 +5599,28 @@ async def _run_inject(
                     )
                     if applied.get("ok"):
                         break
+                if not applied.get("ok") and not notes.get("i0_7_used"):
+                    # I0.6 (static write slice or pairing write slice) could not
+                    # change the record: one I0.7 pass over scanner write-action
+                    # slices, then I2 + I2.1, before falling back to I0.5.
+                    notes["i0_7_used"] = True
+                    from tia.dom.approval_hop import stage_i0_7_write_action
+
+                    i0_7 = await stage_i0_7_write_action(
+                        kernel=kernel,
+                        constraint=constraint,
+                        read_point=constraint.get("read_point")
+                        if isinstance(constraint.get("read_point"), dict)
+                        else None,
+                        base_url=base_url,
+                        accounts=accounts,
+                        notes=notes,
+                        stages=stages,
+                    )
+                    if i0_7.get("attempted"):
+                        tried.append("i0.7")
+                        if i0_7.get("ok"):
+                            applied = i0_7
                 info = dict(applied.get("info") or {})
                 info["tried_write_slices"] = tried
                 notes.setdefault("constraint_steps", []).append(info)
