@@ -37,6 +37,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from tia.cap.merge import MIN_SIMILARITY, SliceNode, is_non_traceable, lcs_pairs, path_match
+
 GRAPH_NAME = "taint-analysis-graphs.json"
 SLICES_NAME = "taint-analysis-slices.json"
 
@@ -60,6 +62,7 @@ KIND_MAP = {
     "Xss": "Xss",
     "SqlRead": "SqlRead",
     "SqlWrite": "SqlWriteLoose",
+    "SqlWriteLoose": "SqlWriteLoose",
     "SqlInjection": "SqlInjection",
 }
 
@@ -359,6 +362,222 @@ def _row_sink_hit(row: dict[str, Any], facts: list[dict[str, Any]]) -> bool:
         sink, line = match.group(1), int(match.group(2))
     kind = str(row.get("kind") or row.get("chain") or "")
     return any(fact_hits_sink(fact, sink, line, kind) for fact in facts)
+
+
+_SQL_WRITE = re.compile(r"^\s*(INSERT|UPDATE|DELETE|REPLACE)\b", re.I)
+
+
+def _read_line(file_name: str, line: int) -> str:
+    try:
+        rows = Path(file_name).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    if 1 <= line <= len(rows):
+        return rows[line - 1].strip()[:300]
+    return ""
+
+
+def _trace_nodes(fact: dict[str, Any]) -> list[dict[str, Any]]:
+    trace = fact.get("trace") or {}
+    raw_nodes = (trace.get("window") or {}).get("nodes") or trace.get("nodes") or []
+    nodes: list[dict[str, Any]] = []
+    seen: set[tuple[str, int]] = set()
+    for loc in raw_nodes:
+        file_name, line, code = split_loc(str(loc))
+        if not file_name or line <= 0 or (file_name, line) in seen:
+            continue
+        seen.add((file_name, line))
+        nodes.append(
+            {
+                "id": f"n{len(nodes) + 1}",
+                "file": file_name,
+                "line": line,
+                "code": code or _read_line(file_name, line),
+            }
+        )
+    return nodes
+
+
+_VENDOR_MARKERS = ("/vendor/", "/var/cache/")
+
+
+def _frame_loc(frame: Any) -> tuple[str, int]:
+    body = str(frame).rpartition("@")[2]
+    file_name, _, raw_line = body.rpartition(":")
+    if not file_name or not raw_line.isdigit():
+        return "", 0
+    return file_name, int(raw_line)
+
+
+def _app_frame(stack: Any) -> tuple[str, int, str] | None:
+    """First frame the application owns, skipping vendor and compiled cache."""
+
+    for frame in stack or []:
+        file_name, line = _frame_loc(frame)
+        if not file_name or line <= 0 or any(marker in file_name for marker in _VENDOR_MARKERS):
+            continue
+        if file_name.endswith(("autoload_runtime.php", "/public/index.php")):
+            continue
+        return file_name, line, _read_line(file_name, line)
+    return None
+
+
+def _sql_app_frame(fact: dict[str, Any], sink_file: str) -> tuple[str, int, str] | None:
+    base = sink_file.rsplit("/", 1)[-1]
+    for hit in fact.get("flow_hits") or []:
+        stack = hit.get("stack") or []
+        for frame in stack:
+            file_name, _line = _frame_loc(frame)
+            if not file_name:
+                continue
+            if file_name.rsplit("/", 1)[-1] == base or "/doctrine/dbal/" in file_name:
+                found = _app_frame(stack)
+                if found is not None:
+                    return found
+    return None
+
+
+def _echo_sink(fact: dict[str, Any]) -> tuple[str, int, str] | None:
+    tag = str(fact.get("tag") or "")
+    for hit in fact.get("flow_hits") or []:
+        if str(hit.get("kind") or "") != "echo":
+            continue
+        value = str(hit.get("value") or "")
+        if tag and tag not in value:
+            continue
+        stack = hit.get("stack") or []
+        app = _app_frame(stack)
+        if app is not None:
+            return app
+        for frame in stack:
+            file_name, line, code = split_loc(str(frame).rpartition("@")[2])
+            if file_name and line > 0:
+                return file_name, line, code or _read_line(file_name, line)
+    return None
+
+
+def _sql_sinks(fact: dict[str, Any]) -> list[tuple[str, int, str, bool]]:
+    found: list[tuple[str, int, str, bool]] = []
+    for item in fact.get("sql") or []:
+        if not isinstance(item, dict) or not item.get("tag_in_statement"):
+            continue
+        file_name, line, code = split_loc(str(item.get("file") or ""))
+        if not file_name or line <= 0:
+            continue
+        statement = str(item.get("statement") or "")
+        head = statement.splitlines()[0][:200] if statement else code
+        app = _sql_app_frame(fact, file_name)
+        if app is not None:
+            file_name, line, code = app
+        found.append((file_name, line, head or code, bool(_SQL_WRITE.match(statement))))
+    return found
+
+
+def _raw_row(
+    chain: str,
+    kind: str,
+    file_name: str,
+    line: int,
+    code: str,
+    nodes: list[dict[str, Any]],
+    fact: dict[str, Any],
+) -> dict[str, Any]:
+    nodes = [dict(node) for node in nodes]
+    if not any(node["file"] == file_name and node["line"] == line for node in nodes):
+        nodes.append({"id": f"n{len(nodes) + 1}", "file": file_name, "line": line, "code": code})
+    edges = [
+        {"from": nodes[index]["id"], "to": nodes[index + 1]["id"], "kind": "data"}
+        for index in range(len(nodes) - 1)
+    ]
+    request = fact.get("request") or {}
+    param = str(request.get("param") or "")
+    return {
+        "kind": kind,
+        "sink": f"{file_name}:{line}  {code}",
+        "params": [param] if param else [],
+        "nodes": [{"id": node["id"], "at": f"{node['file']}:{node['line']}", "code": node["code"]} for node in nodes],
+        "edges": edges,
+        "optionalGuards": [],
+    }
+
+
+def _slice_nodes_of(item: dict[str, Any]) -> list[SliceNode]:
+    nodes: list[SliceNode] = []
+    for index, node in enumerate(item.get("nodes") or []):
+        file_name, line, code = split_loc(str(node.get("at") or ""))
+        if not file_name or line <= 0:
+            continue
+        nodes.append(SliceNode(index=index, file=file_name, line=line, code=str(node.get("code") or code)))
+    return nodes
+
+
+def _path_similarity(left_item: dict[str, Any], right_item: dict[str, Any]) -> float:
+    """Reuse the merge LCS path matching to tell paths to the same sink apart."""
+
+    left = [node for node in _slice_nodes_of(left_item) if not is_non_traceable(node.code)]
+    right = [node for node in _slice_nodes_of(right_item) if not is_non_traceable(node.code)]
+    if not left or not right:
+        return 0.0
+    pairs = lcs_pairs(
+        left,
+        right,
+        lambda a, b: abs(a.line - b.line) <= 1 and path_match(a.file, b.file),
+    )
+    return len(pairs) / min(len(left), len(right))
+
+
+def _request_signature(fact: dict[str, Any]) -> tuple[str, str, str]:
+    request = fact.get("request") or {}
+    url = str(request.get("url") or "")
+    return (
+        str(request.get("method") or "").upper(),
+        url.split("?", 1)[0],
+        str(request.get("param") or ""),
+    )
+
+
+def from_facts(facts_path: Path, out: Path) -> dict[str, int]:
+    """Generate contract slices from scanner facts alone (no static slices).
+
+    Every sink the sweep actually proved becomes one slice: an echoed tag for
+    XSS (second-order when the same request also wrote the tag through SQL) or
+    a statement carrying the tag for SQL chains.  Nodes are the executed
+    trace window with the sink appended; no middle nodes are invented.
+    """
+
+    collected: dict[str, list[dict[str, Any]]] = {chain: [] for chain in CHAINS}
+    groups: dict[tuple[str, str, str, str, str, int], list[dict[str, Any]]] = {}
+
+    def _keep(chain: str, item: dict[str, Any], signature: tuple[str, str, str]) -> None:
+        """Keep a slice unless the same chain/request/sink already has this path."""
+
+        item["origin"] = "scanner"
+        key = (chain, signature[0], signature[1], signature[2], str(item["sinkFile"]), int(item["sinkLine"]))
+        for kept in groups.get(key, []):
+            if _path_similarity(kept, item) >= MIN_SIMILARITY:
+                return
+        groups.setdefault(key, []).append(item)
+        collected[chain].append(item)
+
+    for fact in _load_facts(facts_path):
+        nodes = _trace_nodes(fact)
+        sql_sinks = _sql_sinks(fact)
+        wrote = any(write for _, _, _, write in sql_sinks)
+        signature = _request_signature(fact)
+        echo = _echo_sink(fact)
+        if echo is not None:
+            file_name, line, code = echo
+            chain = "xss-second-order" if wrote else "xss-direct"
+            item = _make_slice(chain, _raw_row(chain, "Xss", file_name, line, code, nodes, fact))
+            if item is not None:
+                _keep(chain, item, signature)
+        for file_name, line, code, write in sql_sinks:
+            chain = "sqlwrite-direct" if write else "sqlread-direct"
+            kind = "SqlWriteLoose" if write else "SqlRead"
+            item = _make_slice(chain, _raw_row(chain, kind, file_name, line, code, nodes, fact))
+            if item is not None:
+                _keep(chain, item, signature)
+    return _write(collected, out)
 
 
 def generate(root: Path, out: Path) -> dict[str, int]:
