@@ -47,3 +47,28 @@ def test_line_drift_of_one_still_matches():
     result = merge(doc, fact, min_similarity=0.8)
     assert result is not None
     assert result.matched == 2
+
+
+def test_caller_and_callee_lines_match_in_trace_order():
+    doc = _doc(
+        [
+            ("includes/system/versioned/1.0.5.1/customer.php", 52, "$this->data[$to] = array_filter($rows);"),
+            ("includes/system/versioned/1.0.5.1/customer.php", 168, "return $customer_data->get_module('address')->format($address);"),
+            ("includes/modules/customer_data/cd_traditional_address.php", 91, "$company = htmlspecialchars($address['company'] ?? '');"),
+            ("templates/default/includes/pages/address_book.php", 32, "<?= $customer->make_address_label($customer->get('default_address_id')) ?>"),
+        ]
+    )
+    fact = _fact(
+        [
+            "includes/system/versioned/1.0.5.1/customer.php:52",
+            "includes/modules/customer_data/cd_traditional_address.php:92",
+            "includes/system/versioned/1.0.5.1/customer.php:168",
+            "templates/default/includes/pages/address_book.php:32",
+        ]
+    )
+    result = merge(doc, fact, min_similarity=0.8)
+    assert result is not None
+    assert result.matched == 4
+    assert result.similarity == 1.0
+    ids = [node.id for node in result.nodes]
+    assert len(ids) == len(set(ids))

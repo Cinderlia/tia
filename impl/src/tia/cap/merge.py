@@ -172,6 +172,45 @@ def _node_match(slice_node: SliceNode, flow_anchor: str) -> bool:
     return abs(line - slice_node.line) <= 1 and path_match(slice_node.file, file_name)
 
 
+def match_pairs(nodes: Sequence[SliceNode], flow: Sequence[str]) -> list[tuple[int, int]]:
+    """Match slice nodes to flow anchors by identity, ignoring order.
+
+    A slice graph is static (the caller line comes before the callee), while
+    the runtime trace can record the callee before the caller return line.
+    Requiring a monotonic subsequence drops one of two lines that both ran,
+    so matching is order-insensitive; the flow position only picks which
+    duplicate anchor to consume.
+    """
+
+    by_key: dict[tuple[str, int], list[int]] = {}
+    for index, anchor in enumerate(flow):
+        try:
+            file_name, line = _flow_parts(anchor)
+        except ValueError:
+            continue
+        by_key.setdefault((file_name.rsplit("/", 1)[-1], line), []).append(index)
+    used: set[int] = set()
+    matched: list[tuple[int, int]] = []
+    last = -1
+    for node in nodes:
+        name = node.file.rsplit("/", 1)[-1]
+        candidates: list[int] = []
+        for delta in (0, -1, 1):
+            for index in by_key.get((name, node.line + delta), []):
+                if index in used:
+                    continue
+                if path_match(node.file, _flow_parts(flow[index])[0]):
+                    candidates.append(index)
+        if not candidates:
+            continue
+        forward = [index for index in candidates if index > last]
+        chosen = forward[0] if forward else max(candidates)
+        used.add(chosen)
+        last = max(last, chosen)
+        matched.append((node.index, chosen))
+    return matched
+
+
 def merge(
     slice_doc: dict[str, Any],
     fact: dict[str, Any],
@@ -193,7 +232,7 @@ def merge(
         for index, item in enumerate(raw_nodes)
     ]
     traceable = [node for node in nodes if not node.exempt]
-    pairs = lcs_pairs(traceable, flow, _node_match)
+    pairs = match_pairs(traceable, flow)
     similarity = len(pairs) / len(traceable) if traceable else 0.0
     if similarity < min_similarity:
         return None
@@ -209,8 +248,26 @@ def merge(
     edge_kinds: list[str] = []
     corrected = 0
     prev_flow = -1
-    matched_by_index = {traceable[left].index: right for left, right in pairs}
-    last_flow = -1
+    matched_by_index = dict(pairs)
+    matched_flow = set(matched_by_index.values())
+    injected_flow: set[int] = set()
+
+    def inject(flow_index: int) -> None:
+        if flow_index in matched_flow or flow_index in injected_flow:
+            return
+        injected_flow.add(flow_index)
+        file_name, line = _flow_parts(flow[flow_index])
+        merged.append(
+            MergedNode(
+                id=f"d{flow_index}",
+                file=file_name,
+                line=line,
+                code="",
+                origin="flow",
+            )
+        )
+        edge_kinds.append("data")
+
     for node in nodes:
         flow_index = matched_by_index.get(node.index)
         if flow_index is None:
@@ -231,20 +288,10 @@ def merge(
             continue
         if flow_index <= prev_flow:
             corrected += 1
-        for injected_index in range(prev_flow + 1, flow_index):
-            file_name, line = _flow_parts(flow[injected_index])
-            merged.append(
-                MergedNode(
-                    id=f"d{injected_index}",
-                    file=file_name,
-                    line=line,
-                    code="",
-                    origin="flow",
-                )
-            )
-            edge_kinds.append("data")
-        prev_flow = flow_index
-        last_flow = flow_index
+        else:
+            for injected_index in range(prev_flow + 1, flow_index):
+                inject(injected_index)
+            prev_flow = flow_index
         merged.append(
             MergedNode(
                 id=f"n{node.index + 1}",
@@ -259,19 +306,8 @@ def merge(
         )
         edge_kinds.append("control" if node.control else "data")
 
-    tail_from = last_flow + 1 if last_flow >= 0 else len(flow)
-    for injected_index in range(tail_from, len(flow)):
-        file_name, line = _flow_parts(flow[injected_index])
-        merged.append(
-            MergedNode(
-                id=f"d{injected_index}",
-                file=file_name,
-                line=line,
-                code="",
-                origin="flow",
-            )
-        )
-        edge_kinds.append("data")
+    for injected_index in range(prev_flow + 1, len(flow)):
+        inject(injected_index)
 
     edges: list[MergedEdge] = []
     for index in range(len(merged) - 1):
