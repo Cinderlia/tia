@@ -31,6 +31,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -536,6 +537,39 @@ def _request_signature(fact: dict[str, Any]) -> tuple[str, str, str]:
     )
 
 
+def _second_read_nodes(fact: dict[str, Any]) -> list[tuple[str, int]]:
+    """Locations of the read statements that returned the stored tag."""
+
+    tag = str(fact.get("tag") or "")
+    found: list[tuple[str, int]] = []
+    for item in fact.get("sql") or []:
+        if not isinstance(item, dict) or _SQL_WRITE.match(str(item.get("statement") or "")):
+            continue
+        rows = json.dumps(item.get("rows") or [], ensure_ascii=False)
+        if not tag or tag not in rows:
+            continue
+        file_name, _line, _code = split_loc(str(item.get("file") or ""))
+        line = int(item.get("line") or 0)
+        if file_name and line > 0:
+            found.append((file_name, line))
+    return found
+
+
+def _mark_sql_read(item: dict[str, Any], read_nodes: list[tuple[str, int]]) -> None:
+    """Give the slice a sqlRead node so the second-order chain is declarable."""
+
+    if not read_nodes:
+        return
+    file_name, line = read_nodes[0]
+    nodes = item.get("nodes") or []
+    for node in nodes:
+        if node.get("file") == file_name and node.get("line") == line:
+            node["role"] = "sqlRead"
+            return
+    nodes.append({"id": "sqlRead", "file": file_name, "line": line, "code": "", "role": "sqlRead"})
+    item["nodeCount"] = len(nodes)
+
+
 def from_facts(facts_path: Path, out: Path) -> dict[str, int]:
     """Generate contract slices from scanner facts alone (no static slices).
 
@@ -559,12 +593,36 @@ def from_facts(facts_path: Path, out: Path) -> dict[str, int]:
         groups.setdefault(key, []).append(item)
         collected[chain].append(item)
 
-    for fact in _load_facts(facts_path):
+    second_path = facts_path.parent / "second_order.jsonl"
+    second_facts = _load_facts(second_path) if second_path.exists() else []
+    for fact in _load_facts(facts_path) + second_facts:
         nodes = _trace_nodes(fact)
         sql_sinks = _sql_sinks(fact)
         wrote = any(write for _, _, _, write in sql_sinks)
         signature = _request_signature(fact)
         echo = _echo_sink(fact)
+        if fact.get("second_order"):
+            read_nodes = _second_read_nodes(fact)
+            if echo is not None:
+                file_name, line, code = echo
+                item = _make_slice(
+                    "xss-second-order",
+                    _raw_row("xss-second-order", "Xss", file_name, line, code, nodes, fact),
+                )
+                if item is not None:
+                    _mark_sql_read(item, read_nodes)
+                    _keep("xss-second-order", item, signature)
+            for file_name, line, code, write in sql_sinks:
+                if not write:
+                    continue
+                item = _make_slice(
+                    "sqlwrite-second-order",
+                    _raw_row("sqlwrite-second-order", "SqlWriteLoose", file_name, line, code, nodes, fact),
+                )
+                if item is not None:
+                    _mark_sql_read(item, read_nodes)
+                    _keep("sqlwrite-second-order", item, signature)
+            continue
         if echo is not None:
             file_name, line, code = echo
             chain = "xss-second-order" if wrote else "xss-direct"
@@ -578,6 +636,75 @@ def from_facts(facts_path: Path, out: Path) -> dict[str, int]:
             if item is not None:
                 _keep(chain, item, signature)
     return _write(collected, out)
+
+
+def write_slices(writes_path: Path, out_path: Path) -> dict[str, int]:
+    """Turn the second pass request-write rows into write-action slices.
+
+    A write-action slice is a request plus the SQL writes it executed and the
+    column changes those writes carry.  It has no code location and no trace
+    window: pairing matches it on the SQL text and the request fields alone.
+    """
+
+    slices: list[dict[str, Any]] = []
+    for line in writes_path.read_text(encoding="utf-8").splitlines():
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        writes = [write for write in (row.get("writes") or []) if isinstance(write, dict)]
+        statements = [str(write.get("statement") or "") for write in writes if write.get("statement")]
+        if not statements:
+            continue
+        request = row.get("request") or {}
+        values = request.get("values") or {}
+        key = json.dumps(
+            [statements, request.get("method"), request.get("url")], sort_keys=True
+        )
+        digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
+        slices.append(
+            {
+                "id": f"w-{digest}",
+                "chain": "state",
+                "kind": "write-action",
+                "sinkCode": statements[0][:1200],
+                "sinkFile": "",
+                "sinkLine": 0,
+                "sql_lines": [
+                    {"role": "sqlWrite", "code": text[:1200]} for text in statements[:8]
+                ],
+                "nodes": [
+                    {"role": "sqlWrite", "code": text[:600], "at": ""}
+                    for text in statements[:6]
+                ],
+                "edges": [],
+                "params": [str(name) for name in values][:12],
+                "request": {
+                    "kind": request.get("kind"),
+                    "method": request.get("method"),
+                    "url": request.get("url"),
+                    "values": values,
+                },
+                "writes": [
+                    {
+                        "statement": write.get("statement"),
+                        "kind": write.get("kind"),
+                        "table": write.get("table"),
+                        "set": write.get("set"),
+                        "where": write.get("where"),
+                        "parameters": write.get("parameters"),
+                        "affected_rows": write.get("affected_rows"),
+                    }
+                    for write in writes
+                ],
+                "index": row.get("index"),
+            }
+        )
+    body = "\n".join(json.dumps(item, ensure_ascii=False) for item in slices)
+    out_path.write_text(body + ("\n" if body else ""), encoding="utf-8")
+    return {"write_slices": len(slices)}
 
 
 def generate(root: Path, out: Path) -> dict[str, int]:

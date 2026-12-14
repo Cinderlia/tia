@@ -53,7 +53,7 @@
 #define FLOW_MAX_ARRAY 64
 
 typedef struct {
-    char tag[128];
+    char tag[16384];
     int verbose;
     long max_value;
 } flow_config;
@@ -259,6 +259,34 @@ static int flow_memcontains(const char *haystack, size_t haystack_len,
     return 0;
 }
 
+static const char *tags_find(const char *spec, const char *hay, size_t hay_len)
+{
+    const char *p = spec;
+    if (p == NULL || *p == 0) {
+        return NULL;
+    }
+    while (*p != 0) {
+        const char *comma = strchr(p, 0x2c);
+        size_t len = comma != NULL ? (size_t)(comma - p) : strlen(p);
+        if (len > 0 && len <= hay_len) {
+            const char *hit = zend_memnstr(hay, p, len, hay + hay_len);
+            if (hit != NULL) {
+                return hit;
+            }
+        }
+        if (comma == NULL) {
+            break;
+        }
+        p = comma + 1;
+    }
+    return NULL;
+}
+
+static int tags_match(const char *spec, const char *hay, size_t hay_len)
+{
+    return tags_find(spec, hay, hay_len) != NULL;
+}
+
 static int flow_zval_has_tag(zval *zv);
 
 static int flow_array_has_tag(zval *zv)
@@ -270,8 +298,7 @@ static int flow_array_has_tag(zval *zv)
             break;
         }
         if (Z_TYPE_P(entry) == IS_STRING &&
-            flow_memcontains(Z_STRVAL_P(entry), Z_STRLEN_P(entry),
-                flow_cfg.tag, strlen(flow_cfg.tag))) {
+            tags_match(flow_cfg.tag, Z_STRVAL_P(entry), Z_STRLEN_P(entry))) {
             return 1;
         }
     } ZEND_HASH_FOREACH_END();
@@ -285,8 +312,7 @@ static int flow_zval_has_tag(zval *zv)
     }
     switch (Z_TYPE_P(zv)) {
     case IS_STRING:
-        return flow_memcontains(Z_STRVAL_P(zv), Z_STRLEN_P(zv),
-            flow_cfg.tag, strlen(flow_cfg.tag));
+        return tags_match(flow_cfg.tag, Z_STRVAL_P(zv), Z_STRLEN_P(zv));
     case IS_ARRAY:
         return flow_array_has_tag(zv);
     default:
@@ -631,7 +657,7 @@ typedef struct {
     int skip_render;
     int skip_realpath;
     int skip_branch;
-    char tag[64];
+    char tag[16384];
     trace_target targets[TRACE_MAX_TARGETS];
     int target_count;
 } trace_config;
@@ -1333,7 +1359,7 @@ static int opcode_tracer_handler(zend_execute_data *execute_data)
         if (echo_val != NULL && Z_TYPE_P(echo_val) == IS_STRING) {
             const char *hay = Z_STRVAL_P(echo_val);
             size_t hay_len = Z_STRLEN_P(echo_val);
-            const char *found = zend_memnstr(hay, trace_cfg.tag, strlen(trace_cfg.tag), hay + hay_len);
+            const char *found = tags_find(trace_cfg.tag, hay, hay_len);
             if (found != NULL) {
                 size_t offset = (size_t)(found - hay);
                 size_t from = offset > 80 ? offset - 80 : 0;
@@ -1391,7 +1417,7 @@ static int opcode_tracer_handler(zend_execute_data *execute_data)
             }
             return ZEND_USER_OPCODE_DISPATCH;
         }
-        if (strstr(o1, trace_cfg.tag) == NULL && strstr(o2, trace_cfg.tag) == NULL) {
+        if (!tags_match(trace_cfg.tag, o1, strlen(o1)) && !tags_match(trace_cfg.tag, o2, strlen(o2))) {
             return ZEND_USER_OPCODE_DISPATCH;
         }
     }

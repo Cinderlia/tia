@@ -20,6 +20,9 @@ import os
 import random
 import re
 import string
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlsplit
@@ -294,6 +297,54 @@ def _stateless_csrf(client: httpx.Client, values: dict[str, str]) -> None:
     values["_csrf_token"] = replacement
 
 
+def _parse_statements(results: list[Any], tags: list[str]) -> list[dict[str, Any]]:
+    """Turn SQL probe results into fact statements; any tag marks the statement."""
+
+    statements: list[dict[str, Any]] = []
+    for result in results:
+        for query in result.get("queries") or []:
+            if not isinstance(query, dict):
+                continue
+            text = str(query.get("sql") or "")
+            file_name = str(query.get("target_file") or "")
+            line_no = query.get("target_line") or 0
+            if not file_name:
+                stack = str(query.get("call_stack") or "").splitlines()
+                for frame in stack:
+                    head, _, _rest = frame.partition(" | ")
+                    name, _, raw = head.rpartition(":")
+                    try:
+                        file_name, line_no = name, int(raw)
+                    except ValueError:
+                        continue
+                    break
+            if "|" in file_name:
+                frames = [part for part in file_name.split("|") if part]
+                file_name = frames[0] if frames else file_name
+            spots = {tag: text.find(tag) for tag in tags if tag and text.find(tag) >= 0}
+            matched = min(spots, key=lambda key: spots[key]) if spots else ""
+            offset = spots[matched] if matched else -1
+            snippet = (
+                text[max(0, offset - 80) : offset + len(matched) + 80] if offset >= 0 else ""
+            )
+            statements.append(
+                {
+                    "file": file_name or None,
+                    "line": line_no or None,
+                    "statement": text[:2000],
+                    "tag_in_statement": offset >= 0,
+                    "tag_in_sql_value": matched,
+                    "tag_offset": offset,
+                    "snippet": snippet,
+                    "rows": query.get("rows"),
+                    "affected_rows": query.get("affected_rows"),
+                    "last_insert_id": query.get("last_insert_id"),
+                    "write": query.get("write"),
+                }
+            )
+    return statements
+
+
 def _send_request(
     client: httpx.Client,
     item: dict[str, Any],
@@ -323,6 +374,572 @@ def _send_request(
     return response, redirects, error
 
 
+@dataclass
+class _Outcome:
+    """Everything one swept request produced, probes already disarmed."""
+
+    index: int
+    tag: str
+    response: httpx.Response | None
+    error: str
+    redirects: list[dict[str, Any]]
+    values: dict[str, str]
+    param: str
+    values_source: str
+    form_unfilled: list[str]
+    epoch: int
+    relogin_attempts: int
+    session_lost: str
+    hits: list[Any]
+    statements: list[dict[str, Any]]
+    trace_text: str
+    trace_hits: list[Any]
+    source_hits: list[Any]
+
+
+class _SharedSession:
+    """One cookie store shared by the worker pool, refreshed under a lock."""
+
+    def __init__(self, account: Any) -> None:
+        self.account = account
+        self._lock = threading.Lock()
+        self._cookies = login(account).cookies
+        self._epoch = 0
+
+    def snapshot(self) -> tuple[int, httpx.Cookies]:
+        with self._lock:
+            return self._epoch, httpx.Cookies(self._cookies)
+
+    def refresh(self, seen: int) -> tuple[int, httpx.Cookies, str]:
+        with self._lock:
+            if self._epoch != seen:
+                return self._epoch, httpx.Cookies(self._cookies), ""
+            try:
+                self._cookies = login(self.account).cookies
+            except Exception as exc:  # noqa: BLE001 - a failed relogin is a fact
+                return (
+                    self._epoch,
+                    httpx.Cookies(self._cookies),
+                    f"{type(exc).__name__}: {exc}",
+                )
+            self._epoch += 1
+            return self._epoch, httpx.Cookies(self._cookies), ""
+
+
+class _FreshSession:
+    """Logs in for every snapshot; used by the serial logout queue."""
+
+    def __init__(self, account: Any) -> None:
+        self.account = account
+
+    def snapshot(self) -> tuple[int, httpx.Cookies]:
+        return 0, httpx.Cookies(login(self.account).cookies)
+
+    def refresh(self, seen: int) -> tuple[int, httpx.Cookies, str]:
+        try:
+            return seen + 1, httpx.Cookies(login(self.account).cookies), ""
+        except Exception as exc:  # noqa: BLE001 - a failed relogin is a fact
+            return seen, httpx.Cookies(), f"{type(exc).__name__}: {exc}"
+
+
+def _perform_request(
+    session: _SharedSession | _FreshSession,
+    sql: SqlProbeAdapter,
+    trace: OpcodeTraceAdapter,
+    cache: dict[tuple[str, int], list[Any] | None],
+    item: dict[str, Any],
+    index: int,
+    *,
+    tag: str,
+    probe_tag: str,
+    tags: list[str],
+    tagged: bool,
+    timeout: float,
+) -> _Outcome:
+    epoch, cookies = session.snapshot()
+    client = httpx.Client(cookies=cookies, follow_redirects=False, timeout=timeout)
+    try:
+        values, values_source, form_unfilled = _values_for(client, item, epoch, cache, timeout)
+        param = _choose_param(values, str(item.get("param") or ""))
+        values.pop(param, None)
+        if tagged:
+            values[param] = tag
+        flow = FlowProbe(tag=probe_tag)
+        flow.arm()
+        probe_id = "".join(random.choices(string.ascii_lowercase + string.digits, k=12))
+        _arm_sql(sql, probe_id)
+        trace_id = "".join(random.choices(string.ascii_lowercase + string.digits, k=12))
+        response: httpx.Response | None = None
+        error = ""
+        redirects: list[dict[str, Any]] = []
+        relogin_attempts = 0
+        session_lost = ""
+        hits: list[Any] = []
+        statements: list[dict[str, Any]] = []
+        trace_text = ""
+        trace_hits: list[Any] = []
+        source_hits: list[Any] = []
+        try:
+            trace.arm_probe(
+                trace_id,
+                TraceRequest(output=trace_id, all_mode=True, tag=probe_tag, max_lines=0),
+            )
+            headers = {
+                "X-TIA-Flow": flow.probe_id,
+                "X-TIA-Probe": probe_id,
+                "X-TIA-Trace": trace_id,
+            }
+            while True:
+                _stateless_csrf(client, values)
+                response, redirects, error = _send_request(
+                    client, item, values, headers, timeout
+                )
+                session_lost = _session_lost(response, item)
+                if not session_lost or relogin_attempts >= 2:
+                    break
+                relogin_attempts += 1
+                new_epoch, new_cookies, refresh_error = session.refresh(epoch)
+                if refresh_error:
+                    error = f"relogin: {refresh_error}"
+                    break
+                client.cookies.clear()
+                client.cookies.update(new_cookies)
+                epoch = new_epoch
+                values, values_source, form_unfilled = _values_for(
+                    client, item, epoch, cache, timeout
+                )
+                param = _choose_param(values, str(item.get("param") or ""))
+                values.pop(param, None)
+                if tagged:
+                    values[param] = tag
+            flow.read()
+            hits = flow.hits()
+            statements = _parse_statements(sql.read_results(probe_id), tags)
+            trace_snapshot = trace.read_probe(trace_id)
+            trace_text = trace_snapshot.text or ""
+            for value in tags:
+                trace_hits.extend(trace_dataflow.extract(trace_text, value))
+            source_hits = trace_dataflow.extract_sources(trace_text)
+        finally:
+            flow.disarm()
+            sql.disarm(probe_id)
+            trace.disarm_probe(trace_id)
+    finally:
+        client.close()
+    return _Outcome(
+        index=index,
+        tag=tag,
+        response=response,
+        error=error,
+        redirects=redirects,
+        values=values,
+        param=param,
+        values_source=values_source,
+        form_unfilled=form_unfilled,
+        epoch=epoch,
+        relogin_attempts=relogin_attempts,
+        session_lost=session_lost,
+        hits=hits,
+        statements=statements,
+        trace_text=trace_text,
+        trace_hits=trace_hits,
+        source_hits=source_hits,
+    )
+
+
+def _run_pool(
+    session: _SharedSession | _FreshSession,
+    sql: SqlProbeAdapter,
+    trace: OpcodeTraceAdapter,
+    pairs: list[tuple[int, dict[str, Any]]],
+    *,
+    tag_for: Any,
+    probe_tag_for: Any,
+    tags_for: Any,
+    tagged: bool,
+    timeout: float,
+    concurrency: int,
+) -> list[_Outcome]:
+    local = threading.local()
+
+    def task(pair: tuple[int, dict[str, Any]]) -> _Outcome:
+        index, item = pair
+        cache = getattr(local, "cache", None)
+        if cache is None:
+            cache = {}
+            local.cache = cache
+        return _perform_request(
+            session,
+            sql,
+            trace,
+            cache,
+            item,
+            index,
+            tag=tag_for(index),
+            probe_tag=probe_tag_for(index),
+            tags=tags_for(index),
+            tagged=tagged,
+            timeout=timeout,
+        )
+
+    if concurrency <= 1 or len(pairs) <= 1:
+        return [task(pair) for pair in pairs]
+    with ThreadPoolExecutor(max_workers=concurrency) as pool:
+        return list(pool.map(task, pairs))
+
+
+def _write_entries(statements: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Write statements of one request, mechanically split for pairing."""
+
+    entries: list[dict[str, Any]] = []
+    for row in statements:
+        write = row.get("write")
+        if not isinstance(write, dict):
+            continue
+        operation = str(write.get("operation") or "").upper()
+        if operation not in {"INSERT", "UPDATE", "DELETE", "REPLACE"}:
+            continue
+        columns = [str(column) for column in (write.get("columns") or [])]
+        raw_rows = write.get("rows") or []
+        first = raw_rows[0] if raw_rows else []
+        values: dict[str, Any] = {}
+        if isinstance(first, dict):
+            values = {str(key): value for key, value in first.items()}
+        elif isinstance(first, list):
+            values = {
+                columns[i]: first[i] for i in range(min(len(columns), len(first)))
+            }
+        entries.append(
+            {
+                "statement": row.get("statement", ""),
+                "kind": operation,
+                "table": write.get("table") or "",
+                "columns": columns,
+                "set": values if operation != "DELETE" else {},
+                "where": write.get("where") or "",
+                "parameters": write.get("parameters"),
+                "rows": row.get("rows"),
+                "affected_rows": row.get("affected_rows"),
+                "last_insert_id": row.get("last_insert_id"),
+                "file": row.get("file"),
+                "line": row.get("line"),
+            }
+        )
+    return entries
+
+
+def _first_pass_record(
+    outcome: _Outcome, item: dict[str, Any], target: Target, workdir: Path
+) -> tuple[dict[str, Any], list[Any], Any, bool]:
+    response = outcome.response
+    tag = outcome.tag
+    tag_in_response = tag in response.text if response is not None else False
+    nodes = trace_dataflow.nodes(outcome.trace_hits)
+    tag_in_sql = any(s["tag_in_statement"] for s in outcome.statements)
+    sql_sinks = [s for s in outcome.statements if s["tag_in_statement"]]
+    output_sinks = [
+        hit.to_dict()
+        for hit in outcome.hits
+        if hit.kind == "echo"
+        or (hit.kind == "call" and hit.func in trace_dataflow.OUTPUT_FUNCS)
+    ]
+    tag_context = _tag_context(response, tag)
+    extra_sink_keys = [
+        f"{s['file']}:{s['line']}" for s in sql_sinks if s.get("file") and s.get("line")
+    ]
+    window = trace_dataflow.trim(outcome.trace_text, tag, extra_sink_keys)
+    raw_dir = workdir / "raw" / tag
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    (raw_dir / "request.json").write_text(
+        json.dumps(
+            {
+                "kind": item["kind"],
+                "method": item["method"],
+                "url": item["url"],
+                "param": item["param"],
+                "values": outcome.values,
+                "account": target.account,
+                "request_headers": dict(response.request.headers)
+                if response is not None
+                else {},
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    if response is not None:
+        head = "\n".join(f"{k}: {v}" for k, v in response.headers.items())
+        (raw_dir / "response.http").write_text(
+            f"# status {response.status_code}\n{head}\n\n{response.text}",
+            encoding="utf-8",
+        )
+    (raw_dir / "trace.log").write_text(outcome.trace_text, encoding="utf-8")
+    fact = {
+        "tag": tag,
+        "request": {
+            "kind": item["kind"],
+            "method": item["method"],
+            "url": item["url"],
+            "param": outcome.param,
+            "values": outcome.values,
+            "account": target.account,
+            "values_source": outcome.values_source,
+            "form_unfilled": outcome.form_unfilled,
+        },
+        "response": {
+            "status": response.status_code if response is not None else 0,
+            "final_url": str(response.url) if response is not None else "",
+            "bytes": len(response.content) if response is not None else 0,
+            "content_type": response.headers.get("content-type", "")
+            if response is not None
+            else "",
+            "tag_in_response": tag_in_response,
+            "tag_context": tag_context,
+            "error": outcome.error,
+            "redirects": outcome.redirects,
+        },
+        "session": {
+            "epoch": outcome.epoch,
+            "relogin_attempts": outcome.relogin_attempts,
+            "lost_reason": outcome.session_lost,
+        },
+        "flow": summarize_hits(outcome.hits),
+        "flow_hits": [hit.to_dict() for hit in outcome.hits[:50]],
+        "sinks": {"xss": output_sinks, "sql": sql_sinks},
+        "sources": [
+            {
+                "file": hit.file,
+                "line": hit.line,
+                "op": hit.op,
+                "func": hit.func,
+                "name": hit.name,
+            }
+            for hit in outcome.source_hits
+        ],
+        "sql": outcome.statements,
+        "tag_in_sql": tag_in_sql,
+        "trace": {
+            "chars": len(outcome.trace_text),
+            "lines": len(outcome.trace_text.splitlines()),
+            "hits": len(outcome.trace_hits),
+            "sources": len(outcome.source_hits),
+            "nodes": nodes,
+            "window": {
+                "start_seq": window.start_seq,
+                "first_source": window.first_source,
+                "last_sink": window.last_sink,
+                "kept": window.kept,
+                "kept_raw": window.kept_raw,
+                "internal_dropped": window.internal_dropped,
+                "total": window.total,
+                "nodes": window.nodes,
+            },
+            "sequence": trace_dataflow.summarize(outcome.trace_hits, 40),
+            "raw": str(raw_dir / "trace.log"),
+        },
+        "raw_dir": str(raw_dir),
+    }
+    return fact, nodes, window, bool(tag_in_response or tag_in_sql)
+
+
+def _second_order(
+    target: Any,
+    requests: list[dict[str, Any]],
+    *,
+    tags: list[str],
+    sql: Any,
+    trace: Any,
+    timeout: float,
+    workdir: Path,
+    account: Any,
+    concurrency: int = 8,
+) -> dict[str, Any]:
+    """Replay every request untagged: collect stored tags and SQL writes."""
+
+    joined = ",".join(tags)
+    out_path = workdir / "second_order.jsonl"
+    writes_path = workdir / "writes.jsonl"
+    normal = [
+        (i, item)
+        for i, item in enumerate(requests, 1)
+        if not _is_logout(str(item["url"]))
+    ]
+    logout = [
+        (i, item) for i, item in enumerate(requests, 1) if _is_logout(str(item["url"]))
+    ]
+    outcomes = _run_pool(
+        _SharedSession(account),
+        sql,
+        trace,
+        normal,
+        tag_for=lambda i: "",
+        probe_tag_for=lambda i: joined,
+        tags_for=lambda i: tags,
+        tagged=False,
+        timeout=timeout,
+        concurrency=concurrency,
+    )
+    outcomes += _run_pool(
+        _FreshSession(account),
+        sql,
+        trace,
+        logout,
+        tag_for=lambda i: "",
+        probe_tag_for=lambda i: joined,
+        tags_for=lambda i: tags,
+        tagged=False,
+        timeout=timeout,
+        concurrency=1,
+    )
+    outcomes.sort(key=lambda o: o.index)
+    detected = 0
+    written = 0
+    write_rows = 0
+    with out_path.open("w", encoding="utf-8") as sink, writes_path.open(
+        "w", encoding="utf-8"
+    ) as write_sink:
+        for outcome in outcomes:
+            item = requests[outcome.index - 1]
+            response = outcome.response
+            matched = [value for value in tags if value in (response.text if response else "")]
+            tag_in_response = bool(matched)
+            tag_in_sql = any(row["tag_in_statement"] for row in outcome.statements)
+            echo_hits = [
+                hit
+                for hit in outcome.hits
+                if hit.kind == "echo" and any(value in hit.value for value in tags)
+            ]
+            if tag_in_response or tag_in_sql or echo_hits:
+                detected += 1
+            if tag_in_response or tag_in_sql:
+                first_tag = (
+                    matched
+                    or [
+                        next(
+                            (r["tag_in_sql_value"] for r in outcome.statements if r["tag_in_sql_value"]),
+                            "",
+                        )
+                    ]
+                )[0]
+                if outcome.trace_text:
+                    window = trace_dataflow.trim(
+                        outcome.trace_text,
+                        first_tag,
+                        [
+                            "{}:{}".format(row["file"], row["line"])
+                            for row in outcome.statements
+                            if row["tag_in_statement"] and row.get("file") and row.get("line")
+                        ],
+                    )
+                else:
+                    window = None
+                nodes = trace_dataflow.nodes(outcome.trace_hits)
+                fact = {
+                    "second_order": True,
+                    "tag": first_tag,
+                    "tags": matched,
+                    "request": {
+                        "kind": item["kind"],
+                        "method": item["method"],
+                        "url": item["url"],
+                        "param": outcome.param,
+                        "values": outcome.values,
+                        "account": target.account,
+                        "values_source": outcome.values_source,
+                        "form_unfilled": outcome.form_unfilled,
+                    },
+                    "response": {
+                        "status": response.status_code if response is not None else 0,
+                        "final_url": str(response.url) if response is not None else "",
+                        "bytes": len(response.content) if response is not None else 0,
+                        "content_type": response.headers.get("content-type", "")
+                        if response is not None
+                        else "",
+                        "tag_in_response": tag_in_response,
+                        "tag_context": _tag_context(response, first_tag),
+                        "error": outcome.error,
+                        "redirects": outcome.redirects,
+                    },
+                    "session": {
+                        "epoch": outcome.epoch,
+                        "relogin_attempts": outcome.relogin_attempts,
+                        "lost_reason": outcome.session_lost,
+                    },
+                    "flow": summarize_hits(echo_hits),
+                    "flow_hits": [hit.to_dict() for hit in echo_hits[:20]],
+                    "sql": outcome.statements,
+                    "tag_in_sql": tag_in_sql,
+                    "trace": {
+                        "chars": len(outcome.trace_text),
+                        "lines": len(outcome.trace_text.splitlines()),
+                        "hits": len(outcome.trace_hits),
+                        "sources": [
+                            {
+                                "file": hit.file,
+                                "line": hit.line,
+                                "op": hit.op,
+                                "func": hit.func,
+                                "name": hit.name,
+                            }
+                            for hit in outcome.source_hits
+                        ],
+                        "nodes": nodes,
+                        "window": {
+                            "start_seq": window.start_seq if window else 0,
+                            "first_source": window.first_source if window else None,
+                            "last_sink": window.last_sink if window else None,
+                            "kept": window.kept if window else 0,
+                            "kept_raw": window.kept_raw if window else 0,
+                            "internal_dropped": window.internal_dropped if window else 0,
+                            "total": window.total if window else 0,
+                            "nodes": window.nodes if window else [],
+                        },
+                    },
+                }
+                sink.write(json.dumps(fact, ensure_ascii=False) + "\n")
+                written += 1
+            writes = _write_entries(outcome.statements)
+            if writes:
+                write_rows += 1
+                write_sink.write(
+                    json.dumps(
+                        {
+                            "index": outcome.index,
+                            "request": {
+                                "kind": item["kind"],
+                                "method": item["method"],
+                                "url": item["url"],
+                                "param": outcome.param,
+                                "values": outcome.values,
+                                "account": target.account,
+                                "values_source": outcome.values_source,
+                                "form_unfilled": outcome.form_unfilled,
+                            },
+                            "writes": writes,
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+            print(
+                "[second] {}/{} {} {} {}".format(
+                    outcome.index, len(requests), item["method"], item["url"], item["param"]
+                )
+            )
+    from tia.cap.slice_gen import write_slices
+
+    slices = write_slices(writes_path, workdir / "write_slices.jsonl")
+    return {
+        "second_order_detected": detected,
+        "second_order_facts": written,
+        "writes": write_rows,
+        "writes_path": str(writes_path),
+        "write_slices": slices.get("write_slices", 0),
+        "write_slices_path": str(workdir / "write_slices.jsonl"),
+    }
+
+
 def sweep(
     target: Target,
     *,
@@ -334,6 +951,9 @@ def sweep(
     db_backup: bool = True,
     include_destructive: bool = False,
     require_evidence: bool = False,
+    second_order: bool = True,
+    restore: bool = True,
+    concurrency: int = 8,
 ) -> dict[str, Any]:
     workdir = Path(out) if out else target_dir(target.name) / "sweep"
     workdir.mkdir(parents=True, exist_ok=True)
@@ -353,257 +973,88 @@ def sweep(
             break
     if account is None:
         raise RuntimeError(f"account {target.account!r} not found")
-    session = login(account)
 
     sql = SqlProbeAdapter()
     trace = OpcodeTraceAdapter()
     requests = _requests(manifest, limit, grep, destructive=include_destructive)
     facts_path = workdir / "facts.jsonl"
     dropped_path = workdir / "dropped.jsonl"
+    tags_by_index = {i: roll_tag() for i in range(1, len(requests) + 1)}
+    all_tags = [tags_by_index[i] for i in range(1, len(requests) + 1)]
+    normal = [
+        (i, item)
+        for i, item in enumerate(requests, 1)
+        if not _is_logout(str(item["url"]))
+    ]
+    logout = [
+        (i, item) for i, item in enumerate(requests, 1) if _is_logout(str(item["url"]))
+    ]
+    outcomes = _run_pool(
+        _SharedSession(account),
+        sql,
+        trace,
+        normal,
+        tag_for=lambda i: tags_by_index[i],
+        probe_tag_for=lambda i: tags_by_index[i],
+        tags_for=lambda i: [tags_by_index[i]],
+        tagged=True,
+        timeout=timeout,
+        concurrency=concurrency,
+    )
+    outcomes += _run_pool(
+        _FreshSession(account),
+        sql,
+        trace,
+        logout,
+        tag_for=lambda i: tags_by_index[i],
+        probe_tag_for=lambda i: tags_by_index[i],
+        tags_for=lambda i: [tags_by_index[i]],
+        tagged=True,
+        timeout=timeout,
+        concurrency=1,
+    )
+    outcomes.sort(key=lambda o: o.index)
     written = 0
     discarded = 0
     node_total = 0
     node_max = 0
     trimmed_total = 0
-    with (
-        httpx.Client(cookies=session.cookies, follow_redirects=False, timeout=timeout) as client,
-        facts_path.open("w", encoding="utf-8") as sink,
-        dropped_path.open("w", encoding="utf-8") as dropped,
-    ):
-        epoch = 0
-        page_cache: dict[tuple[str, int], list[Any] | None] = {}
-        relogin_pending = False
-        for index, item in enumerate(requests, start=1):
-            if relogin_pending:
-                try:
-                    session = login(account)
-                    client.cookies.update(session.cookies)
-                    epoch += 1
-                    relogin_pending = False
-                except Exception:  # noqa: BLE001 - a failed relogin is a fact, not a crash
-                    relogin_pending = False
-            tag = roll_tag()
-            values, values_source, form_unfilled = _values_for(
-                client, item, epoch, page_cache, timeout
-            )
-            param = _choose_param(values, str(item.get("param") or ""))
-            values.pop(param, None)
-            values[param] = tag
-            flow = FlowProbe(tag=tag)
-            flow.arm()
-            probe_id = "".join(random.choices(string.ascii_lowercase + string.digits, k=12))
-            _arm_sql(sql, probe_id)
-            trace_id = "".join(random.choices(string.ascii_lowercase + string.digits, k=12))
-            try:
-                trace.arm_probe(
-                    trace_id,
-                    TraceRequest(output=trace_id, all_mode=True, tag=tag, max_lines=0),
-                )
-                headers = {
-                    "X-TIA-Flow": flow.probe_id,
-                    "X-TIA-Probe": probe_id,
-                    "X-TIA-Trace": trace_id,
-                }
-                error = ""
-                redirects: list[dict[str, Any]] = []
-                relogin_attempts = 0
-                session_lost = ""
-                while True:
-                    _stateless_csrf(client, values)
-                    response, redirects, error = _send_request(
-                        client, item, values, headers, timeout
-                    )
-                    session_lost = _session_lost(response, item)
-                    if not session_lost or relogin_attempts >= 2:
-                        break
-                    relogin_attempts += 1
-                    try:
-                        session = login(account)
-                    except Exception as exc:  # noqa: BLE001 - record the failure
-                        error = f"relogin: {type(exc).__name__}: {exc}"
-                        break
-                    client.cookies.update(session.cookies)
-                    epoch += 1
-                    values, values_source, form_unfilled = _values_for(
-                        client, item, epoch, page_cache, timeout
-                    )
-                    param = _choose_param(values, str(item.get("param") or ""))
-                    values.pop(param, None)
-                    values[param] = tag
-                if _is_logout(str(item["url"])):
-                    relogin_pending = True
-                flow.read()
-                hits = flow.hits()
-                results = sql.read_results(probe_id)
-                statements = []
-                queries: list[dict[str, Any]] = []
-                for result in results:
-                    for query in result.get("queries") or []:
-                        if isinstance(query, dict):
-                            queries.append(query)
-                for query in queries:
-                    text = str(query.get("sql") or "")
-                    file_name = str(query.get("target_file") or "")
-                    line_no = query.get("target_line") or 0
-                    if not file_name:
-                        stack = str(query.get("call_stack") or "").splitlines()
-                        for frame in stack:
-                            head, _, _rest = frame.partition(" | ")
-                            name, _, raw = head.rpartition(":")
-                            try:
-                                file_name, line_no = name, int(raw)
-                            except ValueError:
-                                continue
-                            break
-                    if "|" in file_name:
-                        frames = [part for part in file_name.split("|") if part]
-                        file_name = frames[0] if frames else file_name
-                    offset = text.find(tag) if tag else -1
-                    snippet = (
-                        text[max(0, offset - 80) : offset + len(tag) + 80] if offset >= 0 else ""
-                    )
-                    statements.append(
-                        {
-                            "file": file_name or None,
-                            "line": line_no or None,
-                            "statement": text[:2000],
-                            "tag_in_statement": offset >= 0,
-                            "tag_offset": offset,
-                            "snippet": snippet,
-                            "rows": query.get("rows"),
-                        }
-                    )
-                trace_snapshot = trace.read_probe(trace_id)
-                trace_text = trace_snapshot.text or ""
-                trace_hits = trace_dataflow.extract(trace_text, tag)
-                source_hits = trace_dataflow.extract_sources(trace_text)
-                tag_in_response = tag in response.text if response is not None else False
-                nodes = trace_dataflow.nodes(trace_hits)
-                tag_in_sql = any(s["tag_in_statement"] for s in statements)
-                sql_sinks = [s for s in statements if s["tag_in_statement"]]
-                output_sinks = [
-                    hit.to_dict()
-                    for hit in hits
-                    if hit.kind == "echo"
-                    or (hit.kind == "call" and hit.func in trace_dataflow.OUTPUT_FUNCS)
-                ]
-                tag_context = _tag_context(response, tag)
-                extra_sink_keys = [
-                    f"{s['file']}:{s['line']}" for s in sql_sinks if s.get("file") and s.get("line")
-                ]
-                window = trace_dataflow.trim(
-                    trace_text,
-                    tag,
-                    extra_sink_keys,
-                )
-                raw_dir = workdir / "raw" / tag
-                raw_dir.mkdir(parents=True, exist_ok=True)
-                (raw_dir / "request.json").write_text(
-                    json.dumps(
-                        {
-                            "kind": item["kind"],
-                            "method": item["method"],
-                            "url": item["url"],
-                            "param": item["param"],
-                            "values": values,
-                            "account": target.account,
-                            "request_headers": dict(response.request.headers)
-                            if response is not None
-                            else {},
-                        },
-                        ensure_ascii=False,
-                        indent=2,
-                    ),
-                    encoding="utf-8",
-                )
-                if response is not None:
-                    head = "\n".join(f"{k}: {v}" for k, v in response.headers.items())
-                    (raw_dir / "response.http").write_text(
-                        f"# status {response.status_code}\n{head}\n\n{response.text}",
-                        encoding="utf-8",
-                    )
-                (raw_dir / "trace.log").write_text(trace_text, encoding="utf-8")
-                fact = {
-                    "tag": tag,
-                    "request": {
-                        "kind": item["kind"],
-                        "method": item["method"],
-                        "url": item["url"],
-                        "param": param,
-                        "values": values,
-                        "account": target.account,
-                        "values_source": values_source,
-                        "form_unfilled": form_unfilled,
-                    },
-                    "response": {
-                        "status": response.status_code if response is not None else 0,
-                        "final_url": str(response.url) if response is not None else "",
-                        "bytes": len(response.content) if response is not None else 0,
-                        "content_type": response.headers.get("content-type", "")
-                        if response is not None
-                        else "",
-                        "tag_in_response": tag_in_response,
-                        "tag_context": tag_context,
-                        "error": error,
-                        "redirects": redirects,
-                    },
-                    "session": {
-                        "epoch": epoch,
-                        "relogin_attempts": relogin_attempts,
-                        "lost_reason": session_lost,
-                    },
-                    "flow": summarize_hits(hits),
-                    "flow_hits": [hit.to_dict() for hit in hits[:50]],
-                    "sinks": {"xss": output_sinks, "sql": sql_sinks},
-                    "sources": [
-                        {
-                            "file": hit.file,
-                            "line": hit.line,
-                            "op": hit.op,
-                            "func": hit.func,
-                            "name": hit.name,
-                        }
-                        for hit in source_hits
-                    ],
-                    "sql": statements,
-                    "tag_in_sql": tag_in_sql,
-                    "trace": {
-                        "chars": len(trace_text),
-                        "lines": len(trace_text.splitlines()),
-                        "hits": len(trace_hits),
-                        "sources": len(source_hits),
-                        "nodes": nodes,
-                        "window": {
-                            "start_seq": window.start_seq,
-                            "first_source": window.first_source,
-                            "last_sink": window.last_sink,
-                            "kept": window.kept,
-                            "kept_raw": window.kept_raw,
-                            "internal_dropped": window.internal_dropped,
-                            "total": window.total,
-                            "nodes": window.nodes,
-                        },
-                        "sequence": trace_dataflow.summarize(trace_hits, 40),
-                        "raw": str(raw_dir / "trace.log"),
-                    },
-                    "raw_dir": str(raw_dir),
-                }
-                if tag_in_response or tag_in_sql:
-                    node_total += len(nodes)
-                    node_max = max(node_max, len(nodes))
-                    trimmed_total += len(window.nodes)
-                    sink.write(json.dumps(fact, ensure_ascii=False) + "\n")
-                    written += 1
-                else:
-                    dropped.write(json.dumps(fact, ensure_ascii=False) + "\n")
-                    discarded += 1
-            finally:
-                flow.disarm()
-                sql.disarm(probe_id)
-                trace.disarm_probe(trace_id)
+    with facts_path.open("w", encoding="utf-8") as sink, dropped_path.open(
+        "w", encoding="utf-8"
+    ) as dropped:
+        for outcome in outcomes:
+            item = requests[outcome.index - 1]
+            fact, nodes, window, accepted = _first_pass_record(outcome, item, target, workdir)
+            if accepted:
+                node_total += len(nodes)
+                node_max = max(node_max, len(nodes))
+                trimmed_total += len(window.nodes)
+                sink.write(json.dumps(fact, ensure_ascii=False) + "\n")
+                written += 1
+            else:
+                dropped.write(json.dumps(fact, ensure_ascii=False) + "\n")
+                discarded += 1
             print(
-                f"[sweep] {index}/{len(requests)} {item['method']} {item['url']} {item['param']} tag={tag}"
+                f"[sweep] {outcome.index}/{len(requests)} {item['method']} "
+                f"{item['url']} {item['param']} tag={outcome.tag}"
             )
+    second: dict[str, Any] = {
+        "second_order_detected": 0,
+        "second_order_facts": 0,
+        "writes": 0,
+    }
+    if second_order and all_tags:
+        second = _second_order(
+            target,
+            requests,
+            tags=all_tags,
+            sql=sql,
+            trace=trace,
+            timeout=timeout,
+            workdir=workdir,
+            account=account,
+            concurrency=concurrency,
+        )
     summary = {
         "target": target.name,
         "requests": written,
@@ -614,10 +1065,15 @@ def sweep(
         "facts": str(facts_path),
         "dropped_facts": str(dropped_path),
         "db_backup": backed_up,
+        "second_order": second,
+        "concurrency": concurrency,
     }
+    if restore and backed_up and db is not None:
+        dbbackup.restore(db, Path(backed_up["path"]))
+        summary["db_restored"] = backed_up["path"]
+        print("[sweep] db restored {}".format(backed_up["path"]))
     (workdir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return summary
-
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -629,12 +1085,23 @@ def main(argv: list[str] | None = None) -> int:
         "--slices", type=Path, default=None, help="directory with taint-analysis-graphs.json files"
     )
     parser.add_argument("--limit", type=int, default=60)
+    parser.add_argument(
+        "--concurrency", type=int, default=8, help="parallel requests per pass (1 = serial)"
+    )
     parser.add_argument("--grep", default="", help="only requests whose URL contains this text")
     parser.add_argument(
         "--out", default="", help="output directory (default artifacts/<target>/sweep)"
     )
     parser.add_argument(
         "--skip-db-backup", action="store_true", help="do not dump the target database first"
+    )
+    parser.add_argument(
+        "--skip-second-order",
+        action="store_true",
+        help="do not replay the requests untagged to look for stored tags",
+    )
+    parser.add_argument(
+        "--no-restore-db", action="store_true", help="leave the database changes in place"
     )
     parser.add_argument("--restore-db", type=Path, default=None, help="restore this dump and exit")
     parser.add_argument(
@@ -668,6 +1135,9 @@ def main(argv: list[str] | None = None) -> int:
         out=args.out,
         db_backup=not args.skip_db_backup,
         include_destructive=args.include_destructive,
+        second_order=not args.skip_second_order,
+        restore=not args.no_restore_db,
+        concurrency=args.concurrency,
     )
     print(json.dumps(summary, indent=2))
     out_dir = Path(summary["facts"]).parent if summary.get("facts") else Path(args.out)
