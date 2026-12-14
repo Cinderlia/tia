@@ -18,7 +18,7 @@ import sys
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from tia.ad.llm import LlmClient
 from tia.cap.case import parse_sink
@@ -674,6 +674,41 @@ async def _stage_p0_open(state: _TriggerState) -> TriggerResult | None:
     return None
 
 
+def _skip_dbg(msg: str) -> None:
+    if os.environ.get("TIA_SKIP_DEBUG"):
+        print(f"[skip-debug] {msg}", file=sys.stderr, flush=True)
+
+
+def _rebase(url: str, base_url: str) -> str:
+    """Anchor a scanner URL onto the run's own origin, keeping path and query.
+
+    The sweep records the address a form was fetched from (for example the
+    host's ``172.28.8.69:8008``); the agent runs against its own base URL.  The
+    path and the query are the proved request, the origin is not.
+    """
+
+    split = urlsplit(url)
+    base = urlsplit(base_url)
+    base_path = base.path.rstrip("/")
+    path = split.path
+    if base_path and path.startswith(base_path):
+        path = path[len(base_path):] or "/"
+    out = f"{base.scheme}://{base.netloc}{base_path}{path}"
+    return out + (f"?{split.query}" if split.query else "")
+
+
+def _drop_tag_params(url: str, tag: str) -> str:
+    """Remove the proven tag from a request URL; the payload slot is filled later."""
+
+    if not tag:
+        return url
+    split = urlsplit(url)
+    if not split.query:
+        return url
+    kept = [(key, value) for key, value in parse_qsl(split.query, keep_blank_values=True) if value != tag]
+    return urlunsplit((split.scheme, split.netloc, split.path, urlencode(kept), split.fragment))
+
+
 def _evidence_location(state: _TriggerState) -> Any:
     """The request the scanner already proved for this sink, or None.
 
@@ -683,25 +718,46 @@ def _evidence_location(state: _TriggerState) -> Any:
     """
 
     evidence = state.slice_doc.get("evidence")
+    _skip_dbg(
+        f"evidence_location keys={sorted(state.slice_doc)} "
+        f"provenance={state.slice_doc.get('provenance')!r} "
+        f"evidence={'dict' if isinstance(evidence, dict) else type(evidence).__name__}"
+    )
     if not isinstance(evidence, dict):
         return None
     request = evidence.get("request") or {}
     url = str(request.get("url") or "").strip()
     if not url:
         return None
-    place = evidence.get("placement") or {}
-    tag_param = str(place.get("param") or "")
+    original = str(request.get("original_url") or "").strip()
+    if original:
+        # the scan kept the request before its payload replaced a value: that
+        # is the template the read step should replay (payload comes from the
+        # write stage, not from this request)
+        reply = {
+            "url": _rebase(original, state.base_url),
+            "method": str(request.get("method") or "GET"),
+            "params": {},
+            "account": str(request.get("account") or ""),
+            "why": "scanner-proved request",
+        }
+        return accept_location(reply, base_url=state.base_url, accounts=public_catalog(get_runtime().settings.accounts_path))
+    tag = str(evidence.get("fact_tag") or "")
+    url = _drop_tag_params(url, tag)
+    present = dict(parse_qsl(urlsplit(url).query, keep_blank_values=True))
     values = request.get("values") or {}
     params: dict[str, str] = {}
     for name, value in values.items():
         text = str(value)
-        if tag_param and name == tag_param and text == str(place.get("payload_tag") or text):
+        if tag and text == tag:
             # the proved value is the tag itself: the payload slot is filled
             # again by the inject stage, not by this read request
             continue
+        if present.get(str(name)) == text:
+            continue
         params[str(name)] = text
     reply = {
-        "url": url,
+        "url": _rebase(url, state.base_url),
         "method": str(request.get("method") or "GET"),
         "params": params,
         "account": str(request.get("account") or ""),
@@ -793,6 +849,7 @@ async def _stage_p1_read_page(state: _TriggerState) -> TriggerResult | None:
     feedback = ""
     proven: dict[str, Any] = {}
     hint = _evidence_location(state)
+    _skip_dbg(f"p1 hint={'hit' if hint is not None else 'miss'} {getattr(hint, 'url', '')}")
     if hint is not None:
         state.notes["p1_scanner_hint"] = {"url": hint.url, "method": hint.method}
     for _attempt in range(3):

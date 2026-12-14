@@ -128,19 +128,30 @@ def _sql_hits(sql: Any, file_: str, line: int) -> list[dict[str, Any]]:
     return hits
 
 
-def fact_hits_sink(fact: dict[str, Any], file_: str, line: int) -> bool:
-    """The fact proves this sink line: the tag was echoed or reached a statement.
+def _file_in_trace(fact: dict[str, Any], file_: str) -> bool:
+    """The page that echoed the tag also executed code from this file."""
 
-    A trace node alone is not proof: the request rendered the page, but the tag
-    may not have been in it.  The response flag and the statement flag are.
+    name = Path(file_).name
+    for ref in (fact.get("trace") or {}).get("nodes") or []:
+        text = str(ref)
+        if ":" not in text:
+            continue
+        if Path(text.rsplit(":", 1)[0]).name == name:
+            return True
+    return False
+
+
+def fact_hits_sink(fact: dict[str, Any], file_: str, line: int, kind: str = "") -> bool:
+    """The fact proves this slice: an echoed tag for XSS, a statement hit for SQL.
+
+    XSS is a page property: the response carries the tag and the page executed
+    the sink file, whatever line the echo came from.  SQL is a statement
+    property at the slice's own sink line.
     """
 
-    trace = fact.get("trace") or {}
-    echoed = bool((fact.get("response") or {}).get("tag_in_response"))
-    if echoed:
-        for ref in trace.get("nodes") or []:
-            if _same_ref(str(ref), file_, line):
-                return True
+    if "xss" in str(kind).lower():
+        echoed = bool((fact.get("response") or {}).get("tag_in_response"))
+        return echoed and _file_in_trace(fact, file_)
     return any(row.get("tag_in_statement") for row in _sql_hits(fact.get("sql"), file_, line))
 
 
@@ -163,11 +174,15 @@ def _placement(request: dict[str, Any], tag: str) -> dict[str, Any]:
 
 def _evidence(fact: dict[str, Any], file_: str, line: int) -> Evidence:
     request = dict(fact.get("request") or {})
+    final_url = str((fact.get("response") or {}).get("final_url") or "")
+    if final_url:
+        request.setdefault("original_url", request.get("url"))
+        request["url"] = final_url
     tag = str(fact.get("tag") or "")
     response = {
         key: value
         for key, value in (fact.get("response") or {}).items()
-        if key in {"status", "bytes", "tag_in_response"}
+        if key in {"status", "bytes", "tag_in_response", "final_url"}
     }
     sql = tuple(_sql_hits(fact.get("sql"), file_, line))
     trace = fact.get("trace") or {}
@@ -198,11 +213,33 @@ def load_facts(path: Path) -> list[dict[str, Any]]:
     return facts
 
 
-def _best_fact(facts: list[dict[str, Any]], file_: str, line: int) -> dict[str, Any] | None:
-    for fact in facts:
-        if fact_hits_sink(fact, file_, line):
-            return fact
-    return None
+def _line_in_trace(fact: dict[str, Any], file_: str, line: int) -> bool:
+    """The page executed exactly this sink line (a stronger match than the file)."""
+
+    name = Path(file_).name
+    for ref in (fact.get("trace") or {}).get("nodes") or []:
+        text = str(ref)
+        if ":" not in text:
+            continue
+        path, _, num = text.rpartition(":")
+        if Path(path).name == name and num.strip() == str(line):
+            return True
+    return False
+
+
+def _best_fact(
+    facts: list[dict[str, Any]], file_: str, line: int, kind: str = ""
+) -> dict[str, Any] | None:
+    matched = [fact for fact in facts if fact_hits_sink(fact, file_, line, kind)]
+    if not matched:
+        return None
+    if "xss" in str(kind).lower():
+        # the scanner proves the page, but several pages may execute the sink
+        # file; prefer the one that reached the sink line itself
+        for fact in matched:
+            if _line_in_trace(fact, file_, line):
+                return fact
+    return matched[0]
 
 
 def iter_chains(root: Path):
@@ -242,7 +279,8 @@ def load_scanner(
     for chain, sinks in iter_chains(root):
         for slice_doc in sinks:
             file_, line = sink_ref(slice_doc)
-            fact = _best_fact(facts, file_, line) if file_ and line else None
+            kind = str(slice_doc.get("kind") or chain)
+            fact = _best_fact(facts, file_, line, kind) if file_ and line else None
             loaded.append((chain, slice_doc, _evidence(fact, file_, line) if fact else None))
     return loaded
 
@@ -295,7 +333,12 @@ def attach_evidence(
             continue
         if not file_ or not line:
             continue
-        fact = _best_fact(facts, file_, line)
+        fact = _best_fact(
+            facts,
+            file_,
+            line,
+            str(slice_doc.get("kind") or slice_doc.get("chain") or ""),
+        )
         if fact is None:
             slice_doc.setdefault("provenance", "zipper")
             continue

@@ -347,7 +347,8 @@ def _row_sink_hit(row: dict[str, Any], facts: list[dict[str, Any]]) -> bool:
         if not match:
             return False
         sink, line = match.group(1), int(match.group(2))
-    return any(fact_hits_sink(fact, sink, line) for fact in facts)
+    kind = str(row.get("kind") or row.get("chain") or "")
+    return any(fact_hits_sink(fact, sink, line, kind) for fact in facts)
 
 
 def generate(root: Path, out: Path) -> dict[str, int]:

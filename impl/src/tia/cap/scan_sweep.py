@@ -332,6 +332,7 @@ def sweep(
                     },
                     "response": {
                         "status": response.status_code if response is not None else 0,
+                        "final_url": str(response.url) if response is not None else "",
                         "bytes": len(response.content) if response is not None else 0,
                         "content_type": response.headers.get("content-type", "") if response is not None else "",
                         "tag_in_response": tag_in_response,

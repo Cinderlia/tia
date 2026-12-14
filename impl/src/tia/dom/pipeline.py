@@ -470,6 +470,13 @@ async def _run_second_order_round(
 
     round_index = len(result.rounds)
     raw = dict(leased["slice"])
+    if os.environ.get("TIA_SKIP_DEBUG"):
+        print(
+            f"[skip-debug] trigger slice provenance={raw.get('provenance')!r} "
+            f"evidence={type(raw.get('evidence')).__name__} keys={sorted(raw)}",
+            file=sys.stderr,
+            flush=True,
+        )
     trigger_url = base_url
     try:
         trigger = await run_trigger(
