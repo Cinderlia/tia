@@ -204,6 +204,10 @@ def _auth_redirect(location: str) -> bool:
 def _session_lost(response: httpx.Response | None, item: dict[str, Any]) -> str:
     if response is None:
         return ""
+    requested = urlsplit(str(item.get("url") or ""))
+    if AUTH_URL_RE.search(f"{requested.path} {requested.query}"):
+        # A login/registration form on its own page is expected; it is not a loss.
+        return ""
     status = response.status_code
     if status in (401, 403):
         return "status"
@@ -643,7 +647,9 @@ def main(argv: list[str] | None = None) -> int:
     print(json.dumps(summary, indent=2))
     out_dir = Path(summary["facts"]).parent if summary.get("facts") else Path(args.out)
     facts_path = out_dir / "facts.jsonl"
-    if facts_path.exists() and any(args.slices.rglob("taint-analysis-graphs.json")):
+    if facts_path.exists() and not any(args.slices.rglob("taint-analysis-graphs.json")):
+        print(f"[sweep] no slices under {args.slices}; skipping slice generation")
+    elif facts_path.exists():
         from tia.cap.slice_gen import combine
 
         slices_dir = out_dir / "slices"
