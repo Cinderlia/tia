@@ -49,4 +49,18 @@ targets:
     accounts: artifacts/accounts/wordpress.yaml
     account: wp-admin
     depth: 2
-    exclude: 'admin-ajax\.php|xmlrpc\.php|wp-json|feed|trackback' 
+    exclude: 'admin-ajax\.php|xmlrpc\.php|wp-json|feed|trackback'
+
+  - name: partdb
+    base_url: http://172.28.8.69:8008/partdb/en/
+    source: /app/partdb
+    path_prefix: /partdb/en/
+    accounts: artifacts/accounts/partdb.yaml
+    account: partdb-admin
+    depth: 3
+    db:
+      host: 127.0.0.1
+      port: 3306
+      user: root
+      password: ""
+      name: partdb

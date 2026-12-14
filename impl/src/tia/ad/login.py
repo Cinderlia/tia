@@ -8,6 +8,9 @@ and trace tools unchanged.
 
 from __future__ import annotations
 
+import base64
+import os
+import re
 from dataclasses import dataclass, field
 from http.cookies import SimpleCookie
 from typing import Any
@@ -88,6 +91,26 @@ def _submit_values(form: PageForm, username: str, password: str) -> dict[str, st
     return values
 
 
+_CSRF_INPUT = re.compile(r"<input[^>]*name=\"_csrf_token\"[^>]*>")
+
+
+def _stateless_csrf(client: Any, page_text: str) -> str | None:
+    """Symfony stateless CSRF: the form ships a placeholder token the browser
+    replaces with random bytes and pairs with a ``<placeholder>_<token>`` cookie.
+    Returns the replacement token when the page uses that scheme."""
+
+    for tag in _CSRF_INPUT.findall(page_text):
+        if "csrf-protection" not in tag or "data-csrf-protection-cookie-value" in tag:
+            continue
+        placeholder = re.search(r'value="([^"]*)"', tag)
+        if not placeholder or not re.fullmatch(r"[-_a-zA-Z0-9]{4,22}", placeholder.group(1)):
+            continue
+        token = base64.b64encode(os.urandom(18)).decode()
+        client.cookies.set(f"{placeholder.group(1)}_{token}", placeholder.group(1), path="/")
+        return token
+    return None
+
+
 def _login_page_is_over(body: str, url: str) -> bool:
     """A page without a password form (or with a logout link) means login ended."""
 
@@ -160,6 +183,9 @@ def login(
             if form is None:
                 return LoginResult(False, page.status_code, str(page.url), "NO_LOGIN_FORM")
             values = _submit_values(form, account.username, account.password)
+            csrf_token = _stateless_csrf(client, page.text)
+            if csrf_token and "_csrf_token" in values:
+                values["_csrf_token"] = csrf_token
             action = urljoin(str(page.url), form.action or str(page.url))
             method = (form.method or "POST").upper()
             response = client.request(

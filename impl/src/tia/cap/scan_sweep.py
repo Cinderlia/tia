@@ -14,7 +14,9 @@ aligned by tag, so a slice can be checked against real execution later.
 from __future__ import annotations
 
 import argparse
+import base64
 import json
+import os
 import random
 import re
 import string
@@ -164,7 +166,7 @@ def _requests(
             for item in out
             if not (item["method"] == "POST" and DESTRUCTIVE_RE.search(urlsplit(item["url"]).path))
         ]
-    return out
+    return out[:limit]
 
 
 def _arm_sql(adapter: SqlProbeAdapter, probe_id: str) -> str:
@@ -276,6 +278,22 @@ def _choose_param(values: dict[str, str], preferred: str) -> str:
     return preferred
 
 
+_CSRF_PLACEHOLDER = re.compile(r"^[-_a-zA-Z0-9]{4,22}$")
+_CSRF_TOKEN = re.compile(r"^[-_/+a-zA-Z0-9]{24,}$")
+
+
+def _stateless_csrf(client: httpx.Client, values: dict[str, str]) -> None:
+    """Symfony stateless CSRF: replace the form's placeholder token with random
+    bytes and pair it with the ``<placeholder>_<token>`` cookie the JS sets."""
+
+    token = values.get("_csrf_token")
+    if not token or _CSRF_TOKEN.match(token) or not _CSRF_PLACEHOLDER.match(token):
+        return
+    replacement = base64.b64encode(os.urandom(18)).decode()
+    client.cookies.set(f"{token}_{replacement}", token, path="/")
+    values["_csrf_token"] = replacement
+
+
 def _send_request(
     client: httpx.Client,
     item: dict[str, Any],
@@ -308,7 +326,7 @@ def _send_request(
 def sweep(
     target: Target,
     *,
-    slices: Path,
+    slices: Path | None = None,
     limit: int = 60,
     grep: str = "",
     timeout: float = 15.0,
@@ -391,6 +409,7 @@ def sweep(
                 relogin_attempts = 0
                 session_lost = ""
                 while True:
+                    _stateless_csrf(client, values)
                     response, redirects, error = _send_request(
                         client, item, values, headers, timeout
                     )
@@ -639,8 +658,8 @@ def main(argv: list[str] | None = None) -> int:
         dbbackup.restore(db, args.restore_db)
         print(f"restored {args.restore_db} into {db.name}")
         return 0
-    if args.slices is None:
-        raise SystemExit("--slices is required to sweep")
+    if args.slices is not None and args.restore_db is None:
+        pass  # merge + generate below; without --slices the merge step is skipped
     summary = sweep(
         targets[args.target],
         slices=args.slices,
@@ -653,20 +672,29 @@ def main(argv: list[str] | None = None) -> int:
     print(json.dumps(summary, indent=2))
     out_dir = Path(summary["facts"]).parent if summary.get("facts") else Path(args.out)
     facts_path = out_dir / "facts.jsonl"
-    if facts_path.exists() and not any(args.slices.rglob("taint-analysis-graphs.json")):
+    if not facts_path.exists():
+        return 0
+    slices_dir = out_dir / "slices"
+    if args.slices is not None and not any(args.slices.rglob("taint-analysis-graphs.json")):
         print(f"[sweep] no slices under {args.slices}; skipping slice generation")
-    elif facts_path.exists():
-        from tia.cap.slice_gen import combine
+        return 0
+    if args.slices is None:
+        from tia.cap.slice_gen import from_facts
 
-        slices_dir = out_dir / "slices"
-        counts = combine(
-            args.slices, facts_path, slices_dir, require_evidence=args.require_evidence
-        )
-        matched = counts.pop("_matched", 0)
-        print(
-            f"slices {sum(counts.values())} ({matched} matched, "
-            f"{sum(counts.values()) - matched} generated) -> {slices_dir}/navi"
-        )
+        print("[sweep] no --slices; skipping merge, generating slices from facts")
+        counts = from_facts(facts_path, slices_dir)
+        print(f"slices {sum(counts.values())} (from facts only) -> {slices_dir}/navi")
+        return 0
+    from tia.cap.slice_gen import combine
+
+    counts = combine(
+        args.slices, facts_path, slices_dir, require_evidence=args.require_evidence
+    )
+    matched = counts.pop("_matched", 0)
+    print(
+        f"slices {sum(counts.values())} ({matched} matched, "
+        f"{sum(counts.values()) - matched} generated) -> {slices_dir}/navi"
+    )
     return 0
 
 
