@@ -13,6 +13,12 @@ targets:
     accounts: artifacts/accounts/phoenix.yaml
     account: customer
     depth: 3
+    db:
+      host: 127.0.0.1
+      port: 3306
+      user: Phoenix
+      password: Phoenix
+      name: Phoenix
 
   - name: dvwa
     base_url: http://172.28.8.69:8008/dvwa/

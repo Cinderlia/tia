@@ -68,6 +68,7 @@ class Target:
     account: str = ""
     exclude: str = ""
     depth: int = 3
+    db: dict[str, Any] | None = None
 
 
 def artifacts_root() -> Path:
@@ -94,6 +95,7 @@ def load_targets(path: Path | None = None) -> dict[str, Target]:
             accounts=item.get("accounts") or "",
             account=item.get("account") or "",
             depth=int(item.get("depth") or 3),
+            db=item.get("db"),
         )
         targets[target.name] = target
     return targets

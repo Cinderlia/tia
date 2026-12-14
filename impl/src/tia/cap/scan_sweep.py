@@ -27,13 +27,17 @@ import httpx
 from tia.ad.login import login
 from tia.ad.opcode_trace import OpcodeTraceAdapter, TraceRequest, TraceTarget
 from tia.ad.sqlprobe import SqlProbeAdapter
-from tia.cap import domscan, formfill, trace_dataflow
+from tia.cap import dbbackup, domscan, formfill, trace_dataflow
 from tia.cap.flow import FlowProbe, summarize_hits
 from tia.cap.scanner import Target, load_targets, repo_root, target_dir
 from tia.inf.accounts import load_accounts
 
 MAX_PARAMS = 3
 MAX_TARGETS = 16
+
+# Destructive account actions are skipped: replaying them deletes or rewrites
+# the account the rest of the sweep needs. ``--include-destructive`` opts in.
+DESTRUCTIVE_RE = re.compile(r"(nuke|delete|remove|password|unsubscribe)", re.I)
 
 
 def _tag_context(response: httpx.Response | None, tag: str) -> dict[str, Any]:
@@ -126,7 +130,9 @@ def _sample(params: dict[str, Any]) -> dict[str, str]:
     return values
 
 
-def _requests(manifest: dict[str, Any], limit: int, grep: str = "") -> list[dict[str, Any]]:
+def _requests(
+    manifest: dict[str, Any], limit: int, grep: str = "", *, destructive: bool = False
+) -> list[dict[str, Any]]:
     """One request per (page|form, visible parameter) pair."""
     out: list[dict[str, Any]] = []
     for page in manifest.get("pages") or []:
@@ -152,7 +158,13 @@ def _requests(manifest: dict[str, Any], limit: int, grep: str = "") -> list[dict
             )
     if grep:
         out = [item for item in out if grep in item["url"]]
-    return out[:limit]
+    if not destructive:
+        out = [
+            item
+            for item in out
+            if not (item["method"] == "POST" and DESTRUCTIVE_RE.search(urlsplit(item["url"]).path))
+        ]
+    return out
 
 
 def _arm_sql(adapter: SqlProbeAdapter, probe_id: str) -> str:
@@ -297,9 +309,16 @@ def sweep(
     grep: str = "",
     timeout: float = 15.0,
     out: str = "",
+    db_backup: bool = True,
+    include_destructive: bool = False,
 ) -> dict[str, Any]:
     workdir = Path(out) if out else target_dir(target.name) / "sweep"
     workdir.mkdir(parents=True, exist_ok=True)
+    backed_up: dict[str, Any] | None = None
+    db = dbbackup.from_target(target)
+    if db_backup and db is not None:
+        backed_up = dbbackup.backup(db, target_dir(target.name) / "db-backups")
+        print(f"[sweep] db backup {backed_up['path']} ({backed_up['bytes']} bytes)")
     manifest = json.loads((target_dir(target.name) / "manifest.json").read_text(encoding="utf-8"))
     account = None
     accounts_path = Path(target.accounts)
@@ -315,7 +334,7 @@ def sweep(
 
     sql = SqlProbeAdapter()
     trace = OpcodeTraceAdapter()
-    requests = _requests(manifest, limit, grep)
+    requests = _requests(manifest, limit, grep, destructive=include_destructive)
     facts_path = workdir / "facts.jsonl"
     dropped_path = workdir / "dropped.jsonl"
     written = 0
@@ -570,6 +589,7 @@ def sweep(
         "nodes_trimmed_avg": round(trimmed_total / written, 1) if written else 0,
         "facts": str(facts_path),
         "dropped_facts": str(dropped_path),
+        "db_backup": backed_up,
     }
     (workdir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return summary
@@ -582,19 +602,43 @@ def main(argv: list[str] | None = None) -> int:
         "--targets", type=Path, help="targets yaml (default impl/config/targets.yaml)"
     )
     parser.add_argument(
-        "--slices", type=Path, required=True, help="directory with taint-analysis-graphs.json files"
+        "--slices", type=Path, default=None, help="directory with taint-analysis-graphs.json files"
     )
     parser.add_argument("--limit", type=int, default=60)
     parser.add_argument("--grep", default="", help="only requests whose URL contains this text")
     parser.add_argument(
         "--out", default="", help="output directory (default artifacts/<target>/sweep)"
     )
+    parser.add_argument(
+        "--skip-db-backup", action="store_true", help="do not dump the target database first"
+    )
+    parser.add_argument("--restore-db", type=Path, default=None, help="restore this dump and exit")
+    parser.add_argument(
+        "--include-destructive",
+        action="store_true",
+        help="also replay account-deleting/password-changing forms",
+    )
     args = parser.parse_args(argv)
     targets = load_targets(args.targets)
     if args.target not in targets:
         raise SystemExit(f"unknown target {args.target!r}")
+    db = dbbackup.from_target(targets[args.target])
+    if args.restore_db is not None:
+        if db is None:
+            raise SystemExit(f"target {args.target!r} declares no database")
+        dbbackup.restore(db, args.restore_db)
+        print(f"restored {args.restore_db} into {db.name}")
+        return 0
+    if args.slices is None:
+        raise SystemExit("--slices is required to sweep")
     summary = sweep(
-        targets[args.target], slices=args.slices, limit=args.limit, grep=args.grep, out=args.out
+        targets[args.target],
+        slices=args.slices,
+        limit=args.limit,
+        grep=args.grep,
+        out=args.out,
+        db_backup=not args.skip_db_backup,
+        include_destructive=args.include_destructive,
     )
     print(json.dumps(summary, indent=2))
     out_dir = Path(summary["facts"]).parent if summary.get("facts") else Path(args.out)
