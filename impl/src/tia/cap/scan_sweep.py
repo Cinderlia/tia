@@ -219,7 +219,7 @@ def _form_for(
     action = str(item["url"])
     for page in (action, _strip_query(action)):
         key = (page, epoch)
-        if key not in cache:
+        if key not in cache or item.get("kind") == "form":
             try:
                 response = client.get(page, timeout=timeout)
             except httpx.HTTPError:
