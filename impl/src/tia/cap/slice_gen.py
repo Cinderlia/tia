@@ -274,7 +274,14 @@ def _row_to_raw(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def combine(slice_root: Path, facts_path: Path, out: Path, *, min_similarity: float = 0.8) -> dict[str, int]:
+def combine(
+    slice_root: Path,
+    facts_path: Path,
+    out: Path,
+    *,
+    min_similarity: float = 0.8,
+    require_evidence: bool = False,
+) -> dict[str, int]:
     """Merge executed windows in, generate the rest, split everything by chain.
 
     One root holds both: a slice with dataflow above the floor keeps its merged
@@ -292,7 +299,7 @@ def combine(slice_root: Path, facts_path: Path, out: Path, *, min_similarity: fl
         chain = CHAIN_ALIASES.get(str(row.get("chain") or ""), str(row.get("chain") or ""))
         if chain not in collected:
             continue
-        if not row.get("matched") and not _row_sink_hit(row, facts):
+        if require_evidence and not row.get("matched") and not _row_sink_hit(row, facts):
             # A slice the scanner never proved (no tag echo, no statement hit at
             # its sink) is not generated at all: its evidence is the only thing
             # that makes the quick path safe.
@@ -312,10 +319,13 @@ def combine(slice_root: Path, facts_path: Path, out: Path, *, min_similarity: fl
         item["fact_tag"] = str(row.get("fact_tag") or "")
         collected[chain].append(item)
     counts = _write(collected, out)
+    dropped_path = out / "dropped_slices.json"
     if dropped:
-        (out / "dropped_slices.json").write_text(
+        dropped_path.write_text(
             json.dumps(dropped, indent=1, ensure_ascii=False), encoding="utf-8"
         )
+    else:
+        dropped_path.unlink(missing_ok=True)
     counts["_matched"] = sum(1 for items in collected.values() for item in items if item.get("matched"))
     counts["_dropped"] = len(dropped)
     return counts

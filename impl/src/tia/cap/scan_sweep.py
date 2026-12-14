@@ -315,6 +315,7 @@ def sweep(
     out: str = "",
     db_backup: bool = True,
     include_destructive: bool = False,
+    require_evidence: bool = False,
 ) -> dict[str, Any]:
     workdir = Path(out) if out else target_dir(target.name) / "sweep"
     workdir.mkdir(parents=True, exist_ok=True)
@@ -622,6 +623,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="also replay account-deleting/password-changing forms",
     )
+    parser.add_argument(
+        "--require-evidence",
+        action="store_true",
+        help="drop unmatched slices whose sink was never proved by the sweep",
+    )
     args = parser.parse_args(argv)
     targets = load_targets(args.targets)
     if args.target not in targets:
@@ -653,7 +659,9 @@ def main(argv: list[str] | None = None) -> int:
         from tia.cap.slice_gen import combine
 
         slices_dir = out_dir / "slices"
-        counts = combine(args.slices, facts_path, slices_dir)
+        counts = combine(
+            args.slices, facts_path, slices_dir, require_evidence=args.require_evidence
+        )
         matched = counts.pop("_matched", 0)
         print(
             f"slices {sum(counts.values())} ({matched} matched, "
