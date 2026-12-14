@@ -627,6 +627,10 @@ typedef struct {
     long max_depth;
     long max_lines;
     int all_mode;
+    int dbg;
+    int skip_render;
+    int skip_realpath;
+    int skip_branch;
     char tag[64];
     trace_target targets[TRACE_MAX_TARGETS];
     int target_count;
@@ -792,6 +796,10 @@ static void trace_config_load(trace_config *cfg, const char *path, long default_
     json_get_string(buf, "output", cfg->output, sizeof(cfg->output));
     cfg->max_depth = json_get_long(buf, "max_depth", 0);
     cfg->all_mode = (int) json_get_long(buf, "all", 0);
+    cfg->dbg = (int) json_get_long(buf, "dbg", 0);
+    cfg->skip_render = (int) json_get_long(buf, "skip_render", 0);
+    cfg->skip_realpath = (int) json_get_long(buf, "skip_realpath", 0);
+    cfg->skip_branch = (int) json_get_long(buf, "skip_branch", 0);
     json_get_string(buf, "tag", cfg->tag, sizeof(cfg->tag));
     cfg->max_lines = json_get_long(buf, "max_lines", default_max_lines);
     /* A zero cap means unlimited: the probe traces one request and the
@@ -1095,21 +1103,59 @@ static const char *trace_cv_superglobal_name(const zend_op_array *op_array, uint
 
 static zval *trace_const_zval(const zend_op_array *op_array, const zend_op *opline, znode_op op)
 {
-    zval *cand;
-    if (op_array == NULL || op_array->literals == NULL) {
+    (void) op_array;
+    if (opline == NULL) {
         return NULL;
     }
 #if ZEND_USE_ABS_CONST_ADDR
-    cand = op.zv;
+    return op.zv;
 #else
-    cand = (zval *)((char *) opline + (int32_t) op.constant);
+    return RT_CONSTANT(opline, op);
 #endif
-    if (cand < op_array->literals || cand >= op_array->literals + op_array->last_literal) {
-        return NULL;
-    }
-    return cand;
 }
 
+
+/* Operands whose znode slot is not a runtime zval: jump targets, argument
+ * numbers, try/catch offsets and the FAST_CALL / FAST_RET struct.  Rendering
+ * them as zvals reads uninitialised memory and crashes the worker. */
+static int trace_non_zval_operand(zend_uchar opcode, int op2)
+{
+    if (!op2) {
+        switch (opcode) {
+            case ZEND_JMP:
+            case ZEND_FAST_CALL:
+            case ZEND_FAST_RET:
+            case ZEND_INIT_FCALL:
+            case ZEND_RECV:
+            case ZEND_RECV_INIT:
+                return 1;
+            default:
+                return 0;
+        }
+    }
+    switch (opcode) {
+        case ZEND_JMP:
+        case ZEND_JMPZ:
+        case ZEND_JMPNZ:
+        case ZEND_JMPZ_EX:
+        case ZEND_JMPNZ_EX:
+        case ZEND_JMP_SET:
+        case ZEND_COALESCE:
+        case ZEND_JMP_NULL:
+        case ZEND_SWITCH_LONG:
+        case ZEND_SWITCH_STRING:
+        case ZEND_MATCH:
+        case ZEND_FE_RESET_R:
+        case ZEND_FE_RESET_RW:
+        case ZEND_FE_FETCH_R:
+        case ZEND_FE_FREE:
+        case ZEND_FAST_RET:
+        case ZEND_IN_ARRAY:
+            return 1;
+        default:
+            return 0;
+    }
+}
 
 static int trace_op2_special(const zend_op *opline)
 {
@@ -1149,7 +1195,7 @@ static int opcode_tracer_handler(zend_execute_data *execute_data)
 
     char resolved[PATH_MAX];
     const char *path_out = filename;
-    if (realpath(filename, resolved)) {
+    if (!trace_cfg.skip_realpath && realpath(filename, resolved)) {
         path_out = resolved;
     }
     long line = (long) opline->lineno;
@@ -1177,6 +1223,10 @@ static int opcode_tracer_handler(zend_execute_data *execute_data)
     if (trace_opcode_excluded(opname)) {
         return ZEND_USER_OPCODE_DISPATCH;
     }
+    if (trace_cfg.dbg) {
+        trace_debug("T %s:%ld op=%s t1=%d t2=%d", path_out, line, opname,
+            (int) opline->op1_type, (int) opline->op2_type);
+    }
 
     if (trace_cfg.max_lines > 0 && trace_lines >= trace_cfg.max_lines) {
         fprintf(trace_fp, "#truncated max_lines=%ld\n", trace_cfg.max_lines);
@@ -1190,13 +1240,19 @@ static int opcode_tracer_handler(zend_execute_data *execute_data)
     }
     char o1[128] = {0}, o2[128] = {0}, res[64] = {0};
     if (trace_cfg.all_mode) {
-        zval *zv = NULL;
-        if (opline->op1_type == IS_CV || opline->op1_type == IS_TMP_VAR || opline->op1_type == IS_VAR) {
-            zv = EX_VAR(opline->op1.var);
-        } else if (opline->op1_type == IS_CONST) {
-            zv = trace_const_zval(op_array, opline, opline->op1);
+        if (!trace_cfg.skip_render) {
+            zval *zv = NULL;
+            if (trace_cfg.dbg) trace_debug("R1 %s:%ld t=%d", path_out, line, (int) opline->op1_type);
+            if (trace_non_zval_operand(opline->opcode, 0)) {
+                snprintf(o1, sizeof(o1), "SPECIAL");
+            } else if (opline->op1_type == IS_CV || opline->op1_type == IS_TMP_VAR || opline->op1_type == IS_VAR) {
+                zv = EX_VAR(opline->op1.var);
+            } else if (opline->op1_type == IS_CONST) {
+                zv = trace_const_zval(op_array, opline, opline->op1);
+            }
+            trace_render_value(o1, sizeof(o1), zv);
+            if (trace_cfg.dbg) trace_debug("R1done %s:%ld o1=%s", path_out, line, o1);
         }
-        trace_render_value(o1, sizeof(o1), zv);
     } else if (opline->op1_type == IS_CV) {
         int cv = opline->op1.var;
         if (op_array && op_array->vars && cv >= 0 && cv < (int) op_array->last_var) {
@@ -1212,16 +1268,20 @@ static int opcode_tracer_handler(zend_execute_data *execute_data)
         snprintf(o1, sizeof(o1), "VAR");
     }
     if (trace_cfg.all_mode) {
-        zval *zv = NULL;
-        if (trace_op2_special(opline)) {
-            snprintf(o2, sizeof(o2), "SPECIAL");
-        } else {
-            if (opline->op2_type == IS_CV || opline->op2_type == IS_TMP_VAR || opline->op2_type == IS_VAR) {
-                zv = EX_VAR(opline->op2.var);
-            } else if (opline->op2_type == IS_CONST) {
-                zv = trace_const_zval(op_array, opline, opline->op2);
+        if (!trace_cfg.skip_render) {
+            zval *zv = NULL;
+            if (trace_cfg.dbg) trace_debug("R2 %s:%ld t=%d special=%d", path_out, line, (int) opline->op2_type, trace_op2_special(opline));
+            if (trace_non_zval_operand(opline->opcode, 1) || trace_op2_special(opline)) {
+                snprintf(o2, sizeof(o2), "SPECIAL");
+            } else {
+                if (opline->op2_type == IS_CV || opline->op2_type == IS_TMP_VAR || opline->op2_type == IS_VAR) {
+                    zv = EX_VAR(opline->op2.var);
+                } else if (opline->op2_type == IS_CONST) {
+                    zv = trace_const_zval(op_array, opline, opline->op2);
+                }
+                trace_render_value(o2, sizeof(o2), zv);
             }
-            trace_render_value(o2, sizeof(o2), zv);
+            if (trace_cfg.dbg) trace_debug("R2done %s:%ld o2=%s", path_out, line, o2);
         }
     } else if (opline->op2_type == IS_CV) {
         int cv = opline->op2.var;
@@ -1248,7 +1308,7 @@ static int opcode_tracer_handler(zend_execute_data *execute_data)
     char branch_buf[128];
     branch_buf[0] = '\0';
     long target_idx = -1;
-    if (opcode_tracer_is_jump_opcode(opline->opcode)) {
+    if (!trace_cfg.skip_branch && opcode_tracer_is_jump_opcode(opline->opcode)) {
 #if ZEND_USE_ABS_JMP_ADDR
         target_idx = opcode_tracer_get_jump_target(op_array->opcodes, opline, opidx);
         if (target_idx >= 0) {
@@ -1260,11 +1320,11 @@ static int opcode_tracer_handler(zend_execute_data *execute_data)
 #endif
     }
 
-    if (0 && trace_cfg.all_mode && trace_cfg.tag[0] != 0 &&
+    if (trace_cfg.all_mode && trace_cfg.tag[0] != 0 &&
         (opline->opcode == ZEND_ECHO)) {
         zval *echo_val = NULL;
         if (opline->op1_type == IS_CV) {
-            echo_val = ZEND_CALL_VAR_NUM(execute_data, opline->op1.var);
+            echo_val = EX_VAR(opline->op1.var);
         } else if (opline->op1_type == IS_TMP_VAR || opline->op1_type == IS_VAR) {
             echo_val = EX_VAR(opline->op1.var);
         } else if (opline->op1_type == IS_CONST) {
@@ -1296,7 +1356,7 @@ static int opcode_tracer_handler(zend_execute_data *execute_data)
         }
     }
     const char *source_name = NULL;
-    if (0 && trace_cfg.all_mode && trace_cfg.tag[0] != 0) {
+    if (trace_cfg.all_mode && trace_cfg.tag[0] != 0) {
         if (0 && opline->op1_type == IS_CV) {
             source_name = trace_cv_superglobal_name(op_array, opline->op1.var);
         }

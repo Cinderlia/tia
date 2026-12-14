@@ -61,6 +61,10 @@ class TraceRequest:
     exclude: str = ""
     all_mode: bool = False
     tag: str = ""
+    debug: bool = False
+    skip_render: bool = False
+    skip_realpath: bool = False
+    skip_branch: bool = False
 
     def to_config(self) -> dict[str, Any]:
         config: dict[str, Any] = {
@@ -75,6 +79,14 @@ class TraceRequest:
             config["tag"] = self.tag
         if self.exclude:
             config["exclude"] = self.exclude
+        if self.debug:
+            config["dbg"] = 1
+        if self.skip_render:
+            config["skip_render"] = 1
+        if self.skip_realpath:
+            config["skip_realpath"] = 1
+        if self.skip_branch:
+            config["skip_branch"] = 1
         return config
 
 
