@@ -16,24 +16,24 @@ from __future__ import annotations
 import argparse
 import json
 import random
+import re
 import string
 from pathlib import Path
 from typing import Any
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 
 from tia.ad.login import login
 from tia.ad.opcode_trace import OpcodeTraceAdapter, TraceRequest, TraceTarget
 from tia.ad.sqlprobe import SqlProbeAdapter
-from tia.cap import domscan, trace_dataflow
+from tia.cap import domscan, formfill, trace_dataflow
 from tia.cap.flow import FlowProbe, summarize_hits
 from tia.cap.scanner import Target, load_targets, repo_root, target_dir
 from tia.inf.accounts import load_accounts
 
 MAX_PARAMS = 3
 MAX_TARGETS = 16
-
-
 
 
 def _tag_context(response: httpx.Response | None, tag: str) -> dict[str, Any]:
@@ -75,6 +75,7 @@ def _slice_targets(
             continue
         if not isinstance(document, dict):
             continue
+
         def where_of(item: Any) -> tuple[str, int]:
             if isinstance(item, str):
                 where = item.partition(" ")[0]
@@ -107,7 +108,9 @@ def _slice_targets(
                 for node in sink.get("nodes") or []:
                     name, line = where_of(node)
                     if name and line > 0:
-                        found[f"{name}:{line}"] = TraceTarget(file=name, line_from=line, line_to=line)
+                        found[f"{name}:{line}"] = TraceTarget(
+                            file=name, line_from=line, line_to=line
+                        )
     ordered = list(found.values())
     if prefer:
         preferred = [item for item in ordered if item.file.endswith(prefer)]
@@ -166,6 +169,126 @@ def _arm_sql(adapter: SqlProbeAdapter, probe_id: str) -> str:
     return probe_id
 
 
+LOGOUT_RE = re.compile(
+    r"(?i)(logout|logoff|log_out|signout|sign_out|delete[_-]?account|unregister)"
+)
+AUTH_URL_RE = re.compile(
+    r"(?i)(login|log-in|signin|sign-in|create_account|register|portal|session)"
+)
+LOGIN_FORM_RE = re.compile(r"(?i)type\s*=\s*[\"']?password")
+
+
+def _is_logout(url: str) -> bool:
+    return bool(LOGOUT_RE.search(url))
+
+
+def _auth_redirect(location: str) -> bool:
+    if not location:
+        return False
+    parts = urlsplit(location)
+    return bool(AUTH_URL_RE.search(f"{parts.path} {parts.query}"))
+
+
+def _session_lost(response: httpx.Response | None, item: dict[str, Any]) -> str:
+    if response is None:
+        return ""
+    status = response.status_code
+    if status in (401, 403):
+        return "status"
+    if 300 <= status < 400 and _auth_redirect(response.headers.get("location", "")):
+        return "redirect"
+    if item.get("kind") == "form" and LOGIN_FORM_RE.search(response.text or ""):
+        return "login_form"
+    return ""
+
+
+def _strip_query(url: str) -> str:
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}{parts.path}"
+
+
+def _form_for(
+    client: httpx.Client,
+    item: dict[str, Any],
+    epoch: int,
+    cache: dict[tuple[str, int], list[Any] | None],
+    timeout: float,
+) -> formfill.Form | None:
+    """The form a browser would submit for this item, from the current session."""
+
+    action = str(item["url"])
+    for page in (action, _strip_query(action)):
+        key = (page, epoch)
+        if key not in cache:
+            try:
+                response = client.get(page, timeout=timeout)
+            except httpx.HTTPError:
+                cache[key] = None
+                continue
+            cache[key] = formfill.parse_forms(response.text, str(response.url))
+        forms = cache[key] or []
+        form = formfill.find_form(forms, action)
+        if form is not None:
+            return form
+    return None
+
+
+def _values_for(
+    client: httpx.Client,
+    item: dict[str, Any],
+    epoch: int,
+    cache: dict[tuple[str, int], list[Any] | None],
+    timeout: float,
+) -> tuple[dict[str, str], str, list[str]]:
+    if item.get("kind") == "form":
+        form = _form_for(client, item, epoch, cache, timeout)
+        if form is not None:
+            return formfill.fill(form), "formfill", list(form.unfilled)
+    return dict(item["values"]), "manifest", []
+
+
+def _choose_param(values: dict[str, str], preferred: str) -> str:
+    from tia.cap.send import is_token
+
+    if preferred in values and not is_token(preferred):
+        return preferred
+    for name in values:
+        lowered = name.lower()
+        if is_token(name) or lowered in {"action", "submit", "primary", "search_in_description"}:
+            continue
+        return name
+    return preferred
+
+
+def _send_request(
+    client: httpx.Client,
+    item: dict[str, Any],
+    values: dict[str, str],
+    headers: dict[str, str],
+    timeout: float,
+) -> tuple[httpx.Response | None, list[dict[str, Any]], str]:
+    redirects: list[dict[str, Any]] = []
+    error = ""
+    try:
+        if item["method"] == "GET":
+            response = client.get(item["url"], params=values, headers=headers, timeout=timeout)
+        else:
+            response = client.post(item["url"], data=values, headers=headers, timeout=timeout)
+        hops = 0
+        while response.is_redirect and hops < 3:
+            location = response.headers.get("location", "")
+            redirects.append({"status": response.status_code, "location": location})
+            if not location:
+                break
+            response = client.get(
+                urljoin(str(response.url), location), headers=headers, timeout=timeout
+            )
+            hops += 1
+    except httpx.HTTPError as exc:
+        return None, redirects, f"{type(exc).__name__}: {exc}"
+    return response, redirects, error
+
+
 def sweep(
     target: Target,
     *,
@@ -200,13 +323,30 @@ def sweep(
     node_total = 0
     node_max = 0
     trimmed_total = 0
-    with httpx.Client(cookies=session.cookies, follow_redirects=True, timeout=timeout) as client, \
-            facts_path.open("w", encoding="utf-8") as sink, \
-            dropped_path.open("w", encoding="utf-8") as dropped:
+    with (
+        httpx.Client(cookies=session.cookies, follow_redirects=False, timeout=timeout) as client,
+        facts_path.open("w", encoding="utf-8") as sink,
+        dropped_path.open("w", encoding="utf-8") as dropped,
+    ):
+        epoch = 0
+        page_cache: dict[tuple[str, int], list[Any] | None] = {}
+        relogin_pending = False
         for index, item in enumerate(requests, start=1):
+            if relogin_pending:
+                try:
+                    session = login(account)
+                    client.cookies.update(session.cookies)
+                    epoch += 1
+                    relogin_pending = False
+                except Exception:  # noqa: BLE001 - a failed relogin is a fact, not a crash
+                    relogin_pending = False
             tag = roll_tag()
-            values = dict(item["values"])
-            values[item["param"]] = tag
+            values, values_source, form_unfilled = _values_for(
+                client, item, epoch, page_cache, timeout
+            )
+            param = _choose_param(values, str(item.get("param") or ""))
+            values.pop(param, None)
+            values[param] = tag
             flow = FlowProbe(tag=tag)
             flow.arm()
             probe_id = "".join(random.choices(string.ascii_lowercase + string.digits, k=12))
@@ -223,14 +363,32 @@ def sweep(
                     "X-TIA-Trace": trace_id,
                 }
                 error = ""
-                try:
-                    if item["method"] == "GET":
-                        response = client.get(item["url"], params=values, headers=headers)
-                    else:
-                        response = client.post(item["url"], data=values, headers=headers)
-                except httpx.HTTPError as exc:
-                    response = None
-                    error = f"{type(exc).__name__}: {exc}"
+                redirects: list[dict[str, Any]] = []
+                relogin_attempts = 0
+                session_lost = ""
+                while True:
+                    response, redirects, error = _send_request(
+                        client, item, values, headers, timeout
+                    )
+                    session_lost = _session_lost(response, item)
+                    if not session_lost or relogin_attempts >= 2:
+                        break
+                    relogin_attempts += 1
+                    try:
+                        session = login(account)
+                    except Exception as exc:  # noqa: BLE001 - record the failure
+                        error = f"relogin: {type(exc).__name__}: {exc}"
+                        break
+                    client.cookies.update(session.cookies)
+                    epoch += 1
+                    values, values_source, form_unfilled = _values_for(
+                        client, item, epoch, page_cache, timeout
+                    )
+                    param = _choose_param(values, str(item.get("param") or ""))
+                    values.pop(param, None)
+                    values[param] = tag
+                if _is_logout(str(item["url"])):
+                    relogin_pending = True
                 flow.read()
                 hits = flow.hits()
                 results = sql.read_results(probe_id)
@@ -259,7 +417,7 @@ def sweep(
                         file_name = frames[0] if frames else file_name
                     offset = text.find(tag) if tag else -1
                     snippet = (
-                        text[max(0, offset - 80): offset + len(tag) + 80] if offset >= 0 else ""
+                        text[max(0, offset - 80) : offset + len(tag) + 80] if offset >= 0 else ""
                     )
                     statements.append(
                         {
@@ -283,13 +441,12 @@ def sweep(
                 output_sinks = [
                     hit.to_dict()
                     for hit in hits
-                    if hit.kind == "echo" or (hit.kind == "call" and hit.func in trace_dataflow.OUTPUT_FUNCS)
+                    if hit.kind == "echo"
+                    or (hit.kind == "call" and hit.func in trace_dataflow.OUTPUT_FUNCS)
                 ]
                 tag_context = _tag_context(response, tag)
                 extra_sink_keys = [
-                    f"{s['file']}:{s['line']}"
-                    for s in sql_sinks
-                    if s.get("file") and s.get("line")
+                    f"{s['file']}:{s['line']}" for s in sql_sinks if s.get("file") and s.get("line")
                 ]
                 window = trace_dataflow.trim(
                     trace_text,
@@ -307,7 +464,9 @@ def sweep(
                             "param": item["param"],
                             "values": values,
                             "account": target.account,
-                            "request_headers": dict(response.request.headers) if response is not None else {},
+                            "request_headers": dict(response.request.headers)
+                            if response is not None
+                            else {},
                         },
                         ensure_ascii=False,
                         indent=2,
@@ -317,7 +476,8 @@ def sweep(
                 if response is not None:
                     head = "\n".join(f"{k}: {v}" for k, v in response.headers.items())
                     (raw_dir / "response.http").write_text(
-                        f"# status {response.status_code}\n{head}\n\n{response.text}", encoding="utf-8"
+                        f"# status {response.status_code}\n{head}\n\n{response.text}",
+                        encoding="utf-8",
                     )
                 (raw_dir / "trace.log").write_text(trace_text, encoding="utf-8")
                 fact = {
@@ -326,18 +486,28 @@ def sweep(
                         "kind": item["kind"],
                         "method": item["method"],
                         "url": item["url"],
-                        "param": item["param"],
+                        "param": param,
                         "values": values,
                         "account": target.account,
+                        "values_source": values_source,
+                        "form_unfilled": form_unfilled,
                     },
                     "response": {
                         "status": response.status_code if response is not None else 0,
                         "final_url": str(response.url) if response is not None else "",
                         "bytes": len(response.content) if response is not None else 0,
-                        "content_type": response.headers.get("content-type", "") if response is not None else "",
+                        "content_type": response.headers.get("content-type", "")
+                        if response is not None
+                        else "",
                         "tag_in_response": tag_in_response,
                         "tag_context": tag_context,
                         "error": error,
+                        "redirects": redirects,
+                    },
+                    "session": {
+                        "epoch": epoch,
+                        "relogin_attempts": relogin_attempts,
+                        "lost_reason": session_lost,
                     },
                     "flow": summarize_hits(hits),
                     "flow_hits": [hit.to_dict() for hit in hits[:50]],
@@ -388,7 +558,9 @@ def sweep(
                 flow.disarm()
                 sql.disarm(probe_id)
                 trace.disarm_probe(trace_id)
-            print(f"[sweep] {index}/{len(requests)} {item['method']} {item['url']} {item['param']} tag={tag}")
+            print(
+                f"[sweep] {index}/{len(requests)} {item['method']} {item['url']} {item['param']} tag={tag}"
+            )
     summary = {
         "target": target.name,
         "requests": written,
@@ -406,11 +578,17 @@ def sweep(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", required=True)
-    parser.add_argument("--targets", type=Path, help="targets yaml (default impl/config/targets.yaml)")
-    parser.add_argument("--slices", type=Path, required=True, help="directory with taint-analysis-graphs.json files")
+    parser.add_argument(
+        "--targets", type=Path, help="targets yaml (default impl/config/targets.yaml)"
+    )
+    parser.add_argument(
+        "--slices", type=Path, required=True, help="directory with taint-analysis-graphs.json files"
+    )
     parser.add_argument("--limit", type=int, default=60)
     parser.add_argument("--grep", default="", help="only requests whose URL contains this text")
-    parser.add_argument("--out", default="", help="output directory (default artifacts/<target>/sweep)")
+    parser.add_argument(
+        "--out", default="", help="output directory (default artifacts/<target>/sweep)"
+    )
     args = parser.parse_args(argv)
     targets = load_targets(args.targets)
     if args.target not in targets:
