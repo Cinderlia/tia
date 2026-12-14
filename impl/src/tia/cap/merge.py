@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -61,6 +62,18 @@ def path_match(slice_file: str, flow_file: str) -> bool:
     return _suffix_len(slice_file, flow_file) >= min(2, len(a))
 
 
+FUNCTION_DECLARATION = re.compile(r"^\s*(?:(?:abstract|final|public|private|protected|static)\s+)*function\b")
+
+
+def is_non_traceable(code: str) -> bool:
+    """Lines a per-request opcode trace never executes: parameter bindings and
+    function declarations.  They are part of the slice shape but not of the
+    runtime dataflow, so they must not count against coverage."""
+
+    text = code.strip()
+    return text.startswith("param ") or bool(FUNCTION_DECLARATION.match(text))
+
+
 def is_control(code: str) -> bool:
     text = code.strip().lower()
     return any(text.startswith(prefix) for prefix in CONTROL_PREFIXES) or text.endswith("{") and text.startswith(("if", "else", "for", "while", "foreach"))
@@ -77,6 +90,10 @@ class SliceNode:
     def control(self) -> bool:
         return is_control(self.code)
 
+    @property
+    def exempt(self) -> bool:
+        return is_non_traceable(self.code)
+
 
 @dataclass
 class MergedNode:
@@ -89,6 +106,7 @@ class MergedNode:
     pos: int | None = None
     control: bool = False
     unmatched: bool = False
+    exempt: bool = False
 
 
 @dataclass(frozen=True)
@@ -151,7 +169,7 @@ def _flow_parts(anchor: str) -> tuple[str, int]:
 
 def _node_match(slice_node: SliceNode, flow_anchor: str) -> bool:
     file_name, line = _flow_parts(flow_anchor)
-    return line == slice_node.line and path_match(slice_node.file, file_name)
+    return abs(line - slice_node.line) <= 1 and path_match(slice_node.file, file_name)
 
 
 def merge(
@@ -174,8 +192,9 @@ def merge(
         SliceNode(index=index, file=str(item.get("file") or ""), line=int(item.get("line") or 0), code=str(item.get("code") or ""))
         for index, item in enumerate(raw_nodes)
     ]
-    pairs = lcs_pairs(nodes, flow, _node_match)
-    similarity = len(pairs) / len(nodes)
+    traceable = [node for node in nodes if not node.exempt]
+    pairs = lcs_pairs(traceable, flow, _node_match)
+    similarity = len(pairs) / len(traceable) if traceable else 0.0
     if similarity < min_similarity:
         return None
     slice_edges: dict[tuple[int, int], str] = {}
@@ -190,7 +209,7 @@ def merge(
     edge_kinds: list[str] = []
     corrected = 0
     prev_flow = -1
-    matched_by_index = dict(pairs)
+    matched_by_index = {traceable[left].index: right for left, right in pairs}
     last_flow = -1
     for node in nodes:
         flow_index = matched_by_index.get(node.index)
@@ -204,7 +223,8 @@ def merge(
                     origin="slice",
                     index=node.index,
                     control=node.control,
-                    unmatched=True,
+                    unmatched=not node.exempt,
+                    exempt=node.exempt,
                 )
             )
             edge_kinds.append("control")
@@ -271,7 +291,7 @@ def merge(
         matched=len(pairs),
         slice_nodes=len(nodes),
         injected=sum(1 for node in merged if node.origin == "flow"),
-        unmatched=sum(1 for node in merged if node.unmatched),
+        unmatched=sum(1 for node in merged if node.unmatched and not node.exempt),
         corrected=corrected,
         nodes=merged,
         edges=edges,
@@ -370,6 +390,7 @@ def slice_structure(doc: dict[str, Any]) -> MergeResult:
                 origin="slice",
                 index=index,
                 control=is_control(str(item.get("code") or "")),
+                exempt=is_non_traceable(str(item.get("code") or "")),
             )
         )
     edges: list[MergedEdge] = []
