@@ -23,9 +23,6 @@ def slice_view(slice_doc: dict[str, Any], *, max_code: int = MAX_CODE, max_chars
     kind = str(slice_doc.get("kind") or "")
     if chain or kind:
         lines.append(f"slice {chain or '(no chain)'} ({kind or 'unknown'})")
-    params = [str(item) for item in slice_doc.get("params") or [] if str(item)]
-    if params:
-        lines.append("params: " + ", ".join(params))
     if nodes:
         lines.append("nodes:")
         groups: dict[str, list[str]] = {}

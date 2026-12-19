@@ -19,8 +19,7 @@ MAX_STEPS = 6
 MAX_CORRECTIONS = 3
 MAX_HINTS = 10
 HINT_CHARS = 200
-RESULT_CHARS = 4000
-KEEP_FULL_STEPS = 2
+RESULT_CHARS = 12000
 GRACE_CALLS = 3
 
 SYSTEM = (
@@ -30,12 +29,26 @@ SYSTEM = (
 )
 
 CATALOG: dict[str, str] = {
-    "source_read": "read a file window: {file, around:{line,n}}",
-    "source_grep": "grep files: {pattern, path, glob?, context?}",
+    "source_read": (
+        "read one or more source windows; args: "
+        '{"file":"<file>","around":{"line":<line>,"n":<n>}} or '
+        '{"file":"<file>","line_from":<line>,"line_to":<line>} or '
+        '{"ranges":[{"file":"<file>","around":{"line":<line>,"n":<n>}},'
+        '{"file":"<file>","line_from":<line>,"line_to":<line>}]} '
+        "(<=6 ranges, <=100 lines per range, <=250 lines total; a relative path resolves against the application root); returns "
+        "{reads:[{file,total_lines,sha256,lines:[{n,text}]}]} or one window. example: "
+        '{"action":"tool","tool":"source_read","args":{"ranges":[{"file":"admin/settings.php","around":{"line":120,"n":30}},{"file":"lib/options.php","line_from":80,"line_to":140}]}}'
+    ),
+    "source_grep": (
+        "grep the application source by regex; args: "
+        '{"pattern":"<regex>","path":"<dir>","glob":"*.php","context":2,"max":50,"fixed":false,"ignore_case":false} '
+        'or {"queries":[{"pattern":"<regex>","path":"<dir>","glob":"*.php","context":2,"max":50},...]} '
+        "(<=6 queries; path defaults to the app root and may be relative or absolute; glob defaults to *.php; context 0-10; max 1-200); returns "
+        "{queries:[{pattern,path,hits:[{file,line,text}],truncated,scanned_files}]} or one query. example: "
+        '{"action":"tool","tool":"source_grep","args":{"queries":[{"pattern":"register_setting","path":"admin","glob":"*.php","context":2},{"pattern":"update_option","path":".","glob":"*.php","context":2}]}}'
+    ),
     "includer_trace": "find who includes a file",
     "endpoint_search": "find HTTP endpoints in source",
-    "flow_lookup": "look up a known request flow",
-    "form_parse": "parse the forms of an HTML document",
     "db_schema": "describe tables/columns: {tables:[...]}",
     "db_read": "run one SELECT: {sql}",
     "db_prerequisites": "rows another table needs before this write",
@@ -51,6 +64,13 @@ CATALOG: dict[str, str] = {
     ),
 }
 
+BATCH_BIAS = (
+    "Batch your reads: source_read takes up to 6 ranges and source_grep up to 6 "
+    "queries in one call. Put every file and window you need into one call "
+    "instead of asking for the same file again in later rounds."
+)
+
+
 SUBMIT_BIAS = (
     "Submit as soon as you have enough information. A wrong submission is not "
     "fatal: local validation returns its errors and you may try again (up to 3 "
@@ -62,19 +82,13 @@ SUBMIT_BIAS = (
 
 def _history_text(history: Sequence[dict[str, Any]]) -> str:
     lines: list[str] = []
-    full_from = max(0, len(history) - KEEP_FULL_STEPS)
-    for index, step in enumerate(history):
+    for step in history:
         kind = str(step.get("kind") or "")
         if kind == "submit_rejected":
             lines.append(f"- submit rejected: {step.get('error')}")
             continue
         if kind == "invalid":
             lines.append(f"- unusable reply: {step.get('error')}")
-            continue
-        if index < full_from:
-            lines.append(
-                f"- step {step.get('step')} {step.get('tool')} → {step.get('summary')}"
-            )
             continue
         if step.get("ok"):
             body = str(step.get("result") or "")
@@ -110,31 +124,45 @@ def _remember_grep(
     """Keep the greps this case already ran, so later stages can reuse them."""
     if notes is None:
         return
-    hits = result.get("hits")
-    if not isinstance(hits, list):
-        return
-    kept: list[dict[str, Any]] = []
-    for hit in hits[:MAX_HITS]:
-        if not isinstance(hit, dict):
-            continue
-        kept.append(
-            {
-                "file": str(hit.get("file") or ""),
-                "line": int(hit.get("line") or 0),
-                "text": str(hit.get("text") or "")[:120],
-            }
-        )
     history = notes.setdefault("grep_history", [])
     if not isinstance(history, list):
         return
-    history.append(
-        {
-            "pattern": str(args.get("pattern") or ""),
-            "path": str(args.get("path") or args.get("glob") or ""),
-            "hits": kept,
-        }
-    )
-    del history[:-MAX_GREP]
+    entries = result.get("queries") if isinstance(result.get("queries"), list) else None
+    if not entries:
+        entries = [
+            {
+                "pattern": args.get("pattern"),
+                "path": args.get("path") or args.get("glob"),
+                "hits": result.get("hits"),
+            }
+        ]
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        hits = entry.get("hits")
+        if not isinstance(hits, list):
+            continue
+        kept: list[dict[str, Any]] = []
+        for hit in hits[:MAX_HITS]:
+            if not isinstance(hit, dict):
+                continue
+            kept.append(
+                {
+                    "file": str(hit.get("file") or ""),
+                    "line": int(hit.get("line") or 0),
+                    "text": str(hit.get("text") or "")[:120],
+                }
+            )
+        history.append(
+            {
+                "pattern": str(entry.get("pattern") or args.get("pattern") or ""),
+                "path": str(
+                    entry.get("path") or args.get("path") or args.get("glob") or ""
+                ),
+                "hits": kept,
+            }
+        )
+        del history[:-MAX_GREP]
 
 
 def prior_facts(notes: dict[str, Any] | None, *, db: bool = False) -> str:
@@ -214,6 +242,8 @@ def _prompt(
             "",
             "TOOLS YOU MAY CALL (at most one per round):",
             _catalog(tools),
+            "",
+            BATCH_BIAS,
             "",
             'To use one: {"action":"tool","tool":"<name>","args":{...},"note":"optional"}',
             SUBMIT_BIAS,
