@@ -13,7 +13,7 @@ import contextlib
 import os
 import re
 import sys
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from html import unescape
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit, urlunsplit
@@ -167,17 +167,166 @@ def parse_template(
     )
 
 
-async def page_tokens(
+@dataclass(frozen=True, slots=True)
+class TokenCandidate:
+    """One token the page hands out, kept together with the request it serves."""
+
+    name: str
+    value: str
+    source: str  # "form" or "link"
+    action: str
+    method: str
+    fields: tuple[str, ...] = ()
+
+
+def _page_token_candidates(body: str, page_url: str) -> list[TokenCandidate]:
+    """Tokens of the page: form inputs first, then link query parameters."""
+    found: list[TokenCandidate] = []
+    seen: set[tuple[str, str, str, str]] = set()
+
+    def add(candidate: TokenCandidate) -> None:
+        key = (candidate.name, candidate.value, candidate.source, candidate.action)
+        if key in seen:
+            return
+        seen.add(key)
+        found.append(candidate)
+
+    for form in re.findall(r"<form\b.*?</form>", body, re.I | re.S):
+        opening = re.search(r"<form\b[^>]*>", form, re.I)
+        attrs = _input_attrs(opening.group(0)) if opening else {}
+        action = urljoin(page_url, unescape(attrs.get("action") or page_url))
+        method = (attrs.get("method") or "get").upper()
+        names: list[str] = []
+        tokens: list[tuple[str, str]] = []
+        for tag in re.findall(r"<input\b[^>]*>", form, re.I):
+            tag_attrs = _input_attrs(tag)
+            name = tag_attrs.get("name") or ""
+            if not name:
+                continue
+            names.append(name)
+            if is_token(name) and tag_attrs.get("value"):
+                tokens.append((name, tag_attrs["value"]))
+        for name, value in tokens:
+            add(TokenCandidate(name, value, "form", action, method, tuple(names)))
+    for tag in re.findall(r"<a\b[^>]*>", body, re.I):
+        attrs = _input_attrs(tag)
+        href = attrs.get("href") or ""
+        if not href or href.startswith("#"):
+            continue
+        absolute = urljoin(page_url, unescape(href))
+        parsed = parse_qs(urlsplit(absolute).query, keep_blank_values=True)
+        link_names = tuple(parsed)
+        for name, values in parsed.items():
+            if values and is_token(name) and values[0]:
+                add(TokenCandidate(name, values[0], "link", absolute, "GET", link_names))
+    return found
+
+
+def _score_token_candidate(
+    candidate: TokenCandidate,
+    *,
+    target_url: str,
+    method: str,
+    query: dict[str, str],
+    params: dict[str, str],
+) -> int:
+    """How well a token's request matches the request we are about to send."""
+    score = 0
+    target_path = urlsplit(target_url).path.rstrip("/")
+    candidate_path = (
+        urlsplit(candidate.action).path.rstrip("/") if candidate.action else ""
+    )
+    if candidate_path and candidate_path == target_path:
+        score += 10
+    if candidate.method.upper() == method.upper():
+        score += 4
+    candidate_query = {
+        key: values[0]
+        for key, values in parse_qs(
+            urlsplit(candidate.action).query, keep_blank_values=True
+        ).items()
+        if values
+    }
+    targets = {**query, **params}
+    for name, value in targets.items():
+        if is_token(name) or has_placeholder(str(value)):
+            continue
+        if name in candidate_query:
+            score += 6 if candidate_query[name] == str(value) else 1
+    names = set(candidate.fields)
+    if candidate.source == "form":
+        score += 2 * sum(
+            1 for name in targets if not is_token(name) and name in names
+        )
+    else:
+        score += 3 * sum(
+            1 for name in targets if not is_token(name) and name in names
+        )
+    return score
+
+
+def _select_tokens(
+    candidates: list[TokenCandidate],
+    *,
+    template: RequestTemplate,
+    method: str,
+    query: dict[str, str],
+    params: dict[str, str],
+    exclude: set[tuple[str, str]] | None = None,
+    names: set[str] | None = None,
+) -> dict[str, str]:
+    """Pick the best-scoring token for each token field the request needs."""
+    ranked = sorted(
+        (
+            (
+                _score_token_candidate(
+                    candidate,
+                    target_url=template.url,
+                    method=method,
+                    query=query,
+                    params=params,
+                ),
+                candidate,
+            )
+            for candidate in candidates
+        ),
+        key=lambda item: item[0],
+        reverse=True,
+    )
+    wanted = names
+    if wanted is None:
+        wanted = {
+            name
+            for bucket in (template.query, template.params)
+            for name in bucket
+            if is_token(name)
+        }
+        if not wanted and ranked:
+            best_score, best = ranked[0]
+            if best_score > 0:
+                wanted = {best.name}
+    skip = exclude or set()
+    selected: dict[str, str] = {}
+    for _score, candidate in ranked:
+        if candidate.name not in wanted or not candidate.value:
+            continue
+        if (candidate.name, candidate.value) in skip:
+            continue
+        if candidate.name in selected:
+            continue
+        selected[candidate.name] = candidate.value
+    return selected
+
+
+async def page_token_candidates(
     kernel: Kernel,
     *,
     url: str,
     account: str = "",
     params: dict[str, Any] | None = None,
     expected_action: str = "",
-) -> tuple[dict[str, str], dict[str, Any], list[str]]:
-    """Read the entry page; return its tokens, the form that posts there, and
-    token-shaped attribute values (rel/data-nonce and similar) as fallbacks."""
-
+) -> tuple[list[TokenCandidate], dict[str, Any], list[str]]:
+    """Read the page; return every token candidate, the observed form and extras."""
     arguments: dict[str, Any] = {"url": url, "method": "GET"}
     if params:
         arguments["params"] = dict(params)
@@ -186,24 +335,10 @@ async def page_tokens(
     try:
         page = await kernel.call("http_request", arguments)
     except (ToolCallError, ToolError):
-        return {}, {}, []
+        return [], {}, []
     if int((page or {}).get("status") or 0) >= 400:
-        return {}, {}, []
+        return [], {}, []
     body = str((page or {}).get("body") or "")
-    found: dict[str, str] = {}
-    for tag in re.findall(r"<input\b[^>]*>", body, re.I):
-        name_match = re.search(r'name="([^"]+)"', tag, re.I)
-        value_match = re.search(r'value="([^"]*)"', tag, re.I)
-        if name_match is None or value_match is None:
-            continue
-        name = unescape(name_match.group(1))
-        if is_token(name):
-            found.setdefault(name, unescape(value_match.group(1)))
-    for href in re.findall(r'href="([^"]+)"', body, re.I):
-        parsed = parse_qs(urlsplit(unescape(href)).query)
-        for name, values in parsed.items():
-            if values and is_token(name):
-                found.setdefault(name, values[0])
     extras: list[str] = []
     attributes = re.findall(
         r'(?:rel|data-nonce|data-security|data-token|data-csrf)\s*=\s*"([^"]{6,160})"',
@@ -214,7 +349,48 @@ async def page_tokens(
         value = unescape(attribute).strip()
         if looks_like_token(value) and value not in extras:
             extras.append(value)
-    return found, observed_form(body, page_url=url, expected_action=expected_action), extras
+    return (
+        _page_token_candidates(body, url),
+        observed_form(body, page_url=url, expected_action=expected_action),
+        extras,
+    )
+
+
+async def page_tokens(
+    kernel: Kernel,
+    *,
+    url: str,
+    account: str = "",
+    params: dict[str, Any] | None = None,
+    expected_action: str = "",
+    method: str = "",
+    query: dict[str, str] | None = None,
+    target_params: dict[str, str] | None = None,
+) -> tuple[dict[str, str], dict[str, Any], list[str]]:
+    """Read the entry page; return its tokens, the form that posts there, and
+    token-shaped attribute values (rel/data-nonce and similar) as fallbacks."""
+    candidates, seen_form, extras = await page_token_candidates(
+        kernel,
+        url=url,
+        account=account,
+        params=params,
+        expected_action=expected_action,
+    )
+    target_method = method or "GET"
+    template = RequestTemplate(
+        method=target_method,
+        url=expected_action or url,
+        query=query or {},
+        params=target_params or {},
+    )
+    tokens = _select_tokens(
+        candidates,
+        template=template,
+        method=target_method,
+        query=query or {},
+        params=target_params or {},
+    )
+    return tokens, seen_form, extras
 
 
 def observed_form(
@@ -294,7 +470,7 @@ async def send_request(
     trace_targets: list[dict[str, Any]] | None = None,
     notes: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Send once; when the write point did not run, copy a link token and retry."""
+    """Send once; when the write point did not run, fetch fresh tokens and retry."""
     evidence = await _send_once(
         kernel,
         template,
@@ -309,42 +485,60 @@ async def send_request(
     response = evidence.get("response") or {}
     if evidence.get("executed") or not response.get("status") or not (arm_probe and target):
         return evidence
-    page = _entry_page(template.url)
-    tokens, _, _ = await page_tokens(kernel, url=page, account=template.account)
+    page = template.form_page or _entry_page(template.url)
+    tried: set[tuple[str, str]] = set()
     sent_values = {
         **(evidence.get("values_query") or {}),
         **(evidence.get("values_params") or {}),
     }
-    fresh = {
-        name: value
-        for name, value in tokens.items()
-        if value and sent_values.get(name) != value
-    }
-    if not fresh:
-        return evidence
-    query = dict(template.query)
-    params = dict(template.params)
-    for name, value in fresh.items():
-        if template.method == "GET":
-            query[name] = value
-        else:
-            params[name] = value
-    retried = await _send_once(
-        kernel,
-        replace(template, query=query, params=params),
-        payload=payload,
-        target=target,
-        case_id=case_id,
-        fill_tokens=False,
-        arm_probe=arm_probe,
-        trace_targets=trace_targets,
-        notes=notes,
-    )
-    retried["link_token_retry"] = {
-        "tokens": sorted(fresh),
-        "first_status": response.get("status"),
-    }
-    return retried
+    for name, value in sent_values.items():
+        if is_token(name) and value:
+            tried.add((name, value))
+    last = evidence
+    for _attempt in range(3):
+        candidates, _, _ = await page_token_candidates(
+            kernel,
+            url=page,
+            account=template.account,
+            expected_action=template.url,
+        )
+        fresh = _select_tokens(
+            [c for c in candidates if (c.name, c.value) not in tried],
+            template=template,
+            method=template.method,
+            query={**template.query, **(last.get("values_query") or {})},
+            params={**template.params, **(last.get("values_params") or {})},
+            exclude=tried,
+        )
+        fresh = {
+            name: value
+            for name, value in fresh.items()
+            if value and (name, value) not in tried
+        }
+        if not fresh:
+            break
+        tried.update((name, value) for name, value in fresh.items())
+        last = await _send_once(
+            kernel,
+            template,
+            payload=payload,
+            target=target,
+            case_id=case_id,
+            fill_tokens=False,
+            arm_probe=arm_probe,
+            trace_targets=trace_targets,
+            notes=notes,
+            token_override=fresh,
+        )
+        last["link_token_retry"] = {
+            "tokens": sorted(fresh),
+            "first_status": response.get("status"),
+        }
+        if last.get("executed"):
+            break
+        if not (last.get("response") or {}).get("status"):
+            break
+    return last
 
 
 TOKEN_REFUSAL_MARKERS = (
@@ -412,22 +606,36 @@ def hidden_fields(
     *,
     limit: int = 20,
     match: dict[str, str] | None = None,
+    page_url: str = "",
+    target_url: str = "",
 ) -> dict[str, str]:
-    """Hidden inputs of the form that posts the request, or of the first form."""
+    """Hidden inputs of the form that posts the request.
+
+    When ``page_url`` and ``target_url`` are given, only a form whose action
+    posts to the target page is considered: a link action on a list page has no
+    form of its own, and borrowing an unrelated form's fields would corrupt
+    the request.
+    """
 
     forms = re.findall(r"<form\b.*?</form>", body, re.I | re.S)
     wanted = match or {}
     fallback: dict[str, str] = {}
     for form in forms or [body]:
+        opening = re.search(r"<form\b[^>]*>", form, re.I)
+        attrs = _input_attrs(opening.group(0)) if opening else {}
+        if page_url and target_url:
+            action = urljoin(page_url, unescape(attrs.get("action") or page_url))
+            if not _same_page(action, target_url):
+                continue
         fields: dict[str, str] = {}
         for tag in re.findall(r"<input\b[^>]*>", form, re.I):
-            attrs = _input_attrs(tag)
-            name = attrs.get("name") or ""
-            if not name or "value" not in attrs:
+            tag_attrs = _input_attrs(tag)
+            name = tag_attrs.get("name") or ""
+            if not name or "value" not in tag_attrs:
                 continue
             if "hidden" not in tag.lower() and not is_token(name):
                 continue
-            fields.setdefault(name, attrs["value"])
+            fields.setdefault(name, tag_attrs["value"])
             if len(fields) >= limit:
                 break
         if not fields:
@@ -477,6 +685,7 @@ async def _send_once(
     arm_probe: bool = True,
     trace_targets: list[dict[str, Any]] | None = None,
     notes: dict[str, Any] | None = None,
+    token_override: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Send the template once; arm the write point around it when known."""
     query = dict(template.query)
@@ -490,17 +699,41 @@ async def _send_once(
                 # A field name, a placeholder or a description of a token is
                 # not a token; treat it as missing so a real value can replace it.
                 bucket[name] = ""
-    if fill_tokens and template.form_page:
+    if token_override is not None:
+        # A retry with a freshly fetched set of tokens: replace the token fields
+        # outright, never trust a value copied from an earlier page.
+        for name, token in token_override.items():
+            if not is_token(name) or not token:
+                continue
+            if name in query:
+                query[name] = token
+            elif name in params:
+                params[name] = token
+            elif template.method == "GET":
+                query[name] = token
+            else:
+                params[name] = token
+            tokens_added.append(name)
+    elif fill_tokens and template.form_page:
         tokens, seen_form, attribute_tokens = await page_tokens(
             kernel,
             url=template.form_page,
             account=template.account,
             expected_action=template.url,
+            method=template.method,
+            query=query,
+            target_params=params,
         )
         for name, token in tokens.items():
-            if _carries_a_value(query.get(name)) or _carries_a_value(params.get(name)):
+            if not token:
                 continue
-            if template.method == "GET":
+            # Token values always come from the freshly fetched page, even when
+            # the template carries a value for the same name.
+            if name in query:
+                query[name] = token
+            elif name in params:
+                params[name] = token
+            elif template.method == "GET":
                 query[name] = token
             else:
                 params[name] = token
@@ -508,7 +741,9 @@ async def _send_once(
         if attribute_tokens:
             for bucket in (query, params):
                 for name in list(bucket):
-                    if not is_token(name) or _carries_a_value(bucket.get(name)):
+                    if not is_token(name) or name in tokens:
+                        continue
+                    if _carries_a_value(bucket.get(name)):
                         continue
                     bucket[name] = attribute_tokens[0]
                     tokens_added.append(name)
@@ -527,7 +762,16 @@ async def _send_once(
         status, body = await fetch_page(
             kernel, url=page_url, account=template.account
         )
-        found = hidden_fields(body, match=identity or None) if status < 400 else {}
+        found = (
+            hidden_fields(
+                body,
+                match=identity or None,
+                page_url=page_url,
+                target_url=template.url,
+            )
+            if status < 400
+            else {}
+        )
         pages.append({"url": page_url, "status": status, "fields": len(found)})
         if found:
             fields = found
@@ -724,3 +968,109 @@ async def _send_once(
             with contextlib.suppress(Exception):
                 evidence["trace"] = await probe.finish()
             probe.disarm()
+
+
+def _page_view_summary(
+    body: str, *, page_url: str, limit_links: int = 120
+) -> dict[str, Any]:
+    """Forms and links of a page; token values are masked."""
+    title_match = re.search(r"<title[^>]*>(.*?)</title>", body, re.I | re.S)
+    title = (
+        unescape(re.sub(r"\s+", " ", title_match.group(1)).strip())
+        if title_match
+        else ""
+    )
+    forms: list[dict[str, Any]] = []
+    for form in re.findall(r"<form\b.*?</form>", body, re.I | re.S)[:20]:
+        opening = re.search(r"<form\b[^>]*>", form, re.I)
+        attrs = _input_attrs(opening.group(0)) if opening else {}
+        action = urljoin(page_url, unescape(attrs.get("action") or page_url))
+        method = (attrs.get("method") or "get").upper()
+        fields: dict[str, str] = {}
+        tokens: list[str] = []
+        for tag in re.findall(r"<input\b[^>]*>", form, re.I):
+            tag_attrs = _input_attrs(tag)
+            name = tag_attrs.get("name") or ""
+            if not name:
+                continue
+            value = tag_attrs.get("value", "")
+            if is_token(name):
+                tokens.append(name)
+                value = "***"
+            fields.setdefault(name, value)
+            if len(fields) >= 40:
+                break
+        if fields:
+            forms.append(
+                {
+                    "action": action,
+                    "method": method,
+                    "fields": fields,
+                    "token_fields": tokens,
+                }
+            )
+    links: list[dict[str, str]] = []
+    for match in re.finditer(r"<a\b([^>]*)>(.*?)</a>", body, re.I | re.S):
+        attrs = _input_attrs("<a " + match.group(1) + ">")
+        href = attrs.get("href") or ""
+        if not href or href.startswith("#"):
+            continue
+        absolute = urljoin(page_url, unescape(href))
+        parts = urlsplit(absolute)
+        pairs = parse_qs(parts.query, keep_blank_values=True)
+        masked: list[tuple[str, str]] = []
+        for name, values in pairs.items():
+            value = values[0] if values else ""
+            if is_token(name):
+                value = "***"
+            masked.append((name, value))
+        query = urlencode(masked)
+        masked_href = urlunsplit(
+            (parts.scheme, parts.netloc, parts.path, query, parts.fragment)
+        )
+        text = unescape(re.sub(r"<[^>]+>", " ", match.group(2)))
+        text = re.sub(r"\s+", " ", text).strip()[:80]
+        links.append({"href": masked_href[:600], "text": text})
+        if len(links) >= limit_links:
+            break
+    return {"title": title, "forms": forms, "links": links}
+
+
+async def page_view(
+    kernel: Kernel,
+    *,
+    url: str,
+    params: dict[str, Any] | None = None,
+    account: str = "",
+    charge: bool = False,
+    stage: str = "",
+) -> dict[str, Any]:
+    """GET one page exactly as the model asked and summarize its forms/links."""
+    arguments: dict[str, Any] = {"url": url, "method": "GET"}
+    if params:
+        arguments["params"] = {str(k): str(v) for k, v in params.items()}
+    if account:
+        arguments["account_label"] = account
+    extra: dict[str, Any] = {}
+    if charge:
+        extra["charge"] = True
+    if stage:
+        extra["stage"] = stage
+    try:
+        page = await kernel.call("http_request", arguments, **extra)
+    except (ToolCallError, ToolError) as exc:
+        return {"error": str(getattr(exc, "message", exc))}
+    data = page if isinstance(page, dict) else {}
+    body = str(data.get("body") or "")
+    status = int(data.get("status") or 0)
+    final_url = str(data.get("final_url") or data.get("url") or url)
+    summary = _page_view_summary(body, page_url=final_url)
+    return {
+        "status": status,
+        "url": url,
+        "final_url": final_url,
+        "title": summary["title"],
+        "forms": summary["forms"],
+        "links": summary["links"],
+        "body_chars": len(body),
+    }

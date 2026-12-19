@@ -69,6 +69,7 @@ from tia.cap.schema import fetch_brief, render_brief
 from tia.cap.send import (
     RequestTemplate,
     TemplateError,
+    page_view,
     parse_template,
     send_request,
     token_refused,
@@ -969,69 +970,76 @@ def _clean_field_literal(value: Any) -> str:
     return str(value or "").strip()
 
 
-def _ambiguous_literal(value: Any) -> bool:
-    """True when a hop target string is a placeholder or a hedge, not a fact."""
+def _as_dict(value: Any) -> dict[str, Any]:
+    """Keep a mapping as a plain dict (empty for anything else)."""
 
-    text = str(value or "").strip().lower()
-    if not text:
-        return True
-    if "?" in text or "n/a" in text:
-        return True
-    tokens = set(re.split(r"[^a-z0-9]+", text))
-    return bool(
-        tokens
-        & {
-            "uncertain",
-            "unknown",
-            "likely",
-            "probably",
-            "maybe",
-            "guess",
-            "guessed",
-            "none",
-            "null",
-            "tbd",
-            "unclear",
-        }
-    )
+    return value if isinstance(value, dict) else {}
 
 
 def _chain_dataflow_hint(notes: dict[str, Any], index: int, total: int) -> str:
-    """Render the I1 chain dataflow as a directional hint for one hop."""
+    """Render the I1 chain outline: hard facts and soft hints separately."""
     data = notes.get("chain_dataflow") or {}
     hops = [item for item in data.get("hops") or [] if isinstance(item, dict)]
     if not hops:
         return ""
     mine = next((item for item in hops if int(item.get("hop", -1)) == index), None)
-    lines = [
-        f"chain dataflow, hop {index} of {total - 1} (directional hint from I1: "
-        "the slice may be wrong, so treat this as a direction, not a rule; if "
-        "the source says otherwise, decide yourself and say why):"
-    ]
+    lines = [f"chain outline, hop {index} of {total - 1} from I1:"]
     entry = data.get("entry_hop")
     if isinstance(entry, int):
         lines.append(f"- the payload enters the chain at hop {entry}")
+    fields: list[str] = []
+    hard_parts: list[str] = []
+    soft_parts: list[str] = []
     if mine is not None:
-        for key, label in (
-            ("table", "table"),
-            ("column", "column"),
-            ("field", "request field"),
-            ("shape", "value shape"),
-            ("downstream", "downstream target (what reads this write next)"),
-        ):
-            if mine.get(key):
-                lines.append(f"- this hop is expected to write the {label}: {mine[key]}")
-        if not mine.get("field"):
-            lines.append(
-                "- the outline did not identify a request field for this hop; "
-                "read the source and decide which parameter carries the value"
+        hard = _as_dict(mine.get("hard"))
+        soft = _as_dict(mine.get("soft"))
+        if hard.get("write_table"):
+            columns = [str(c) for c in hard.get("write_columns") or [] if str(c)]
+            hard_parts.append(
+                "writes table " + str(hard["write_table"])
+                + (
+                    " (columns in that statement: " + ", ".join(columns) + ")"
+                    if columns
+                    else ""
+                )
             )
-        if mine.get("note"):
-            lines.append(f"- why: {mine['note']}")
-        if index > 0 and mine.get("downstream"):
+        if hard.get("write_statement"):
+            hard_parts.append("statement: " + str(hard["write_statement"])[:600])
+        if hard.get("evidence"):
+            hard_parts.append("evidence: " + str(hard["evidence"]))
+        if hard_parts:
             lines.append(
-                "- this hop reads the value stored by the previous hop from: "
-                + str(mine["downstream"])
+                "- hard facts from I1 (source/SQL-backed, not verified by the runner):"
+            )
+            lines.extend("  - " + part for part in hard_parts)
+        if soft.get("direction"):
+            soft_parts.append("direction: " + str(soft["direction"]))
+        fields = [str(f) for f in soft.get("candidate_fields") or [] if str(f)]
+        if fields:
+            soft_parts.append(
+                "candidate request fields (only if the source shows them): "
+                + ", ".join(fields)
+            )
+        if soft.get("shape"):
+            soft_parts.append("value shape hint: " + str(soft["shape"]))
+        if soft.get("downstream"):
+            soft_parts.append(
+                "where the next hop may read this write: " + str(soft["downstream"])
+            )
+        if soft.get("note"):
+            soft_parts.append("note: " + str(soft["note"]))
+        if soft_parts:
+            lines.append(
+                "- soft hints from I1 (direction only, unverified, no guessed "
+                "data; decide yourself and check the source):"
+            )
+            lines.extend("  - " + part for part in soft_parts)
+        if not hard_parts and not soft_parts:
+            lines.append("- I1 gave no outline for this hop; decide from the source")
+        if not fields:
+            lines.append(
+                "- I1 did not name a request field for this hop; read the source "
+                "and decide which parameter carries the value"
             )
     if data.get("why"):
         lines.append(f"- overall: {data['why']}")
@@ -1039,12 +1047,31 @@ def _chain_dataflow_hint(notes: dict[str, Any], index: int, total: int) -> str:
 
 
 def _chain_hint_entry(notes: dict[str, Any], index: int) -> dict[str, Any]:
-    """Return the I1 chain hint recorded for one hop, if any."""
+    """Return the I1 chain outline recorded for one hop, if any."""
     data = notes.get("chain_dataflow") or {}
     for item in data.get("hops") or []:
         if isinstance(item, dict) and int(item.get("hop", -1)) == index:
             return item
     return {}
+
+
+def _hop_hard_write_facts(hint: dict[str, Any]) -> dict[str, Any]:
+    """The hard write facts of one hop (table, statement columns, statement)."""
+    hard = _as_dict(hint.get("hard"))
+    table = str(hard.get("write_table") or "").strip()
+    columns = [
+        str(item).strip()
+        for item in hard.get("write_columns") or []
+        if str(item).strip()
+    ]
+    if not table or not columns:
+        return {}
+    facts: dict[str, Any] = {"table": table, "columns": columns}
+    if hard.get("write_statement"):
+        facts["sql"] = str(hard["write_statement"])
+    if hard.get("evidence"):
+        facts["evidence"] = str(hard["evidence"])
+    return facts
 
 
 def _payload_field_of(template_raw: dict[str, Any]) -> str:
@@ -1062,12 +1089,14 @@ def _payload_field_of(template_raw: dict[str, Any]) -> str:
 def _record_hop_deviation(
     notes: dict[str, Any], hop_index: int, template_raw: dict[str, Any]
 ) -> None:
-    """Record, side by side, what I1 expected and what I2 actually chose."""
+    """Record, side by side, what I1 hinted and what I2 actually chose."""
     hint = _chain_hint_entry(notes, hop_index)
     if not hint:
         return
-    expected_field = _clean_field_literal(hint.get("field"))
-    expected_shape = _clean_field_literal(hint.get("shape"))
+    soft = _as_dict(hint.get("soft"))
+    fields = [str(f) for f in soft.get("candidate_fields") or [] if str(f)]
+    expected_field = _clean_field_literal(fields[0] if fields else hint.get("field"))
+    expected_shape = _clean_field_literal(soft.get("shape") or hint.get("shape"))
     actual_field = _payload_field_of(template_raw)
     if expected_field and actual_field:
         actual_shape = "array-member" if "[" in actual_field else "scalar"
@@ -1185,8 +1214,12 @@ def _hop_evidence_text(notes: dict[str, Any]) -> str:
     last = probes[-1]
     target = last.get("target") or {}
     lines = [
+        "data source: write-point probe recorded on hop "
+        f"{last.get('hop')}'s request at {target.get('file')}:{target.get('line')}. "
+        "for reference only (it is recorded data, not a rule; verify anything "
+        "you rely on against the source):",
         "the previous hop actually wrote this (real data, not a guess): "
-        f"hop {last.get('hop')} at {target.get('file')}:{target.get('line')}"
+        f"hop {last.get('hop')} at {target.get('file')}:{target.get('line')}",
     ]
     for query in (last.get("queries") or [])[:4]:
         if not isinstance(query, dict):
@@ -1218,11 +1251,14 @@ async def _stage_i1_chain_dataflow(
     notes: dict[str, Any],
     stages: list[StageRecord],
     write_facts: dict[str, Any] | None = None,
+    verify_url: str | None = None,
+    read_class: str = "",
 ) -> dict[str, Any]:
     """I1 chain mode: outline how the payload moves between the hops.
 
-    The output is a direction, not a constraint: the per-hop I2 still reads the
-    source and may disagree, as long as it says why.
+    The output is split into hard facts (source/SQL-backed) and soft hints
+    (direction only). Nothing in it is validated: the per-hop I2 reads the
+    source and decides for itself.
     """
 
     def stage(name: str, ok: bool, note: str) -> None:
@@ -1253,10 +1289,30 @@ async def _stage_i1_chain_dataflow(
     context_parts = [
         f"number of hops: {len(hops)}",
         chr(10).join(hop_blocks),
-        "the read page's executed statement(s) the value must appear in:"
-        + chr(10)
-        + (sql_text[:3000] or "(none)"),
     ]
+    # Read-side hard facts come from the runner, not from I1.
+    read_parts: list[str] = []
+    if verify_url:
+        read_parts.append("read page url: " + str(verify_url))
+    if read_class:
+        read_parts.append("sink class: " + str(read_class))
+    if sql_text:
+        read_parts.append(
+            "the read page's executed statement(s):" + chr(10) + sql_text[:3000]
+        )
+    if read_rows:
+        read_parts.append(
+            "rows that statement returned during the trigger run:"
+            + chr(10)
+            + json.dumps(read_rows[:3], ensure_ascii=False, default=str)[:1500]
+        )
+    if read_parts:
+        context_parts.append(
+            "hard facts from the runner about the read page (do not repeat "
+            "them; they are already given to every planner):"
+            + chr(10)
+            + chr(10).join("- " + part for part in read_parts)
+        )
     if facts.get("sql"):
         context_parts.append(
             "statement trigger executed (the value must land in the target):"
@@ -1271,83 +1327,13 @@ async def _stage_i1_chain_dataflow(
         context_parts.append(
             f"that column accepts about {facts['max_chars']} characters"
         )
-    if read_rows:
-        context_parts.append(
-            "rows that statement returned during the trigger run:"
-            + chr(10)
-            + json.dumps(read_rows[:3], ensure_ascii=False, default=str)[:1500]
-        )
     if payload:
         context_parts.append("the payload that must travel: " + payload[:400])
+
     accepted: list[dict[str, Any]] = []
 
     def _accept(reply: dict[str, Any]) -> tuple[bool, str]:
-        hops_out = reply.get("hops")
-        if not isinstance(hops_out, list) or not hops_out:
-            return False, "name at least one hop"
-        if len(hops_out) != len(hops):
-            return False, (
-                f"describe exactly {len(hops)} hops, one entry per hop "
-                f"(got {len(hops_out)})"
-            )
-        seen: set[int] = set()
-        for item in hops_out:
-            if not isinstance(item, dict):
-                return False, "each hop must be an object"
-            hop_index = item.get("hop")
-            if not isinstance(hop_index, int) or isinstance(hop_index, bool):
-                return False, "each hop needs an integer hop index"
-            if hop_index < 0 or hop_index >= len(hops):
-                return False, (
-                    f"hop index must be between 0 and {len(hops) - 1}"
-                )
-            if hop_index in seen:
-                return False, "each hop index must appear exactly once"
-            seen.add(hop_index)
-            for key in ("table", "column", "note", "downstream"):
-                value = item.get(key)
-                if not isinstance(value, str) or not value.strip():
-                    return False, f"hop {hop_index}: {key} must be a non-empty string"
-                if key in ("table", "column", "downstream") and _ambiguous_literal(value):
-                    return False, (
-                        f"hop {hop_index}: {key} must be a real identifier, "
-                        f"not {value.strip()!r}"
-                    )
-            carries = bool(hops[hop_index].value)
-            for key in ("field", "shape"):
-                value = item.get(key)
-                if value is None:
-                    value = ""
-                if not isinstance(value, str):
-                    return False, f"hop {hop_index}: {key} must be a string"
-                text = value.strip()
-                if carries and not text:
-                    return False, (
-                        f"hop {hop_index}: {key} is required because this hop "
-                        "carries the payload"
-                    )
-                if not text:
-                    continue
-                if _ambiguous_literal(text):
-                    return False, (
-                        f"hop {hop_index}: {key} must be a concrete value, "
-                        f"not {text!r}"
-                    )
-                if key == "field" and " " in text:
-                    return False, (
-                        f"hop {hop_index}: field must be one request parameter "
-                        "name without spaces"
-                    )
-                if key == "shape" and text not in (
-                    "scalar",
-                    "array-member",
-                    "row",
-                    "id",
-                ):
-                    return False, (
-                        f"hop {hop_index}: shape must be one of scalar, "
-                        "array-member, row, id"
-                    )
+        # No content validation: I1's output is a direction, not a contract.
         accepted.append(reply)
         return True, ""
 
@@ -1358,44 +1344,43 @@ async def _stage_i1_chain_dataflow(
             agent="inject",
             stage="I1 chain dataflow",
             task=(
-                "Outline how the payload moves from one hop to the next. For each "
-                "hop say which table and column it writes, which request field and "
-                "value shape the payload has to take there (for example a scalar "
-                "field, or one member of an array such as name[field]), and how "
-                "the next hop picks the value up. This is a direction for the "
-                "per-hop planners, not a rule: they still read the source and may "
-                "disagree. Only claim what the slices and the executed read "
-                "statement support. Every hop needs a concrete downstream target: "
-                "the exact key, member or column the NEXT hop (or the read page "
-                "for the last hop) reads from this write, and where the source "
-                "reads it. For a serialized option or array, name the exact "
-                "member the downstream consumer reads (for example "
-                "option_name[member_key]); read the source that reads the option and use "
-                "the member key it indexes (a reader such as "
-                "get_option('x')['title'] reads only that member, not the whole "
-                "array); when the next hop reads it from one table column, name that "
-                "table.column. This is what the payload "
-                "has to reach: if a downstream consumer reads one array member, "
-                "the payload must land in that member, not just in the array. "
-                "The field and shape entries must be real: field is the exact "
-                "request parameter name (or array member) seen in the source, "
-                "shape is one of scalar, array-member, row or id. When you "
-                "cannot identify the request field or the shape of a hop that "
-                "carries the payload, do not invent one: submit is rejected "
-                "until the field and shape are concrete, or name the hop you "
-                "cannot resolve in why. The trigger write target and its "
-                "statement are in the context; every hop's table and column must "
-                "be a real table/column from the source or that statement."
+                "Outline how the payload moves from one hop to the next, split "
+                "into hard facts and soft hints. For each hop:\n"
+                "- hard facts: only what source lines, SQL statements or the "
+                "database schema/data prove. Name the table the hop writes and "
+                "the columns that write statement mentions (a list, not one "
+                "chosen column), quote the statement or name file:line as "
+                "evidence. Hard facts must be real and trusted; when you cannot "
+                "prove something, leave it out instead of writing it.\n"
+                "- soft hints: a direction for the per-hop planner (how the next "
+                "hop or the read page picks the value up), optional candidate "
+                "request fields and value shape only when you actually saw that "
+                "name in the source, and where the next hop may read this "
+                "write. Never put guessed identifiers in soft hints; leave the "
+                "entry empty when you do not know.\n"
+                "Do not output confidence scores. Do not repeat the read-page "
+                "facts (verify url, read statement, rows) or the trigger write: "
+                "the runner already passes those to every planner. Most "
+                "importantly, find the link from this write to what the next "
+                "hop reads: grep the option/key/column the handler reads and "
+                "read the lines around it; when a handler reads one array "
+                "member, say which member and where. This is a direction, not "
+                "a rule: the per-hop planner still reads the source and may "
+                "disagree."
             ),
             context=chr(10).join(context_parts),
             tools=["source_read", "source_grep", "db_schema"],
             submit_schema=(
-                '{"entry_hop": 0, "hops": [{"hop": 0, "table": "<table>", '
-                '"column": "<column>", '
-                '"field": "<exact request parameter name, or empty string when unclear>", '
-                '"shape": "scalar|array-member|row|id| (empty string when unclear)", '
-                '"downstream": "<the exact key/member/column the next hop or read page reads from this write, and where>", '
-                '"note": "<the source line that supports this>"}], '
+                '{"entry_hop": 0, "hops": [{"hop": 0, '
+                '"hard": {"write_table": "<table or empty>", '
+                '"write_columns": ["<columns in the write statement>"], '
+                '"write_statement": "<statement or empty>", '
+                '"evidence": "<file:line or empty>"}, '
+                '"soft": {"direction": "<direction, no guessed data>", '
+                '"candidate_fields": ["<request field seen in source, or omit>"], '
+                '"shape": "scalar|array-member|row|id or empty", '
+                '"downstream": "<where the next hop reads it, or empty>", '
+                '"note": "<optional>"}}], '
                 '"why": "<one sentence>"}'
             ),
             validate=_accept,
@@ -1411,28 +1396,54 @@ async def _stage_i1_chain_dataflow(
         return dict(notes["chain_dataflow"])
     data = accepted[-1] if accepted else {}
     hops_out = data.get("hops") if isinstance(data, dict) else None
-    if not hops_out:
-        notes["chain_dataflow"] = {"hops": [], "why": "the model named no hop"}
-        stage("I1.dataflow", False, "no hop dataflow")
-        return dict(notes["chain_dataflow"])
     clean_hops: list[dict[str, Any]] = []
-    for item in hops_out:
-        if not isinstance(item, dict):
-            continue
-        clean = dict(item)
-        for key in ("field", "shape"):
-            if key in clean:
-                clean[key] = _clean_field_literal(clean.get(key))
-        clean["downstream"] = str(clean.get("downstream") or "").strip()
-        clean_hops.append(clean)
+    if isinstance(hops_out, list):
+        for item in hops_out:
+            if not isinstance(item, dict):
+                continue
+            hard = _as_dict(item.get("hard"))
+            soft = _as_dict(item.get("soft"))
+            clean_hops.append(
+                {
+                    "hop": item.get("hop"),
+                    "hard": {
+                        "write_table": str(hard.get("write_table") or "").strip(),
+                        "write_columns": [
+                            str(col).strip()
+                            for col in hard.get("write_columns") or []
+                            if str(col).strip()
+                        ],
+                        "write_statement": str(
+                            hard.get("write_statement") or ""
+                        ).strip(),
+                        "evidence": str(hard.get("evidence") or "").strip(),
+                    },
+                    "soft": {
+                        "direction": str(soft.get("direction") or "").strip(),
+                        "candidate_fields": [
+                            str(f).strip()
+                            for f in soft.get("candidate_fields") or []
+                            if str(f).strip()
+                        ],
+                        "shape": str(soft.get("shape") or "").strip(),
+                        "downstream": str(soft.get("downstream") or "").strip(),
+                        "note": str(soft.get("note") or "").strip(),
+                    },
+                }
+            )
     notes["chain_dataflow"] = {
-        "entry_hop": data.get("entry_hop"),
+        "entry_hop": data.get("entry_hop") if isinstance(data, dict) else None,
         "hops": clean_hops,
-        "why": str(data.get("why") or ""),
+        "why": str((data or {}).get("why") or ""),
     }
-    stage("I1.dataflow", True, f"{len(hops_out)} hops described")
+    stage(
+        "I1.dataflow",
+        True,
+        f"{len(clean_hops)} hops described"
+        if clean_hops
+        else "no hop outline; planners decide from the source",
+    )
     return dict(notes["chain_dataflow"])
-
 
 async def _stage_i3_payload(
     *,
@@ -1765,6 +1776,23 @@ async def _stage_i2_entry(
     async def _investigate_call(
         tool: str, arguments: dict[str, Any], **kwargs: Any
     ) -> dict[str, Any]:
+        if tool == "page_view":
+            view_url = str(arguments.get("url") or "").strip()
+            raw_params = arguments.get("params")
+            if not view_url or (raw_params is not None and not isinstance(raw_params, dict)):
+                return {"error": "page_view needs a url and a params object"}
+            return await page_view(
+                kernel,
+                url=view_url,
+                params={
+                    str(key): str(value)
+                    for key, value in (raw_params or {}).items()
+                },
+                account=str(arguments.get("account") or "")
+                or get_runtime().settings.default_account,
+                charge=bool(kwargs.get("charge")),
+                stage=str(kwargs.get("stage") or ""),
+            )
         data = await call(tool, arguments, **kwargs)
         return data if isinstance(data, dict) else {}
 
@@ -1939,10 +1967,44 @@ async def _stage_i2_entry(
             "the value must land in "
             f"{write_facts['table']}.{write_facts['column']}"
         )
+    elif write_facts.get("table") and write_facts.get("columns"):
+        context_parts.append(
+            "this hop's write touches "
+            f"{write_facts['table']} "
+            "(columns in its statement: "
+            + ", ".join(str(c) for c in write_facts["columns"])
+            + "); the payload does not have to land in one chosen column here"
+        )
+    if write_facts.get("evidence"):
+        context_parts.append(
+            "hard-fact evidence for that write: " + str(write_facts["evidence"])
+        )
     if write_facts.get("max_chars"):
         context_parts.append(
             f"that column accepts about {write_facts['max_chars']} characters"
         )
+    # Read-side hard facts come from the runner (notes), not from I1.
+    read_sql_notes = notes.get("read_sql")
+    if isinstance(read_sql_notes, list):
+        read_sql_text = chr(10).join(str(item) for item in read_sql_notes)
+    else:
+        read_sql_text = str(read_sql_notes or "")
+    if read_sql_text:
+        context_parts.append(
+            "the read page's executed statement(s) (hard fact from the runner):"
+            + chr(10)
+            + read_sql_text[:3000]
+        )
+    read_rows_notes = notes.get("read_rows")
+    if isinstance(read_rows_notes, list) and read_rows_notes:
+        context_parts.append(
+            "rows the read statement returned (hard fact from the runner):"
+            + chr(10)
+            + json.dumps(read_rows_notes[:3], ensure_ascii=False, default=str)[:1500]
+        )
+    read_class_notes = str(notes.get("flow_class") or "")
+    if read_class_notes:
+        context_parts.append("sink class being verified: " + read_class_notes)
     if feedback:
         context_parts.append("previous attempt failed:" + chr(10) + feedback)
     payload_rule = (
@@ -2055,7 +2117,11 @@ async def _stage_i2_entry(
                     "looks hard to reach in the source. Start with source_grep over the "
                     "target identifiers that appear in the write facts (table, column, "
                     "option/key names), then source_read around the hits; do not guess "
-                    "field names from convention. When the write handler is an "
+                    "field names from convention. If you need to see the forms "
+                    "and links a page actually renders, call page_view with the "
+                    "page url and the query values to send; it is read-only and "
+                    "never submits the request, so the write request must still "
+                    "be named in submit. When the write handler is an "
                     "admin-ajax action, take the exact action value from the "
                     "add_action('wp_ajax_<name>', ...) registration in the source, not "
                     "from the function name. If a request reached the write handler "
@@ -2068,6 +2134,7 @@ async def _stage_i2_entry(
             tools=[
                 "source_read",
                 "source_grep",
+                "page_view",
                 "includer_trace",
                 "endpoint_search",
             ],
@@ -3172,6 +3239,24 @@ def _hop_facts(summary: list[dict[str, Any]], submitted: dict[str, Any]) -> str:
     return chr(10).join(lines)[:2000]
 
 
+def _observed_form_matches(sent: dict[str, Any]) -> bool:
+    """True when the form the page rendered posts to the same page as the request."""
+    form = sent.get("observed_form") or {}
+    action = str(form.get("action") or "") if isinstance(form, dict) else ""
+    if not action:
+        return False
+    try:
+        left = urlsplit(action)
+        right = urlsplit(str(sent.get("url") or ""))
+    except ValueError:
+        return False
+    return (left.scheme, left.netloc, left.path) == (
+        right.scheme,
+        right.netloc,
+        right.path,
+    )
+
+
 async def _send_hop(
     *,
     kernel: Kernel,
@@ -3232,11 +3317,10 @@ async def _send_hop(
     )
     if sent.get("executed"):
         return sent
-    if str(template.method).upper() != "POST":
-        return sent
     why = str(template_raw.get("why") or "")
+    method = str(template.method).upper()
     seen_form = sent.get("observed_form") or {}
-    if seen_form:
+    if seen_form and (_observed_form_matches(sent) or method == "POST"):
         rebuilt = await _replan_with_form(
             kernel=kernel,
             base_url=base_url,
@@ -3382,12 +3466,10 @@ async def _walk_hops(
         hop_hint = _chain_hint_entry(notes, hop.index)
         i2_write_facts: dict[str, Any] = dict(write_facts or {})
         if not hop.value:
-            i2_write_facts = {}
-            if hop_hint.get("table") and hop_hint.get("column"):
-                i2_write_facts = {
-                    "table": hop_hint["table"],
-                    "column": hop_hint["column"],
-                }
+            # Non-carry hops get only the hard facts of their own write
+            # (table + the columns the statement mentions), never one guessed
+            # column.
+            i2_write_facts = _hop_hard_write_facts(hop_hint)
         feedback = ""
         deny = ""
         sent: dict[str, Any] | None = None
@@ -3876,9 +3958,16 @@ async def _replan_with_form(
         + "\nRebuild the request the browser would submit, replacing the one value that "
         "must carry the payload with " + PAYLOAD + ". Keep the field names exactly as "
         "listed, including array notation such as name[key]. Reply JSON only:"
-        ' {"method": "POST", "url": "<form action>", "query": {}, '
-        '"params": {"<field>": "' + PAYLOAD + '"}, "account": "", '
-        '"why": "<one sentence>", "form_page": "<page that rendered this form>"}'
+        + (
+            ' {"method": "GET", "url": "<form action>", "query": {"<field>": "'
+            + PAYLOAD
+            + '"}, "params": {}, "account": "", '
+            '"why": "<one sentence>", "form_page": "<page that rendered this form>"}'
+            if str(method).upper() == "GET"
+            else ' {"method": "POST", "url": "<form action>", "query": {}, '
+            '"params": {"<field>": "' + PAYLOAD + '"}, "account": "", '
+            '"why": "<one sentence>", "form_page": "<page that rendered this form>"}'
+        )
     )
     try:
         with llm_stage("I2"):
@@ -3973,7 +4062,14 @@ async def _stage_i5_deliver(
                 "form_page": page,
             }
             seen_form = sent.get("observed_form") or {}
-            if seen_form and not notes.get("form_feedback"):
+            if (
+                seen_form
+                and (
+                    _observed_form_matches(sent)
+                    or str(sent.get("method") or "").upper() == "POST"
+                )
+                and not notes.get("form_feedback")
+            ):
                 form_rebuilt = await _replan_with_form(
                     kernel=kernel,
                     base_url=base_url,
@@ -4089,10 +4185,15 @@ async def _stage_i5_deliver(
             }
             if evidence.get("executed"):
                 break
-            if method != "POST":
-                break
             seen_form = sent.get("observed_form") or {}
-            if seen_form and not notes.get("form_feedback"):
+            if (
+                seen_form
+                and (
+                    _observed_form_matches(sent)
+                    or str(sent.get("method") or "").upper() == "POST"
+                )
+                and not notes.get("form_feedback")
+            ):
                 form_rebuilt = await _replan_with_form(
                     kernel=kernel,
                     base_url=base_url,
@@ -5578,6 +5679,8 @@ async def _run_inject(
             notes=notes,
             stages=stages,
             write_facts=write_facts,
+            verify_url=verify_url,
+            read_class=str(notes.get("flow_class") or raw_slice.get("kind") or ""),
         )
         _stage_trace(
             notes,

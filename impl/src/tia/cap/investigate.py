@@ -47,6 +47,17 @@ CATALOG: dict[str, str] = {
         "{queries:[{pattern,path,hits:[{file,line,text}],truncated,scanned_files}]} or one query. example: "
         '{"action":"tool","tool":"source_grep","args":{"queries":[{"pattern":"register_setting","path":"admin","glob":"*.php","context":2},{"pattern":"update_option","path":".","glob":"*.php","context":2}]}}'
     ),
+    "page_view": (
+        "GET one page and list its forms and links (read-only); args: "
+        '{"url":"<absolute page url>","params":{"<name>":"<value>"}} '
+        "(url must be absolute on the target origin; params are the exact query "
+        "values to send: the harness does not add tokens or other fields); returns "
+        "{status,url,final_url,title,forms:[{action,method,fields,token_fields}],"
+        "links:[{href,text}]} with token values masked as ***. This tool only "
+        "inspects a page: it never submits the request, and it does not replace "
+        "the submit step. example: "
+        '{"action":"tool","tool":"page_view","args":{"url":"http://<host>/<path>/<page>","params":{"<name>":"<value>"}}}'
+    ),
     "includer_trace": "find who includes a file",
     "endpoint_search": "find HTTP endpoints in source",
     "db_schema": "describe tables/columns: {tables:[...]}",
