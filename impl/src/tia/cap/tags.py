@@ -9,6 +9,7 @@ write plus the read that looks for it.
 from __future__ import annotations
 
 import random
+import re
 import string
 
 # The placeholder the model writes where the identity marker belongs.  It is
@@ -38,3 +39,29 @@ def detach_tag(text: str, tag: str) -> str:
     if not text or not tag:
         return text
     return text.replace(tag, TAG_SLOT)
+
+
+_ALERT_ARG = re.compile(r"alert\(\s*(?:'[^']*'|\"[^\"]*\"|[^)]*)\s*\)")
+
+
+def tag_variants(payload: str) -> list[str]:
+    """The same value with the tag at other places a read page may keep it.
+
+    Appended at the end the tag can be dropped by the markup a sink renders, so
+    besides the plain append put the slot inside a script block and inside an
+    alert argument.  The first variant that survives rendering wins; every
+    attempt rolls a fresh tag and delivers the value once more.
+    """
+    bare = payload.replace(TAG_SLOT, "")
+    variants = [payload]
+    close = bare.lower().rfind("</script")
+    if close != -1:
+        variants.append(bare[:close] + TAG_SLOT + bare[close:])
+    alert = _ALERT_ARG.search(bare)
+    if alert is not None:
+        variants.append(bare[: alert.start()] + f'alert("{TAG_SLOT}")' + bare[alert.end() :])
+    ordered: list[str] = []
+    for variant in variants:
+        if variant not in ordered:
+            ordered.append(variant)
+    return ordered

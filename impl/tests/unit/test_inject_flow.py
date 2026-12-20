@@ -459,3 +459,33 @@ async def test_i5_copies_the_token_the_entry_page_publishes(runtime: Any) -> Non
     assert client.bodies
     assert "formid=tok-123" in client.bodies[-1]
     assert "alert" in unquote(client.bodies[-1])
+
+
+class TagPositionClient(FakeInjectClient):
+    """Only the variant with the tag inside the alert argument reaches the page."""
+
+    def _verify(self, args: dict[str, Any]) -> dict[str, Any]:
+        payload = str(args.get("payload") or "")
+        found = self.submitted and re.search(r'alert\("[a-z0-9]{5}"\)', payload) is not None
+        return {
+            "found": found,
+            "occurrence_count": 1 if found else 0,
+            "encoded_count": 0,
+            "occurrences": [],
+            "best": {
+                "context_kind": "html_text",
+                "executable": found,
+                "executable_reason": "HTML_EXECUTABLE" if found else "INERT_PAYLOAD",
+            },
+        }
+
+
+@pytest.mark.asyncio
+async def test_inject_tries_other_tag_positions_in_the_same_value(runtime: Any) -> None:
+    client = TagPositionClient()
+    result = await run_inject(_slice(), base_url="http://127.0.0.1/xvwa/", client=client)
+    assert result.verdict == "EXECUTABLE"
+    assert result.notes["tag_in_page"] is True
+    rounds = result.notes.get("tag_variant_rounds") or []
+    assert rounds
+    assert [item["index"] for item in rounds] == [1, 2]

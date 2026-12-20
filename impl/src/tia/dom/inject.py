@@ -77,7 +77,7 @@ from tia.cap.send import (
 from tia.cap.session import looks_like_login, renew_session
 from tia.cap.slice_view import slice_view
 from tia.cap.sql_escape import BOOLEAN_RULES, compare_arms
-from tia.cap.tags import TAG_CHARS, TAG_SLOT, roll_tag
+from tia.cap.tags import TAG_CHARS, TAG_SLOT, roll_tag, tag_variants
 from tia.cap.trace import trace_targets as build_trace_targets
 from tia.dom.hops import bind_step_ids, build_hops
 from tia.dom.trigger import StageRecord
@@ -5776,6 +5776,13 @@ async def _run_inject(
         _stage_trace(notes, "I3", "no payload crafted", "ENV_ERROR")
         return await _finish(kernel, result)
 
+    # The tag is attached locally at send time.  The plain append may not
+    # survive the page a sink renders, so the same value is sent again with the
+    # tag inside the script block or inside an alert argument until one shows
+    # up on the page.
+    payload_variants = tag_variants(payload)
+    payload_variant_index = 0
+
     # ---- I4 Intersect: field and column that fit the payload ----
     # I4 is retired: the request template names the value's place, so local code
     # no longer intersects form fields with columns. The function is kept for
@@ -5959,6 +5966,33 @@ async def _run_inject(
             f"static_executable={notes.get('executable')} chrome_executed={_chrome_state}",
             verdict,
         )
+
+        # ---- tag position: a tag appended at the end may not survive the page ----
+        if (
+            verdict in ("WRITTEN_NOT_VISIBLE", "NOT_EXECUTABLE")
+            and payload_variant_index + 1 < len(payload_variants)
+        ):
+            payload_variant_index += 1
+            payload = payload_variants[payload_variant_index]
+            notes.setdefault("tag_variant_rounds", []).append(
+                {"index": payload_variant_index, "verdict": verdict}
+            )
+            if planned_hops:
+                await _cleanup_hop_tags(
+                    kernel, case_id=result.case_id, notes=notes, from_hop=0
+                )
+            stages.append(
+                StageRecord(
+                    stage="I6.tag_variant",
+                    ok=True,
+                    note=(
+                        f"tag position {payload_variant_index}: the tag did not "
+                        "come through the read page; resending the same value "
+                        "with a fresh tag at another position"
+                    ),
+                )
+            )
+            continue
 
         # ---- I0.5 extra constraints: the row is stored but the page filters it ----
         kernel.reset_budget()

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from tia.cap.tags import TAG_SLOT, roll_tag
+from tia.cap.tags import TAG_SLOT, roll_tag, tag_variants
 from tia.dom.trigger import (
     _p4_payload_accept,
     _p4_sql_accept,
@@ -75,3 +75,13 @@ def test_tag_variants_put_the_slot_inside_alert_without_script() -> None:
     variants = _tag_variants("<svg onload=alert(1)>")
     assert len(variants) == 2
     assert _with_tag(variants[1], tag) == f'<svg onload=alert("{tag}")>'
+
+
+def test_tag_variants_strip_an_old_slot_before_relocating_it() -> None:
+    tag = roll_tag()
+    variants = tag_variants(f"<script>alert(1)</script>{TAG_SLOT}")
+    assert len(variants) == 3
+    assert _with_tag(variants[0], tag) == f"<script>alert(1)</script>{tag}"
+    assert _with_tag(variants[1], tag) == f"<script>alert(1){tag}</script>"
+    assert _with_tag(variants[2], tag) == f'<script>alert("{tag}")</script>'
+    assert tag_variants("plain") == ["plain"]

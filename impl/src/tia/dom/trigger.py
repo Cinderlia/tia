@@ -39,7 +39,7 @@ from tia.cap.send import RequestTemplate, TemplateError, parse_template, send_re
 from tia.cap.session import renew_session
 from tia.cap.slice_view import slice_view
 from tia.cap.sql_escape import compare_arms
-from tia.cap.tags import TAG_CHARS, TAG_SLOT, attach_tag, detach_tag, roll_tag
+from tia.cap.tags import TAG_CHARS, TAG_SLOT, attach_tag, detach_tag, roll_tag, tag_variants
 from tia.cap.trace import trace_targets as build_trace_targets
 from tia.dom.state_probe import StateProbeRequest, constant_review, run_state_probe
 from tia.inf.accounts import load_accounts, public_catalog
@@ -1100,30 +1100,9 @@ def _with_tag(payload: str, tag: str) -> str:
     return attach_tag(payload, tag) if TAG_SLOT in payload else payload + tag
 
 
-_ALERT_ARG = re.compile(r"alert\(\s*(?:'[^']*'|\"[^\"]*\"|[^)]*)\s*\)")
-
-
 def _tag_variants(payload: str) -> list[str]:
-    """The same value with the tag at other places a read page may keep it.
-
-    The writer never places the tag; local code does.  Appended at the end it
-    can be dropped by the markup a sink renders, so besides the plain append
-    put the slot inside a script block and inside an alert argument.  The
-    first variant that survives rendering wins; every attempt rolls a fresh
-    tag and writes the value once more.
-    """
-    variants = [payload]
-    close = payload.lower().rfind("</script")
-    if close != -1:
-        variants.append(payload[:close] + TAG_SLOT + payload[close:])
-    alert = _ALERT_ARG.search(payload)
-    if alert is not None:
-        variants.append(payload[: alert.start()] + f'alert("{TAG_SLOT}")' + payload[alert.end() :])
-    ordered: list[str] = []
-    for variant in variants:
-        if variant not in ordered:
-            ordered.append(variant)
-    return ordered
+    """The same value with the tag at other places a read page may keep it."""
+    return tag_variants(payload)
 
 
 async def _stage_p4_craft(

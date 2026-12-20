@@ -236,3 +236,40 @@ async def test_the_model_can_abandon_a_dead_path_at_d3(
     )
     assert result.verdict == "INFEASIBLE"
     assert result.notes["abandoned"]["stage"] == "D3"
+
+
+class AlertPositionClient(DirectClient):
+    """Only the variant with the tag inside the alert argument is reflected."""
+
+    def _data(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if tool == "verify_tag":
+            payload = str(arguments.get("payload") or "")
+            found = payload.startswith("<script>alert(") and "alert(1)" not in payload
+            return {
+                "found": found,
+                "occurrence_count": 1 if found else 0,
+                "encoded_count": 0,
+                "occurrences": [],
+                "best": {
+                    "executable": found,
+                    "context_kind": "html_text",
+                    "executable_reason": "HTML_EXECUTABLE" if found else "INERT_PAYLOAD",
+                    "node_path": "html>body>pre",
+                },
+                "verdict_ceiling": "EXECUTABLE",
+            }
+        return super()._data(tool, arguments)
+
+
+@pytest.mark.asyncio
+async def test_direct_tries_other_tag_positions_in_the_same_value(runtime: Any) -> None:
+    client = AlertPositionClient()
+    result = await run_direct(
+        SLICE, base_url="http://127.0.0.1/xvwa/vulnerabilities/cmdi/", client=client
+    )
+    assert result.verdict == "EXECUTED"
+    attempts = result.notes["attempts"]
+    assert len(attempts) == 3
+    assert attempts[0]["payload"].endswith(attempts[0]["tag"])
+    assert attempts[1]["payload"].endswith(f'{attempts[1]["tag"]}</script>')
+    assert attempts[2]["payload"].startswith('<script>alert("')

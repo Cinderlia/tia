@@ -25,6 +25,7 @@ from tia.cap.probe import cleanup_case_probes
 from tia.cap.scanner_hint import evidence_of, template_from_evidence
 from tia.cap.send import RequestTemplate, TemplateError, parse_template, send_request
 from tia.cap.slice_view import slice_view
+from tia.cap.tags import tag_variants
 from tia.cap.trace import trace_targets as build_trace_targets
 from tia.dom.trigger import StageRecord, TriggerResult, normalize_slice
 from tia.inf.accounts import public_catalog
@@ -110,7 +111,7 @@ async def run_direct(
     # sink either proves execution at once or the failure decides which stage to ask.
     attempts: list[dict[str, Any]] = []
 
-    async def _attempt(value: str, request: RequestTemplate) -> dict[str, Any]:
+    async def _attempt_once(value: str, request: RequestTemplate) -> dict[str, Any]:
         sent = await send_request(
             kernel,
             request,
@@ -158,6 +159,17 @@ async def run_direct(
         }
         attempts.append(record)
         return record
+
+    async def _attempt(value: str, request: RequestTemplate) -> dict[str, Any]:
+        # The tag is attached locally at send time.  Try the plain append first,
+        # then the same value with the tag inside the script block or inside the
+        # alert argument; the markup a sink renders may drop trailing text.
+        last: dict[str, Any] = {}
+        for variant in tag_variants(value):
+            last = await _attempt_once(variant, request)
+            if last.get("found"):
+                break
+        return last
 
     final = await _attempt(DEFAULT_DIRECT_PAYLOADS[0], template)
     notes["payload_source"] = "default"
