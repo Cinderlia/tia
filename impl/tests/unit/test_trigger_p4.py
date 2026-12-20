@@ -66,15 +66,16 @@ def test_tag_variants_try_other_positions_in_the_same_value() -> None:
     variants = _tag_variants("<script>alert(1)</script>")
     assert len(variants) == 3
     assert _with_tag(variants[0], tag) == f"<script>alert(1)</script>{tag}"
-    assert _with_tag(variants[1], tag) == f"<script>alert(1){tag}</script>"
+    assert _with_tag(variants[1], tag) == f"{tag}<script>alert(1)</script>"
     assert _with_tag(variants[2], tag) == f'<script>alert("{tag}")</script>'
 
 
 def test_tag_variants_put_the_slot_inside_alert_without_script() -> None:
     tag = roll_tag()
     variants = _tag_variants("<svg onload=alert(1)>")
-    assert len(variants) == 2
-    assert _with_tag(variants[1], tag) == f'<svg onload=alert("{tag}")>'
+    assert len(variants) == 3
+    assert _with_tag(variants[1], tag) == f"{tag}<svg onload=alert(1)>"
+    assert _with_tag(variants[2], tag) == f'<svg onload=alert("{tag}")>'
 
 
 def test_tag_variants_strip_an_old_slot_before_relocating_it() -> None:
@@ -82,6 +83,6 @@ def test_tag_variants_strip_an_old_slot_before_relocating_it() -> None:
     variants = tag_variants(f"<script>alert(1)</script>{TAG_SLOT}")
     assert len(variants) == 3
     assert _with_tag(variants[0], tag) == f"<script>alert(1)</script>{tag}"
-    assert _with_tag(variants[1], tag) == f"<script>alert(1){tag}</script>"
+    assert _with_tag(variants[1], tag) == f"{tag}<script>alert(1)</script>"
     assert _with_tag(variants[2], tag) == f'<script>alert("{tag}")</script>'
-    assert tag_variants("plain") == ["plain"]
+    assert tag_variants("plain") == ["plain", f"{TAG_SLOT}plain"]

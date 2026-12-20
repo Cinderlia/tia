@@ -271,5 +271,6 @@ async def test_direct_tries_other_tag_positions_in_the_same_value(runtime: Any) 
     attempts = result.notes["attempts"]
     assert len(attempts) == 3
     assert attempts[0]["payload"].endswith(attempts[0]["tag"])
-    assert attempts[1]["payload"].endswith(f'{attempts[1]["tag"]}</script>')
+    assert attempts[1]["payload"].startswith(attempts[1]["tag"])
+    assert attempts[1]["payload"].endswith("</script>")
     assert attempts[2]["payload"].startswith('<script>alert("')

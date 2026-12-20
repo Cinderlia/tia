@@ -48,15 +48,13 @@ def tag_variants(payload: str) -> list[str]:
     """The same value with the tag at other places a read page may keep it.
 
     Appended at the end the tag can be dropped by the markup a sink renders, so
-    besides the plain append put the slot inside a script block and inside an
-    alert argument.  The first variant that survives rendering wins; every
-    attempt rolls a fresh tag and delivers the value once more.
+    besides the plain append put the slot in front of the value and inside an
+    alert argument.  Every attempt rolls a fresh tag and delivers the value
+    once more; a position only wins when the tag comes through and the page
+    reports it executable.
     """
     bare = payload.replace(TAG_SLOT, "")
-    variants = [payload]
-    close = bare.lower().rfind("</script")
-    if close != -1:
-        variants.append(bare[:close] + TAG_SLOT + bare[close:])
+    variants = [payload, TAG_SLOT + bare]
     alert = _ALERT_ARG.search(bare)
     if alert is not None:
         variants.append(bare[: alert.start()] + f'alert("{TAG_SLOT}")' + bare[alert.end() :])
