@@ -183,11 +183,7 @@ def test_chain_specs_match_the_contract_table() -> None:
         "SqlWriteLoose",
     ]
     assert chains_for_role("second") == ("xss-second-order", "sqlwrite-second-order")
-    assert chains_for_role("write") == (
-        "sqlwrite-direct",
-        "read-to-write",
-        "sqlwrite-second-order",
-    )
+    assert chains_for_role("write") == ("sqlwrite-direct", "sqlwrite-second-order")
     assert chains_for_role("direct") == ("xss-direct", "sqlread-direct")
 
 

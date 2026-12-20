@@ -1100,6 +1100,32 @@ def _with_tag(payload: str, tag: str) -> str:
     return attach_tag(payload, tag) if TAG_SLOT in payload else payload + tag
 
 
+_ALERT_ARG = re.compile(r"alert\(\s*(?:'[^']*'|\"[^\"]*\"|[^)]*)\s*\)")
+
+
+def _tag_variants(payload: str) -> list[str]:
+    """The same value with the tag at other places a read page may keep it.
+
+    The writer never places the tag; local code does.  Appended at the end it
+    can be dropped by the markup a sink renders, so besides the plain append
+    put the slot inside a script block and inside an alert argument.  The
+    first variant that survives rendering wins; every attempt rolls a fresh
+    tag and writes the value once more.
+    """
+    variants = [payload]
+    close = payload.lower().rfind("</script")
+    if close != -1:
+        variants.append(payload[:close] + TAG_SLOT + payload[close:])
+    alert = _ALERT_ARG.search(payload)
+    if alert is not None:
+        variants.append(payload[: alert.start()] + f'alert("{TAG_SLOT}")' + payload[alert.end() :])
+    ordered: list[str] = []
+    for variant in variants:
+        if variant not in ordered:
+            ordered.append(variant)
+    return ordered
+
+
 async def _stage_p4_craft(
     state: _TriggerState,
     *,
@@ -1590,7 +1616,13 @@ async def _run_trigger(
     chosen: dict[str, Any] | None = None
     entry_request: tuple[str, dict[str, str]] | None = None
 
-    for shape, payload in payloads:
+    payloads = [
+        (shape, variant)
+        for shape, payload in payloads
+        for variant in _tag_variants(payload)
+    ]
+
+    for index, (shape, payload) in enumerate(payloads):
         # A fresh tag per attempt: a value is used once, so an echo from a
         # failed attempt can never be mistaken for this attempt's payload.
         tag = roll_tag()
@@ -1818,13 +1850,17 @@ async def _run_trigger(
         )
         if attempt_verify is not None and bool((attempt_verify.get("best") or {}).get("executable")):
             break
-        # Not executable yet.  If the page did not show the value at all, keep
-        # the row: a database-only branch condition may be hiding it, and the
-        # constraint discovery below needs a row to rewrite.  If the page did
-        # show it (context/encoding problem), drop the row and try the next
-        # payload shape.
+        # Not executable yet.  If the page did not show the value at all and
+        # there is no further tag position (or payload shape) to try, keep the
+        # row: a database-only branch condition may be hiding it, and the
+        # constraint discovery below needs a row to rewrite.  Otherwise drop
+        # the row and try the next candidate.
         if change_id:
-            if attempt_verify is not None and not bool(attempt_verify.get("found")):
+            if (
+                attempt_verify is not None
+                and not bool(attempt_verify.get("found"))
+                and index == len(payloads) - 1
+            ):
                 kept_tag = tag
                 break
             with contextlib.suppress(ToolCallError):

@@ -55,7 +55,9 @@ CHAIN_SPECS: dict[str, ChainSpec] = {
     "xss-direct": ChainSpec("xss-direct", "Xss", ("direct",), "direct"),
     "xss-second-order": ChainSpec("xss-second-order", "Xss", ("second",), "second"),
     "sqlwrite-direct": ChainSpec("sqlwrite-direct", "SqlInjection", ("write",), "sql"),
-    "read-to-write": ChainSpec("read-to-write", "SqlWriteLoose", ("write",), "sql"),
+    # read-to-write is the database-read-to-write tail of the sqlwrite-second-order
+    # chain; it is not a separate write-chain source for pairing.
+    "read-to-write": ChainSpec("read-to-write", "SqlWriteLoose", (), "sql"),
     "sqlread-direct": ChainSpec("sqlread-direct", "SqlRead", ("direct",), "sql"),
     "sqlwrite-second-order": ChainSpec(
         "sqlwrite-second-order", "SqlWriteLoose", ("second", "write"), "sql"

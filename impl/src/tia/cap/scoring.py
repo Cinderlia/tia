@@ -326,6 +326,12 @@ the payload, middle hops move it forward, and the last hop sets the rendered col
 chain from a slice that writes the read table directly when the payload enters through another
 table: such a slice can only be the last hop, and only if the column it sets is the rendered one.
 
+A written column can be assembled from several database-read values (for example an option
+prefix or suffix concatenated with a copied column). Each of those read values is a valid entry
+for the payload: a write that fills that option or row feeds this column too, and its member
+must not be dismissed as mere wrapping. When ``candidate_write.read_flows`` is present it lists
+each read statement with its own path to the sink; the consumed source may be any of them.
+
 A write reaches the read in two equally valid shapes:
   UPDATE an existing row the read selects, setting the rendered column;
   INSERT a new row into the read table that sets the rendered column.
@@ -387,6 +393,13 @@ into the page or a table. It is not the final read page, so the rendered column 
 here. The target is the field this slice consumes: the column its own read statement returns and
 its write uses. ``proven_read.previous_slice`` is the actual slice; its ``dataflow`` nodes show
 which read feeds the written value, and ``executed_sql`` lists the statements it runs.
+
+The consumed field is not limited to a main column: when the written value is assembled from
+several database-read values (for example an option prefix or suffix concatenated with a copied
+column), every one of those read values is a valid target for the payload. A predecessor that
+fills such an option or row feeds the slice too; do not dismiss a concatenated member as mere
+wrapping. When ``previous_slice.read_flows`` is present it lists each read statement with its own
+path to the sink; the target may be any of them.
 
 A candidate is a write slice. Keep it only when its write can put the payload into that consumed
 field (the table, option or row the read statement reads). A candidate that instead writes the

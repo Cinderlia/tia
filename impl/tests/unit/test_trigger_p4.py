@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 from tia.cap.tags import TAG_SLOT, roll_tag
-from tia.dom.trigger import _p4_payload_accept, _p4_sql_accept, _render_write_sql, _with_tag
+from tia.dom.trigger import (
+    _p4_payload_accept,
+    _p4_sql_accept,
+    _render_write_sql,
+    _tag_variants,
+    _with_tag,
+)
 
 
 def _sql(sql: str, *, table: str = "comments", column: str = "comment", max_chars: int = 100) -> dict:
@@ -53,3 +59,19 @@ def test_the_rendered_statement_carries_the_tagged_value() -> None:
     )
     assert payload in sql
     assert "{{PAYLOAD}}" not in sql
+
+
+def test_tag_variants_try_other_positions_in_the_same_value() -> None:
+    tag = roll_tag()
+    variants = _tag_variants("<script>alert(1)</script>")
+    assert len(variants) == 3
+    assert _with_tag(variants[0], tag) == f"<script>alert(1)</script>{tag}"
+    assert _with_tag(variants[1], tag) == f"<script>alert(1){tag}</script>"
+    assert _with_tag(variants[2], tag) == f'<script>alert("{tag}")</script>'
+
+
+def test_tag_variants_put_the_slot_inside_alert_without_script() -> None:
+    tag = roll_tag()
+    variants = _tag_variants("<svg onload=alert(1)>")
+    assert len(variants) == 2
+    assert _with_tag(variants[1], tag) == f'<svg onload=alert("{tag}")>'

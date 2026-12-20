@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
@@ -902,6 +903,162 @@ def _slice_source_window(
     return "\n".join(f"{number}: {text}" for number, text in rows)[:2000]
 
 
+_FLOW_EDGE_KINDS = frozenset({"data", "return", "field", "sql"})
+
+
+def _node_at(node: dict[str, Any]) -> str:
+    at = str(node.get("at") or "")
+    if at:
+        return at
+    file_ = str(node.get("file") or "")
+    line = node.get("line")
+    return f"{file_}:{line}" if file_ else ""
+
+
+def _flow_item(node: dict[str, Any]) -> dict[str, str]:
+    return {
+        "at": _node_at(node),
+        "role": str(node.get("role") or ""),
+        "code": str(node.get("code") or "")[:220],
+    }
+
+
+def _flow_parts(
+    raw: dict[str, Any],
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, list[str]]], set[str]]:
+    """Index a slice's nodes, two adjacency maps (restricted then all edges), sink ids."""
+    nodes = [node for node in (raw.get("nodes") or []) if isinstance(node, dict)]
+    by_id = {str(node.get("id") or ""): node for node in nodes}
+    sink_ids = [
+        str(node.get("id") or "")
+        for node in nodes
+        if str(node.get("role") or "") == "sink"
+    ]
+    if not sink_ids:
+        file_ = str(raw.get("sinkFile") or "")
+        line = raw.get("sinkLine")
+        at = f"{file_}:{line}" if file_ and line is not None else ""
+        if at:
+            sink_ids = [
+                str(node.get("id") or "")
+                for node in nodes
+                if _node_at(node) == at
+            ]
+        if not sink_ids and file_:
+            sink_ids = [
+                str(node.get("id") or "")
+                for node in nodes
+                if _node_at(node).startswith(file_ + ":")
+            ]
+    edges = [edge for edge in (raw.get("edges") or []) if isinstance(edge, dict)]
+    adjacencies: list[dict[str, list[str]]] = []
+    for kinds in (_FLOW_EDGE_KINDS, None):
+        adjacency: dict[str, list[str]] = {}
+        for edge in edges:
+            if kinds is not None and str(edge.get("kind") or "") not in kinds:
+                continue
+            adjacency.setdefault(str(edge.get("from") or ""), []).append(
+                str(edge.get("to") or "")
+            )
+        adjacencies.append(adjacency)
+    return by_id, adjacencies, set(sink_ids)
+
+
+def _flow_path(
+    start: str, adjacencies: list[dict[str, list[str]]], sinks: set[str]
+) -> list[str] | None:
+    for adjacency in adjacencies:
+        queue = deque([[start]])
+        seen = {start}
+        while queue:
+            current = queue.popleft()
+            if current[-1] in sinks:
+                return current
+            for nxt in adjacency.get(current[-1], []):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    queue.append(current + [nxt])
+    return None
+
+
+def _slice_flow(
+    raw: dict[str, Any], *, max_starts: int = 8, max_nodes: int = 32
+) -> list[dict[str, str]]:
+    """The dataflow from a slice's sqlRead (or source) nodes to its sink.
+
+    A database-read-to-write tail is judged by where its read value ends up;
+    the generic first nodes of a big slice often belong to another source that
+    merges into the same sink.  Follow only data/return edges from each sqlRead
+    node to the sink so the judge sees the column the write consumes.  Slices
+    without a sqlRead fall back to their request source nodes.
+    """
+    by_id, adjacencies, sinks = _flow_parts(raw)
+    if not by_id or not sinks:
+        return []
+    nodes = list(by_id.values())
+    reads = [
+        str(node.get("id") or "")
+        for node in nodes
+        if str(node.get("role") or "") == "sqlRead"
+    ]
+    starts = reads or [
+        str(node.get("id") or "")
+        for node in nodes
+        if str(node.get("role") or "") == "source"
+    ]
+    ordered: list[str] = []
+    seen_nodes: set[str] = set()
+    for start in starts[:max_starts]:
+        path = _flow_path(start, adjacencies, sinks)
+        if not path:
+            continue
+        for node_id in path:
+            if node_id in seen_nodes:
+                continue
+            if by_id.get(node_id) is None:
+                continue
+            seen_nodes.add(node_id)
+            ordered.append(node_id)
+        if len(ordered) >= max_nodes:
+            break
+    result: list[dict[str, str]] = []
+    for node_id in ordered[:max_nodes]:
+        node = by_id.get(node_id)
+        if node is not None:
+            result.append(_flow_item(node))
+    return result
+
+
+def _read_flows(
+    raw: dict[str, Any], *, max_flows: int = 8, max_nodes: int = 40
+) -> list[dict[str, Any]]:
+    """Each SQL read a slice performs together with the dataflow path it takes to the sink."""
+    by_id, adjacencies, sinks = _flow_parts(raw)
+    if not by_id or not sinks:
+        return []
+    flows: list[dict[str, Any]] = []
+    for node in by_id.values():
+        if str(node.get("role") or "") != "sqlRead":
+            continue
+        path = _flow_path(str(node.get("id") or ""), adjacencies, sinks)
+        if not path:
+            continue
+        flows.append(
+            {
+                "at": _node_at(node),
+                "sql": str(node.get("code") or "")[:300],
+                "path": [
+                    _flow_item(by_id[node_id])
+                    for node_id in path[:max_nodes]
+                    if node_id in by_id
+                ],
+            }
+        )
+        if len(flows) >= max_flows:
+            break
+    return flows
+
+
 def _candidate_packet(
     raw: dict[str, Any], slice_id: str = "", reader: Reader | None = None
 ) -> dict[str, Any]:
@@ -914,23 +1071,28 @@ def _candidate_packet(
         "params": list(raw.get("params") or [])[:8],
         "sql_lines": _declared_sql(raw),
     }
-    nodes = [
-        {
-            "at": f"{node.get('file')}:{node.get('line')}",
-            "role": str(node.get("role") or ""),
-            "code": str(node.get("code") or "")[:220],
-        }
-        for node in (raw.get("nodes") or [])
-        if isinstance(node, dict) and str(node.get("code") or "").strip()
-    ]
-    if nodes:
-        # The dataflow that carries a value from its read to the sink: without
-        # it a copy slice looks like it only takes a request parameter.
-        packet["dataflow"] = nodes[:16]
+    flow = _slice_flow(raw)
+    if flow:
+        # The dataflow that carries the read value to the sink: without it a
+        # copy slice looks like it only takes a request parameter.
+        packet["dataflow"] = flow
+    else:
+        nodes = [
+            _flow_item(node)
+            for node in (raw.get("nodes") or [])
+            if isinstance(node, dict) and str(node.get("code") or "").strip()
+        ]
+        if nodes:
+            packet["dataflow"] = nodes[:32]
     if not packet["sql_lines"]:
         window = _slice_source_window(reader, raw)
         if window:
             packet["source_window"] = window
+    read_flows = _read_flows(raw)
+    if read_flows:
+        # One entry per SQL read: its statement and the path that read takes to
+        # the sink, so a slice that reads several tables shows each source apart.
+        packet["read_flows"] = read_flows
     return packet
 
 
@@ -982,9 +1144,12 @@ def _read_packet(raw: dict[str, Any], notes: dict[str, Any] | None) -> dict[str,
 
 
 def _reads_from_database(raw: dict[str, Any]) -> bool:
-    """A slice whose write value comes from a database read (needs a predecessor)."""
-    if str(raw.get("chain") or "") == "read-to-write":
-        return True
+    """A slice whose write value comes from a database read (needs a predecessor).
+
+    The tail of a write chain is the slice whose own dataflow carries a sqlRead
+    node; the chain name is not the test (a sqlwrite-second-order slice with
+    sqlRead nodes has the same read-to-write semantics as the read-to-write chain).
+    """
     return any(
         isinstance(node, dict) and str(node.get("role") or "") == "sqlRead"
         for node in raw.get("nodes") or []
@@ -1037,7 +1202,7 @@ def _pair_key(
     read_raw: dict[str, Any], write_raw: dict[str, Any], depth: int, hint: str = ""
 ) -> str:
     return fingerprint(
-        "llm-pair-v2",
+        "llm-pair-v3",
         depth,
         identity_of(read_raw, "second"),
         identity_of(write_raw, "second"),
@@ -1224,7 +1389,7 @@ async def build_llm_queue(
     queue: list[dict[str, Any]] = []
     for score, slice_id, value in kept[: cfg.queue_cap]:
         raw = rows_by_id.get(slice_id, {})
-        if str(raw.get("chain") or "") == "read-to-write":
+        if _reads_from_database(raw):
             # A slice whose value comes from a database read cannot take the
             # payload from the request: only a chain hop can consume it.
             continue
@@ -1259,10 +1424,8 @@ async def build_llm_queue(
             if chains >= cfg.max_chains:
                 break
             raw = rows_by_id.get(slice_id, {})
-            if str(raw.get("chain") or "") != "read-to-write":
-                # Only a read-to-write slice can be the tail of a chain.
-                continue
             if not _reads_from_database(raw):
+                # Only a slice that reads from the database can be the tail of a chain.
                 continue
             seen_key = f"{depth}:{slice_id}"
             if seen_key in seen:
@@ -1287,7 +1450,6 @@ async def build_llm_queue(
                     + [
                         {
                             "slice_id": slice_id,
-                            "payload_position": position,
                             "reason": str(_value.get("reason") or ""),
                         }
                     ],
@@ -1307,9 +1469,9 @@ async def build_llm_queue(
                 ).hexdigest()[:10]
                 pred_row = store.get_slice(predecessor)
                 pred_raw = dict(pred_row["slice"]) if pred_row is not None else {"id": predecessor}
-                if str(pred_raw.get("chain") or "") == "read-to-write":
+                if _reads_from_database(pred_raw):
                     # The chain entry must take the payload from a request;
-                    # a read-to-write predecessor would make it appear from
+                    # a database-read predecessor would make it appear from
                     # nowhere.
                     continue
                 queue.append(
