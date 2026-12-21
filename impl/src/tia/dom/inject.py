@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit, urlunsplit
 
-from tia.ad.llm import LlmClient, llm_stage
+from tia.ad.llm import LlmClient
 from tia.cap.cleanup import (
     cleanup_new_rows,
     cleanup_tagged_rows,
@@ -2117,11 +2117,15 @@ async def _stage_i2_entry(
                     "looks hard to reach in the source. Start with source_grep over the "
                     "target identifiers that appear in the write facts (table, column, "
                     "option/key names), then source_read around the hits; do not guess "
-                    "field names from convention. If you need to see the forms "
-                    "and links a page actually renders, call page_view with the "
-                    "page url and the query values to send; it is read-only and "
-                    "never submits the request, so the write request must still "
-                    "be named in submit. When the write handler is an "
+                    "field names from convention. If you need to see the forms and links "
+                    "a page actually renders, call page_view with the page url and the "
+                    "query values to send; it is read-only and never submits the request. "
+                    "The form_page you name is fetched by the harness, and the hidden csrf "
+                    "token of the form whose action path matches the write url is filled "
+                    "locally; never write a token value yourself. A form list passed back "
+                    "as feedback only names the fields a page rendered; judge which fields "
+                    "the handler really reads from the source, not from the list. When the "
+                    "write handler is an "
                     "admin-ajax action, take the exact action value from the "
                     "add_action('wp_ajax_<name>', ...) registration in the source, not "
                     "from the function name. If a request reached the write handler "
@@ -3239,24 +3243,6 @@ def _hop_facts(summary: list[dict[str, Any]], submitted: dict[str, Any]) -> str:
     return chr(10).join(lines)[:2000]
 
 
-def _observed_form_matches(sent: dict[str, Any]) -> bool:
-    """True when the form the page rendered posts to the same page as the request."""
-    form = sent.get("observed_form") or {}
-    action = str(form.get("action") or "") if isinstance(form, dict) else ""
-    if not action:
-        return False
-    try:
-        left = urlsplit(action)
-        right = urlsplit(str(sent.get("url") or ""))
-    except ValueError:
-        return False
-    return (left.scheme, left.netloc, left.path) == (
-        right.scheme,
-        right.netloc,
-        right.path,
-    )
-
-
 async def _send_hop(
     *,
     kernel: Kernel,
@@ -3317,55 +3303,64 @@ async def _send_hop(
     )
     if sent.get("executed"):
         return sent
-    why = str(template_raw.get("why") or "")
-    method = str(template.method).upper()
-    seen_form = sent.get("observed_form") or {}
-    if seen_form and (_observed_form_matches(sent) or method == "POST"):
-        rebuilt = await _replan_with_form(
-            kernel=kernel,
-            base_url=base_url,
-            form=seen_form,
-            url=str(sent.get("url") or ""),
-            method=str(sent.get("method") or "POST"),
-            sink=f"{sink_file}:{sink_line}",
-            why=why,
-            text=text,
-        )
-        if rebuilt:
-            notes["form_feedback"] = "observed_form"
-            notes["observed_form"] = seen_form
-            retried = await _send(rebuilt, template)
-            if retried is not None and retried.get("executed"):
-                return retried
-            if retried is not None:
-                sent = retried
     tried = notes.setdefault("form_pages_tried", [])
     for seen in sent.get("form_pages") or []:
         line = f"{seen.get('url')} (HTTP {seen.get('status')}, {seen.get('fields')} hidden fields)"
         if line not in tried:
             tried.append(line)
-    page = await _plan_form_page(
-        kernel=kernel,
-        base_url=base_url,
-        url=str(sent.get("url") or template.url),
-        method=str(sent.get("method") or "POST"),
-        sink=f"{sink_file}:{sink_line}",
-        why=why,
-        text=text,
-        feedback=(
-            "These pages did not render the form with its hidden fields: " + "; ".join(tried)
-            if tried
-            else ""
-        ),
+    return sent
+
+
+def _response_excerpt(response: dict[str, Any], limit: int = 200) -> str:
+    """The response body on one line, cut to ``limit`` characters."""
+
+    body = " ".join(str(response.get("body") or "").split())
+    return body[:limit]
+
+
+def _http_failure_feedback(sent: dict[str, Any], *, excerpt_limit: int = 200) -> str:
+    """What the server answered: status, final address and the body head."""
+
+    response = sent.get("response") or {}
+    parts = [f"status: {response.get('status')}"]
+    final_url = str(response.get("final_url") or sent.get("url") or "")
+    if final_url:
+        parts.append(f"final_url: {final_url}")
+    excerpt = _response_excerpt(response, excerpt_limit)
+    if excerpt:
+        parts.append(f"response head: {excerpt!r}")
+    return "; ".join(parts)
+
+
+def _forms_feedback(sent: dict[str, Any], *, request_url: str) -> str:
+    """The forms the fetched page really rendered, with token values masked."""
+
+    request_path = urlsplit(request_url).path.rstrip("/")
+
+    def _line(form: dict[str, Any]) -> str:
+        action_path = str(form.get("action_path") or form.get("action") or "")
+        method = str(form.get("method") or "")
+        names = [str(name) for name in (form.get("fields") or [])][:25]
+        tokens = [str(name) for name in (form.get("token_fields") or [])][:25]
+        line = f"{action_path} ({method}) fields: {', '.join(names)}"
+        if tokens:
+            line += " (token fields: " + ", ".join(f"{name}=***" for name in tokens) + ")"
+        return line
+
+    matched = [form for form in (sent.get("matched_forms") or []) if isinstance(form, dict)]
+    if matched:
+        return (
+            f"forms matching request path {request_path} (best match first): "
+            + "; ".join(_line(form) for form in matched[:10])
+        )
+    forms = [form for form in (sent.get("page_forms") or []) if isinstance(form, dict)]
+    lines = [_line(form) for form in forms[:10]]
+    if not lines:
+        return f"no form was found on the form_page for request path {request_path}"
+    return (
+        f"no form matches request path {request_path}; forms on the page: "
+        + "; ".join(lines)
     )
-    if not page or any(page in line for line in tried):
-        return sent
-    notes["form_page"] = page
-    notes["token_retry_on_miss"] = True
-    retry_raw = dict(template_raw)
-    retry_raw["form_page"] = page
-    retried = await _send(retry_raw, template)
-    return retried if retried is not None else sent
 
 
 def _hop_failure_feedback(
@@ -3373,28 +3368,30 @@ def _hop_failure_feedback(
 ) -> str:
     """The evidence a failed hop hands back to I2 for another investigation."""
 
-    response = sent.get("response") or {}
-    body = str(response.get("body") or "")[:200]
     tried = notes.get("form_pages_tried") or []
-    executed = bool(sent.get("executed"))
     parts = [
         (
             f"the previous request reached the write point {file_}:{line} but did not store "
             "the row the read page needs; the handler ran, but the tag was not in any row "
             "it stored: check which request field or stored setting member the handler "
             "actually reads"
-            if executed
+            if bool(sent.get("executed"))
             else f"the previous request did not reach the write point {file_}:{line}"
         ),
         f"request: {sent.get('method')} {sent.get('url')}",
-        f"status: {response.get('status')}",
-        f"response head: {body!r}",
+        _http_failure_feedback(sent),
+        _forms_feedback(sent, request_url=str(sent.get("url") or "")),
         f"write-point probe statements: {len(sent.get('queries') or [])}",
     ]
-    form = sent.get("observed_form") or notes.get("observed_form") or {}
-    fields = form.get("fields") if isinstance(form, dict) else None
-    if isinstance(fields, dict) and fields:
-        parts.append("the form on that page had fields: " + ", ".join(list(fields)[:30]))
+    observed = sent.get("observed_form") or notes.get("observed_form") or []
+    if isinstance(observed, dict):
+        observed = [observed]
+    for form in observed[:5]:
+        fields = form.get("fields") if isinstance(form, dict) else None
+        if isinstance(fields, dict) and fields:
+            parts.append(
+                "the form on that page had fields: " + ", ".join(list(fields)[:30])
+            )
     trail = str((sent.get("flow") or {}).get("trail") or "")
     if trail:
         parts.append("how the tag moved on that request:\n" + trail)
@@ -3729,254 +3726,6 @@ async def _walk_hops(
     return {"delivery": delivery, "payload": marked, "submitted": submitted, "stored": 1, "summary": summary}
 
 
-async def _retry_with_a_new_value(
-    *,
-    kernel: Kernel,
-    case_id: str,
-    template_raw: dict[str, Any],
-    template: RequestTemplate,
-    payload: str,
-    evidence: dict[str, Any],
-    submitted: dict[str, Any],
-    target: dict[str, Any],
-    sink_file: str,
-    sink_line: int,
-    text: str,
-    notes: dict[str, Any],
-    stages: list[StageRecord],
-) -> tuple[Delivery | None, dict[str, Any], str]:
-    """I5 fallback: the request reached the app but the write point stayed cold.
-
-    The value may be rejected by the sink's own syntax (a command that needs a
-    flag, a string that must unserialize) before any SQL runs.  Hand the raw
-    facts to I3 once: it sees the request, the response and the sink source, so
-    a bad value is not mistaken for a bad request.
-    """
-    model = LlmClient.from_env()
-    if model is None:
-        return None, {}, ""
-    response = evidence.get("response") or {}
-    accepted: list[str] = []
-
-    def validate(reply: dict[str, Any]) -> tuple[bool, str]:
-        value = str(reply.get("payload") or "")
-        if not value.strip():
-            return False, "payload is required"
-        if TAG_SLOT in value:
-            return False, "do not write a tag; the framework appends its own"
-        accepted.append(value)
-        return True, ""
-
-    context = [
-        "the request was sent and the application answered, but the write point never ran",
-        "request: " + json.dumps(submitted, ensure_ascii=False),
-        "response status: " + str(response.get("status") or ""),
-        "response excerpt: " + str(response.get("body") or "")[:600],
-        "write point error: " + str(evidence.get("error") or "(no statement)"),
-        "value the last round sent: " + payload,
-    ]
-    await run_investigation(
-        model,
-        kernel.call,
-        agent="inject",
-        stage="I5 rebuild value",
-        task=(
-            "The request above reached the application but the write point did not "
-            "run. Craft one value for the payload field that the sink accepts, "
-            "using the request, the response excerpt and the source. Answer with "
-            "the value only."
-        ),
-        context=chr(10).join(context),
-        tools=["source_read", "source_grep", "context_classify", "filter_analyze", "http_request"],
-        submit_schema='{"payload": "<value to submit>"}',
-        validate=validate,
-        notes=notes,
-    )
-    if not accepted:
-        stages.append(StageRecord("I5", False, "I3 found no value for the sink"))
-        return None, {}, ""
-    value = accepted[-1]
-    sent = await send_request(
-        kernel,
-        template,
-        payload=value,
-        target={"file": sink_file, "line": sink_line},
-        case_id=case_id,
-        notes=notes,
-    )
-    method = str(sent.get("method") or "POST")
-    url = str(sent.get("url") or "")
-    query = dict(sent.get("values_query") or {})
-    body = dict(sent.get("values_params") or {})
-    if query:
-        url = url + ("&" if "?" in url else "?") + urlencode(query)
-    request: dict[str, Any] = {"method": method, "url": url}
-    if method == "POST" and body:
-        request["body"] = urlencode(body)
-        request["headers"] = {"Content-Type": "application/x-www-form-urlencoded"}
-    account = str(sent.get("account") or "")
-    if account:
-        request["account_label"] = account
-    second = await _run_constraint_action(
-        kernel,
-        case_id=case_id,
-        point={"file": sink_file, "line": sink_line},
-        request=request,
-        notes=notes,
-    )
-    tag = str(sent.get("tag") or "")
-    marked = str(sent.get("payload") or value)
-    notes.setdefault("attempt_tags", []).append(tag)
-    notes["i5_value_rebuild"] = {
-        "sent": value,
-        "status": (second.get("response") or {}).get("status"),
-        "executed": bool(second.get("executed")),
-        "error": second.get("error") or "",
-    }
-    if not second.get("executed"):
-        stages.append(StageRecord("I5", False, "I3 rebuilt the value; the write point still did not run"))
-        return None, {}, ""
-    plan = PlannedRequest(
-        url=url,
-        method=method,
-        values={**query, **body},
-        payload_field=str(sent.get("field") or ""),
-        source="template",
-        reason="I5 rebuilt the value",
-    )
-    attempt = DeliveryAttempt(
-        round=2,
-        method=method,
-        url=url,
-        values={**query, **body},
-        payload=marked,
-        tag=tag,
-        status=(second.get("response") or {}).get("status"),
-        content_type=str((second.get("response") or {}).get("content_type") or ""),
-        html=str((second.get("response") or {}).get("body") or ""),
-        probe_hit=True,
-        plan_source="template",
-        account=account,
-    )
-    stages.append(StageRecord("I5", True, "I3 rebuilt the value and the write point ran"))
-    notes["payload"] = marked
-    submitted.update({"values": {**query, **body}, "method": method, "url": url, "account": account})
-    return Delivery(plan=plan, attempts=[attempt], tag=tag), submitted, marked
-
-
-async def _plan_form_page(
-    *,
-    kernel: Kernel,
-    base_url: str,
-    url: str,
-    method: str,
-    sink: str,
-    why: str,
-    text: str,
-    feedback: str = "",
-) -> str:
-    """Ask the model for the page that renders the form behind a refused entry.
-
-    The harness only ever wants the address. Tokens stay local: the page is
-    fetched again and its hidden fields are copied by ``send_request``.
-    """
-
-    model = LlmClient.from_env()
-    if model is None:
-        return ""
-    prompt = (
-        "A submission was refused because it carried no valid nonce or CSRF token.\n"
-        f"The request was {method} {url} and it must reach the write point {sink}.\n"
-        f"The planner said: {why or '(no reason recorded)'}\n"
-        "Name the page a browser opens (GET) to render the form that posts there,"
-        " so the harness can read the token from it. When the source registers or"
-        " routes that page, use the address the registration call implies; source"
-        " evidence takes priority. When the source gives no direct address, you may"
-        " derive it from an option or feature name and say why. Applications differ:"
-        " one may open an admin page through a fixed script plus a page parameter (for"
-        " example WordPress admin pages), another through its own router; the"
-        " registration or routing call in this application's source decides."
-        " Reply JSON only:"
-        ' {"form_page": "<absolute URL on the same origin, or empty>"}'
-        + (f"\n{feedback}" if feedback else "")
-    )
-    try:
-        with llm_stage("I2"):
-            reply = await model.complete_json(prompt, text[-6000:])
-    except Exception:  # noqa: BLE001 - a missing page must not kill the attempt
-        return ""
-    page = str(reply.get("form_page") or "").strip()
-    if not page:
-        return ""
-    if page.startswith("/"):
-        base = urlsplit(base_url)
-        page = f"{base.scheme}://{base.netloc}{page}"
-    parsed = urlsplit(page)
-    if (parsed.scheme, parsed.netloc) != (
-        urlsplit(base_url).scheme,
-        urlsplit(base_url).netloc,
-    ):
-        return ""
-    return page
-
-
-async def _replan_with_form(
-    *,
-    kernel: Kernel,
-    base_url: str,
-    form: dict[str, Any],
-    url: str,
-    method: str,
-    sink: str,
-    why: str,
-    text: str,
-) -> dict[str, Any]:
-    """Rebuild the request from the form a page actually rendered.
-
-    The harness fetched that page for its token; the same response carries the
-    field names the browser would submit. The model decides which field takes
-    the payload, the harness only replaces it.
-    """
-
-    fields = form.get("fields") if isinstance(form, dict) else None
-    if not isinstance(fields, dict) or not fields:
-        return {}
-    model = LlmClient.from_env()
-    if model is None:
-        return {}
-    rows = [
-        f"- {name} = {value}" for name, value in list(fields.items())[:40]
-    ]
-    prompt = (
-        "A request did not reach its write point. The page below rendered the form "
-        "a browser submits to that handler; its field names are the truth.\n"
-        f"The request was {method} {url}; it must reach the write point {sink}.\n"
-        f"The planner said: {why or '(no reason recorded)'}\n"
-        f"The form action is {form.get('action') or url} ({form.get('method') or 'POST'}).\n"
-        "These are its fields (token values are masked; the harness refreshes them):\n"
-        + "\n".join(rows)
-        + "\nRebuild the request the browser would submit, replacing the one value that "
-        "must carry the payload with " + PAYLOAD + ". Keep the field names exactly as "
-        "listed, including array notation such as name[key]. Reply JSON only:"
-        + (
-            ' {"method": "GET", "url": "<form action>", "query": {"<field>": "'
-            + PAYLOAD
-            + '"}, "params": {}, "account": "", '
-            '"why": "<one sentence>", "form_page": "<page that rendered this form>"}'
-            if str(method).upper() == "GET"
-            else ' {"method": "POST", "url": "<form action>", "query": {}, '
-            '"params": {"<field>": "' + PAYLOAD + '"}, "account": "", '
-            '"why": "<one sentence>", "form_page": "<page that rendered this form>"}'
-        )
-    )
-    try:
-        with llm_stage("I2"):
-            reply = await model.complete_json(prompt, text[-6000:])
-    except Exception:  # noqa: BLE001 - a bad rebuild must not kill the attempt
-        return {}
-    return reply if isinstance(reply, dict) else {}
-
-
 async def _stage_i5_deliver(
     *,
     kernel: Kernel,
@@ -4055,200 +3804,92 @@ async def _stage_i5_deliver(
         if sent is None:
             return None, {}, payload, "ENV_ERROR"
         if _refused(sent):
-            page = str(template_raw.get("form_page") or "")
             notes["token_refused"] = {
                 "status": int((sent.get("response") or {}).get("status") or 0),
                 "url": str(sent.get("url") or ""),
-                "form_page": page,
+                "form_page": str(template_raw.get("form_page") or ""),
             }
-            seen_form = sent.get("observed_form") or {}
-            if (
-                seen_form
-                and (
-                    _observed_form_matches(sent)
-                    or str(sent.get("method") or "").upper() == "POST"
+            notes["i2_rollback_feedback"] = "; ".join(
+                part
+                for part in (
+                    "the previous submission was refused (missing or wrong token)",
+                    _http_failure_feedback(sent),
+                    _forms_feedback(sent, request_url=str(sent.get("url") or "")),
                 )
-                and not notes.get("form_feedback")
-            ):
-                form_rebuilt = await _replan_with_form(
-                    kernel=kernel,
-                    base_url=base_url,
-                    form=seen_form,
-                    url=str(sent.get("url") or ""),
-                    method=str(sent.get("method") or "POST"),
-                    sink=f"{sink_file}:{sink_line}",
-                    why=str(template_raw.get("why") or ""),
-                    text=text,
-                )
-                if form_rebuilt:
-                    notes["form_feedback"] = "observed_form"
-                    notes["observed_form"] = seen_form
-                    retry = await _send_template(form_rebuilt)
-                    if retry is not None:
-                        sent = retry
-                        template_raw = form_rebuilt
-                        notes["form_feedback_retry"] = True
-            if not page:
-                page = await _plan_form_page(
-                    kernel=kernel,
-                    base_url=base_url,
-                    url=str(sent.get("url") or ""),
-                    method=str(sent.get("method") or "POST"),
-                    sink=f"{sink_file}:{sink_line}",
-                    why=str(template_raw.get("why") or ""),
-                    text=text,
-                )
-                notes["form_page"] = page
-            if page:
-                retry_raw = dict(template_raw)
-                retry_raw["form_page"] = page
-                retry = await _send_template(retry_raw)
-                if retry is not None:
-                    sent = retry
-                    notes["token_retry"] = True
-                    if _refused(sent):
-                        notes["token_still_refused"] = True
-            if _refused(sent):
-                stage("I5", False, "the submission was refused for a missing token")
-                return None, {}, str(sent.get("payload") or payload), "TOKEN_REJECTED"
+                if part
+            )
+            stage("I5", False, "the submission was refused for a missing token")
+            return None, {}, str(sent.get("payload") or payload), "TOKEN_REJECTED"
         request_template = last_parsed
         if request_template is None:
             return None, {}, payload, "ENV_ERROR"
         if sent.get("tokens_added"):
             notes["tokens_refreshed"] = sent["tokens_added"]
-        for _attempt_round in range(3):
-            attempt_tag = str(sent.get("tag") or "")
-            marked = str(sent.get("payload") or "")
-            field = str(sent.get("field") or "")
-            method = str(sent.get("method") or "POST")
-            url = str(sent.get("url") or "")
-            account = str(sent.get("account") or "")
-            tagged_query = dict(sent.get("values_query") or {})
-            tagged_body = dict(sent.get("values_params") or {})
-            if not field:
-                stage("I5", False, "the request template has no payload placeholder")
-                return None, {}, marked, "ENV_ERROR"
-            evidence = sent
-            if tagged_query:
-                url = url + ("&" if "?" in url else "?") + urlencode(tagged_query)
-            request: dict[str, Any] = {"method": method, "url": url}
-            if method == "POST" and tagged_body:
-                request["body"] = urlencode(tagged_body)
-                request["headers"] = {
-                    "Content-Type": "application/x-www-form-urlencoded"
-                }
-            if account:
-                request["account_label"] = account
-            evidence = await _run_constraint_action(
-                kernel,
-                case_id=case_id,
-                point={"file": sink_file, "line": sink_line},
-                request=request,
-                notes=notes,
-            )
-            notes.setdefault("attempt_tags", []).append(attempt_tag)
-            response = evidence.get("response") or {}
-            writes = [q for q in (evidence.get("queries") or []) if q.get("write")]
-            if writes:
-                notes["payload_write_sql"] = [
-                    {
-                        "sql": q.get("sql"),
-                        "last_insert_id": q.get("last_insert_id"),
-                        "affected_rows": q.get("affected_rows"),
-                        "write": q.get("write"),
-                    }
-                    for q in writes
-                ]
-            carried_rows: list[dict[str, Any]] = []
-            for query in evidence.get("queries") or []:
-                write = query.get("write") or {}
-                columns = write.get("columns") or []
-                for row in rows_as_dicts(columns, write.get("rows") or []):
-                    values = row.values() if isinstance(row, dict) else row
-                    if any(attempt_tag in str(value) for value in values):
-                        carried_rows.append(
-                            {
-                                "sql": query.get("sql"),
-                                "columns": columns,
-                                "row": row,
-                                "last_insert_id": query.get("last_insert_id"),
-                                "affected_rows": query.get("affected_rows"),
-                            }
-                        )
-            notes["i5_write_probe"] = {
-                "target": {"file": sink_file, "line": sink_line},
-                "tag": attempt_tag,
-                "executed": bool(evidence.get("executed")),
-                "error": evidence.get("error") or "",
-                "queries": evidence.get("queries") or [],
-                "tag_rows": carried_rows,
+        attempt_tag = str(sent.get("tag") or "")
+        marked = str(sent.get("payload") or "")
+        field = str(sent.get("field") or "")
+        method = str(sent.get("method") or "POST")
+        url = str(sent.get("url") or "")
+        account = str(sent.get("account") or "")
+        tagged_query = dict(sent.get("values_query") or {})
+        tagged_body = dict(sent.get("values_params") or {})
+        if not field:
+            stage("I5", False, "the request template has no payload placeholder")
+            return None, {}, marked, "ENV_ERROR"
+        if tagged_query:
+            url = url + ("&" if "?" in url else "?") + urlencode(tagged_query)
+        request: dict[str, Any] = {"method": method, "url": url}
+        if method == "POST" and tagged_body:
+            request["body"] = urlencode(tagged_body)
+            request["headers"] = {
+                "Content-Type": "application/x-www-form-urlencoded"
             }
-            if evidence.get("executed"):
-                break
-            seen_form = sent.get("observed_form") or {}
-            if (
-                seen_form
-                and (
-                    _observed_form_matches(sent)
-                    or str(sent.get("method") or "").upper() == "POST"
-                )
-                and not notes.get("form_feedback")
-            ):
-                form_rebuilt = await _replan_with_form(
-                    kernel=kernel,
-                    base_url=base_url,
-                    form=seen_form,
-                    url=str(sent.get("url") or ""),
-                    method=method,
-                    sink=f"{sink_file}:{sink_line}",
-                    why=str(template_raw.get("why") or ""),
-                    text=text,
-                )
-                if form_rebuilt:
-                    notes["form_feedback"] = "observed_form"
-                    notes["observed_form"] = seen_form
-                    note_form = str(form_rebuilt.get("form_page") or "")
-                    if note_form:
-                        form_rebuilt["form_page"] = note_form
-                    retried = await _send_template(form_rebuilt)
-                    if retried is not None:
-                        template_raw = form_rebuilt
-                        sent = retried
-                        notes["form_feedback_retry"] = True
-                        continue
-            tried = notes.setdefault("form_pages_tried", [])
-            for seen in sent.get("form_pages") or []:
-                line = (
-                    f"{seen.get('url')} (HTTP {seen.get('status')}, "
-                    f"{seen.get('fields')} hidden fields)"
-                )
-                if line not in tried:
-                    tried.append(line)
-            page = await _plan_form_page(
-                kernel=kernel,
-                base_url=base_url,
-                url=str(sent.get("url") or ""),
-                method=method,
-                sink=f"{sink_file}:{sink_line}",
-                why=str(template_raw.get("why") or ""),
-                text=text,
-                feedback=(
-                    "These pages did not render the form with its hidden fields: "
-                    + "; ".join(tried)
-                    if tried
-                    else ""
-                ),
-            )
-            if not page or any(page in line for line in tried):
-                break
-            notes["form_page"] = page
-            notes["token_retry_on_miss"] = True
-            retry_raw = dict(template_raw)
-            retry_raw["form_page"] = page
-            retried = await _send_template(retry_raw)
-            if retried is None:
-                break
-            sent = retried
+        if account:
+            request["account_label"] = account
+        evidence = await _run_constraint_action(
+            kernel,
+            case_id=case_id,
+            point={"file": sink_file, "line": sink_line},
+            request=request,
+            notes=notes,
+        )
+        notes.setdefault("attempt_tags", []).append(attempt_tag)
+        response = evidence.get("response") or {}
+        writes = [q for q in (evidence.get("queries") or []) if q.get("write")]
+        if writes:
+            notes["payload_write_sql"] = [
+                {
+                    "sql": q.get("sql"),
+                    "last_insert_id": q.get("last_insert_id"),
+                    "affected_rows": q.get("affected_rows"),
+                    "write": q.get("write"),
+                }
+                for q in writes
+            ]
+        carried_rows: list[dict[str, Any]] = []
+        for query in evidence.get("queries") or []:
+            write = query.get("write") or {}
+            columns = write.get("columns") or []
+            for row in rows_as_dicts(columns, write.get("rows") or []):
+                values = row.values() if isinstance(row, dict) else row
+                if any(attempt_tag in str(value) for value in values):
+                    carried_rows.append(
+                        {
+                            "sql": query.get("sql"),
+                            "columns": columns,
+                            "row": row,
+                            "last_insert_id": query.get("last_insert_id"),
+                            "affected_rows": query.get("affected_rows"),
+                        }
+                    )
+        notes["i5_write_probe"] = {
+            "target": {"file": sink_file, "line": sink_line},
+            "tag": attempt_tag,
+            "executed": bool(evidence.get("executed")),
+            "error": evidence.get("error") or "",
+            "queries": evidence.get("queries") or [],
+            "tag_rows": carried_rows,
+        }
         plan = PlannedRequest(
             url=url,
             method=method,
@@ -4282,32 +3923,7 @@ async def _stage_i5_deliver(
             stage("I5", True, f"sent the request I2 named; the write point ran ({field})")
             notes["payload"] = marked
             return template_delivery, submitted_info, marked, ""
-        rebuilt = await _retry_with_a_new_value(
-            kernel=kernel,
-            case_id=case_id,
-            template_raw=template_raw,
-            template=request_template,
-            payload=payload,
-            evidence=evidence,
-            submitted=submitted_info,
-            target={"file": sink_file, "line": sink_line},
-            sink_file=sink_file,
-            sink_line=sink_line,
-            text=text,
-            notes=notes,
-            stages=stages,
-        )
-        if rebuilt[0] is not None:
-            return rebuilt[0], rebuilt[1], rebuilt[2], ""
         stage("I5", False, "the request I2 named did not reach the write point")
-        await _canary_request(
-            kernel=kernel,
-            case_id=case_id,
-            template=template_raw,
-            target={"file": sink_file, "line": sink_line},
-            notes=notes,
-            mode="reject",
-        )
         notes["write_failure_evidence"] = {
             "method": method,
             "url": url,
@@ -4315,6 +3931,16 @@ async def _stage_i5_deliver(
             "error": evidence.get("error") or "the write point did not run",
             "feedback": evidence.get("feedback") or "",
         }
+        notes["i2_rollback_feedback"] = "; ".join(
+            part
+            for part in (
+                f"the previous request did not reach the write point {sink_file}:{sink_line}",
+                f"request: {method} {url}",
+                _http_failure_feedback(sent),
+                _forms_feedback(sent, request_url=str(sent.get("url") or "")),
+            )
+            if part
+        )
         return None, submitted_info, marked, "WRITE_NOT_REACHED"
 
     if not hops:
@@ -5830,6 +5456,9 @@ async def _run_inject(
 
     # ---- I5 delivery and acceptance: a failure rolls back to the stage that caused it ----
     rollback_rounds = 0
+    i3_delivery_used = False
+    i3_not_executable_used = False
+    i2_rollback_used = False
     while True:
         # ---- I5 delivery: use the application's own form ----
         delivery, submitted, payload, delivery_failure = await _stage_i5_deliver(
@@ -5884,6 +5513,116 @@ async def _run_inject(
                     kernel, case_id=result.case_id, notes=notes, from_hop=0
                 )
                 continue
+            if not planned_hops and delivery_failure in (
+                "WRITE_NOT_REACHED",
+                "TOKEN_REJECTED",
+            ):
+                # The delivery step only sends.  A rejected request or a cold
+                # write point rolls back once: I3 rebuilds the value (for a
+                # write that never ran), a benign canary request classifies
+                # the failure, then I2 rebuilds the entry once with the page's
+                # real forms as feedback.
+                if (
+                    delivery_failure == "WRITE_NOT_REACHED"
+                    and not i3_delivery_used
+                ):
+                    i3_delivery_used = True
+                    stages.append(
+                        StageRecord(
+                            stage="I5.rollback",
+                            ok=True,
+                            note="the write point did not run: rebuilding the value (I3) and retrying",
+                        )
+                    )
+                    rebuilt, widths, column_limits, sink_class, constraints = (
+                        await _stage_i3_payload(
+                            kernel=kernel,
+                            target=target,
+                            payload_base=payload_base,
+                            tag=tag,
+                            payload_constraints=payload_constraints,
+                            raw_slice=raw_slice,
+                            learning=learning,
+                            feedback=_rollback_i3_feedback(notes),
+                            shape_hint=shape_hint,
+                            text=text,
+                            notes=notes,
+                            stages=stages,
+                        )
+                    )
+                    if rebuilt:
+                        payload = rebuilt
+                        payload_variants = tag_variants(payload)
+                        payload_variant_index = 0
+                        continue
+                if not i2_rollback_used:
+                    template_raw = notes.get("request_template")
+                    canary_text = ""
+                    if isinstance(template_raw, dict):
+                        await _canary_request(
+                            kernel=kernel,
+                            case_id=result.case_id,
+                            template=template_raw,
+                            target=target,
+                            notes=notes,
+                        )
+                        canary = notes.get("canary")
+                        if isinstance(canary, dict) and canary:
+                            canary_text = (
+                                "benign canary request: status="
+                                + str(canary.get("status"))
+                                + " executed="
+                                + str(canary.get("executed"))
+                                + " says the problem is in "
+                                + str(canary.get("says"))
+                            )
+                    i2_rollback_used = True
+                    feedback_i2 = "; ".join(
+                        part
+                        for part in (
+                            str(notes.get("i2_rollback_feedback") or ""),
+                            canary_text,
+                        )
+                        if part
+                    )
+                    forms, candidates, column_params, base_url, entry_failure = (
+                        await _stage_i2_entry(
+                            kernel=kernel,
+                            base_url=base_url,
+                            sink=sink,
+                            sink_file=sink_file,
+                            sink_line=sink_line,
+                            raw_slice=raw_slice,
+                            text=text,
+                            params=params,
+                            verify_url=verify_url,
+                            trigger_write=write_facts,
+                            notes=notes,
+                            stages=stages,
+                            feedback=feedback_i2
+                            or "the previous request did not reach the write point",
+                        )
+                    )
+                    _stage_trace(notes, "I2", base_url, entry_failure)
+                    if not entry_failure:
+                        if forms:
+                            form = forms[0]
+                        if candidates:
+                            field_name = candidates[0]
+                            state["field_name"] = field_name
+                            state["form"] = form
+                        notes.pop("canary", None)
+                        payload_variant_index = 0
+                        stages.append(
+                            StageRecord(
+                                stage="I5.rollback",
+                                ok=True,
+                                note="rebuilt the entry (I2) with the forms feedback and retrying",
+                            )
+                        )
+                        continue
+                result.verdict = delivery_failure
+                return await _finish(kernel, result)
             result.verdict = delivery_failure
             return await _finish(kernel, result)
         if delivery is not None and delivery.last is not None and delivery.last.tag:
@@ -6257,6 +5996,40 @@ async def _run_inject(
             )
 
         # ---- rollback: an I6 failure goes back to the stage that caused it ----
+        if (
+            not planned_hops
+            and verdict == "NOT_EXECUTABLE"
+            and not i3_not_executable_used
+        ):
+            i3_not_executable_used = True
+            stages.append(
+                StageRecord(
+                    stage="I3.rollback",
+                    ok=True,
+                    note="the tag was stored and shown but did not execute: rebuilding the payload (I3) and retrying",
+                )
+            )
+            rebuilt, widths, column_limits, sink_class, constraints = (
+                await _stage_i3_payload(
+                    kernel=kernel,
+                    target=target,
+                    payload_base=payload_base,
+                    tag=tag,
+                    payload_constraints=payload_constraints,
+                    raw_slice=raw_slice,
+                    learning=learning,
+                    feedback=_rollback_i3_feedback(notes),
+                    shape_hint=shape_hint,
+                    text=text,
+                    notes=notes,
+                    stages=stages,
+                )
+            )
+            if rebuilt:
+                payload = rebuilt
+                payload_variants = tag_variants(payload)
+                payload_variant_index = 0
+                continue
         if (
             planned_hops
             and verdict in ("NOT_EXECUTABLE", "WRITE_NOT_REACHED")

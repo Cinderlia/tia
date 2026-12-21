@@ -222,47 +222,50 @@ def _page_token_candidates(body: str, page_url: str) -> list[TokenCandidate]:
     return found
 
 
-def _score_token_candidate(
-    candidate: TokenCandidate,
-    *,
-    target_url: str,
-    method: str,
-    query: dict[str, str],
-    params: dict[str, str],
-) -> int:
-    """How well a token's request matches the request we are about to send."""
-    score = 0
-    target_path = urlsplit(target_url).path.rstrip("/")
-    candidate_path = (
-        urlsplit(candidate.action).path.rstrip("/") if candidate.action else ""
-    )
-    if candidate_path and candidate_path == target_path:
-        score += 10
-    if candidate.method.upper() == method.upper():
-        score += 4
-    candidate_query = {
-        key: values[0]
-        for key, values in parse_qs(
-            urlsplit(candidate.action).query, keep_blank_values=True
-        ).items()
-        if values
-    }
-    targets = {**query, **params}
-    for name, value in targets.items():
-        if is_token(name) or has_placeholder(str(value)):
+def _url_path(url: str) -> str:
+    try:
+        return urlsplit(url).path.rstrip("/")
+    except ValueError:
+        return ""
+
+
+def _form_summaries(body: str, page_url: str, *, limit: int = 40) -> list[dict[str, Any]]:
+    """Every form the page renders: action path, method and field names.
+
+    Token values are not copied; the caller only shows this list as feedback so
+    the model can correct the page it named.
+    """
+
+    summaries: list[dict[str, Any]] = []
+    for form in re.findall(r"<form\b.*?</form>", body, re.I | re.S):
+        opening = re.search(r"<form\b[^>]*>", form, re.I)
+        attrs = _input_attrs(opening.group(0)) if opening else {}
+        action = urljoin(page_url, unescape(attrs.get("action") or page_url))
+        method = (attrs.get("method") or "get").upper()
+        names: list[str] = []
+        tokens: list[str] = []
+        for tag in re.findall(r"<input\b[^>]*>", form, re.I):
+            tag_attrs = _input_attrs(tag)
+            name = tag_attrs.get("name") or ""
+            if not name:
+                continue
+            names.append(name)
+            if is_token(name):
+                tokens.append(name)
+            if len(names) >= limit:
+                break
+        if not names:
             continue
-        if name in candidate_query:
-            score += 6 if candidate_query[name] == str(value) else 1
-    names = set(candidate.fields)
-    if candidate.source == "form":
-        score += 2 * sum(
-            1 for name in targets if not is_token(name) and name in names
+        summaries.append(
+            {
+                "action": action,
+                "action_path": urlsplit(action).path,
+                "method": method,
+                "fields": names,
+                "token_fields": tokens,
+            }
         )
-    else:
-        score += 3 * sum(
-            1 for name in targets if not is_token(name) and name in names
-        )
-    return score
+    return summaries
 
 
 def _select_tokens(
@@ -275,47 +278,58 @@ def _select_tokens(
     exclude: set[tuple[str, str]] | None = None,
     names: set[str] | None = None,
 ) -> dict[str, str]:
-    """Pick the best-scoring token for each token field the request needs."""
+    """Pick the token set of one form whose action path matches the request.
+
+    A page may render several forms. Matching is by action path first, then by
+    the overlap of the form's field names with the fields the model named, then
+    by the request method, then by page order. Each call returns the token set
+    of the highest-ranked form not yet tried; a rejection can call again with
+    the tried pairs excluded, so forms are tried one at a time in that order.
+    No matching form means no token is chosen: the request is sent without one
+    and the refusal is reported back.
+    """
+
+    target_path = _url_path(template.url)
+    if not target_path:
+        return {}
+    matching = [candidate for candidate in candidates if _url_path(candidate.action) == target_path]
+    if not matching:
+        return {}
+    field_names = {name for name in (*query, *params)}
     ranked = sorted(
-        (
-            (
-                _score_token_candidate(
-                    candidate,
-                    target_url=template.url,
-                    method=method,
-                    query=query,
-                    params=params,
-                ),
-                candidate,
-            )
-            for candidate in candidates
+        enumerate(matching),
+        key=lambda item: (
+            -len(set(item[1].fields) & field_names),
+            0 if item[1].method.upper() == method.upper() else 1,
+            item[0],
         ),
-        key=lambda item: item[0],
-        reverse=True,
     )
-    wanted = names
-    if wanted is None:
-        wanted = {
-            name
-            for bucket in (template.query, template.params)
-            for name in bucket
-            if is_token(name)
-        }
-        if not wanted and ranked:
-            best_score, best = ranked[0]
-            if best_score > 0:
-                wanted = {best.name}
+    ordered = [candidate for _index, candidate in ranked]
     skip = exclude or set()
-    selected: dict[str, str] = {}
-    for _score, candidate in ranked:
-        if candidate.name not in wanted or not candidate.value:
+    groups: dict[tuple[str, str, tuple[str, ...]], dict[str, str]] = {}
+    group_order: list[tuple[str, str, tuple[str, ...]]] = []
+    for candidate in ordered:
+        if not candidate.value or (candidate.name, candidate.value) in skip:
             continue
-        if (candidate.name, candidate.value) in skip:
-            continue
-        if candidate.name in selected:
-            continue
-        selected[candidate.name] = candidate.value
-    return selected
+        key = (candidate.action, candidate.method, candidate.fields)
+        if key not in groups:
+            groups[key] = {}
+            group_order.append(key)
+        groups[key].setdefault(candidate.name, candidate.value)
+    wanted = names
+    for key in group_order:
+        group = groups[key]
+        if wanted is not None:
+            selected = {name: value for name, value in group.items() if name in wanted}
+        else:
+            selected = {
+                name: value
+                for name, value in group.items()
+                if not name or is_token(name)
+            }
+        if selected:
+            return selected
+    return {}
 
 
 async def page_token_candidates(
@@ -325,8 +339,17 @@ async def page_token_candidates(
     account: str = "",
     params: dict[str, Any] | None = None,
     expected_action: str = "",
-) -> tuple[list[TokenCandidate], dict[str, Any], list[str]]:
-    """Read the page; return every token candidate, the observed form and extras."""
+    method: str = "",
+    field_names: set[str] | None = None,
+) -> tuple[
+    list[TokenCandidate],
+    dict[str, Any],
+    list[str],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+]:
+    """Read the page; return token candidates, the best form, extras, all forms
+    and the matching forms in token-picker order."""
     arguments: dict[str, Any] = {"url": url, "method": "GET"}
     if params:
         arguments["params"] = dict(params)
@@ -335,9 +358,9 @@ async def page_token_candidates(
     try:
         page = await kernel.call("http_request", arguments)
     except (ToolCallError, ToolError):
-        return [], {}, []
+        return [], {}, [], [], []
     if int((page or {}).get("status") or 0) >= 400:
-        return [], {}, []
+        return [], {}, [], [], []
     body = str((page or {}).get("body") or "")
     extras: list[str] = []
     attributes = re.findall(
@@ -349,10 +372,19 @@ async def page_token_candidates(
         value = unescape(attribute).strip()
         if looks_like_token(value) and value not in extras:
             extras.append(value)
+    matched = observed_forms(
+        body,
+        page_url=url,
+        expected_action=expected_action,
+        method=method,
+        field_names=field_names,
+    )
     return (
         _page_token_candidates(body, url),
-        observed_form(body, page_url=url, expected_action=expected_action),
+        matched[0] if matched else {},
         extras,
+        _form_summaries(body, url),
+        matched,
     )
 
 
@@ -366,17 +398,25 @@ async def page_tokens(
     method: str = "",
     query: dict[str, str] | None = None,
     target_params: dict[str, str] | None = None,
-) -> tuple[dict[str, str], dict[str, Any], list[str]]:
-    """Read the entry page; return its tokens, the form that posts there, and
-    token-shaped attribute values (rel/data-nonce and similar) as fallbacks."""
-    candidates, seen_form, extras = await page_token_candidates(
+) -> tuple[
+    dict[str, str],
+    dict[str, Any],
+    list[str],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+]:
+    """Read the entry page; return matched-form tokens, the best form, extras,
+    all forms and the matching forms in token-picker order."""
+    target_method = method or "GET"
+    candidates, seen_form, extras, forms, matched = await page_token_candidates(
         kernel,
         url=url,
         account=account,
         params=params,
         expected_action=expected_action,
+        method=target_method,
+        field_names=set(query or {}) | set(target_params or {}),
     )
-    target_method = method or "GET"
     template = RequestTemplate(
         method=target_method,
         url=expected_action or url,
@@ -390,26 +430,37 @@ async def page_tokens(
         query=query or {},
         params=target_params or {},
     )
-    return tokens, seen_form, extras
+    return tokens, seen_form, extras, forms, matched
 
 
-def observed_form(
-    body: str, *, page_url: str, expected_action: str = "", limit: int = 40
-) -> dict[str, Any]:
-    """The form a page renders, with its field names; token values are masked.
+def observed_forms(
+    body: str,
+    *,
+    page_url: str,
+    expected_action: str = "",
+    method: str = "",
+    field_names: set[str] | None = None,
+    limit: int = 40,
+) -> list[dict[str, Any]]:
+    """Every form whose action path matches the request, best match first.
 
-    This is the template the browser would submit, not a hint we invent: the
-    caller shows the field names to the model so it can name the real request.
+    Ranking is the same one _select_tokens uses: action path, then the overlap
+    of the form's field names with the fields the request carries, then the
+    request method, then page order. That way the form handed back as feedback
+    is the one the token picker would try first.
     """
 
-    forms = re.findall(r"<form\b.*?</form>", body, re.I | re.S)
-    chosen: dict[str, Any] = {}
-    for form in forms or [body]:
+    wanted = set(field_names or ())
+    wanted_method = method.upper()
+    ranked: list[tuple[tuple[int, int, int], dict[str, Any]]] = []
+    for index, form in enumerate(re.findall(r"<form\b.*?</form>", body, re.I | re.S)):
         opening = re.search(r"<form\b[^>]*>", form, re.I)
         attrs = _input_attrs(opening.group(0)) if opening else {}
         action = attrs.get("action") or page_url
-        method = (attrs.get("method") or "get").upper()
+        form_method = (attrs.get("method") or "get").upper()
         absolute = urljoin(page_url, unescape(action))
+        if expected_action and not _same_page(absolute, expected_action):
+            continue
         fields: dict[str, str] = {}
         tokens: list[str] = []
         for tag in re.findall(r"<input\b[^>]*>", form, re.I):
@@ -426,21 +477,43 @@ def observed_form(
                 break
         if not fields:
             continue
+        overlap = len(set(fields) & wanted)
+        mismatch = (
+            0
+            if wanted_method and form_method == wanted_method
+            else (1 if wanted_method else 0)
+        )
         candidate = {
             "page": page_url,
             "action": absolute,
-            "method": method,
+            "action_path": urlsplit(absolute).path,
+            "method": form_method,
             "fields": fields,
             "token_fields": tokens,
         }
-        if not chosen:
-            chosen = candidate
-        if expected_action and _same_page(absolute, expected_action):
-            chosen = candidate
-            break
-        if tokens and not chosen.get("token_fields"):
-            chosen = candidate
-    return chosen
+        ranked.append(((-overlap, mismatch, index), candidate))
+    ranked.sort(key=lambda item: item[0])
+    return [candidate for _key, candidate in ranked[:limit]]
+
+
+def observed_form(
+    body: str,
+    *,
+    page_url: str,
+    expected_action: str = "",
+    method: str = "",
+    field_names: set[str] | None = None,
+    limit: int = 5,
+) -> list[dict[str, Any]]:
+    """Every matching form, best match first (at most five)."""
+    return observed_forms(
+        body,
+        page_url=page_url,
+        expected_action=expected_action,
+        method=method,
+        field_names=field_names,
+        limit=limit,
+    )
 
 
 def _same_page(left: str, right: str) -> bool:
@@ -495,12 +568,17 @@ async def send_request(
         if is_token(name) and value:
             tried.add((name, value))
     last = evidence
-    for _attempt in range(3):
-        candidates, _, _ = await page_token_candidates(
+    for _attempt in range(5):
+        candidates, seen_form, _, forms, matched = await page_token_candidates(
             kernel,
             url=page,
             account=template.account,
             expected_action=template.url,
+            method=template.method,
+            field_names=set(template.query)
+            | set(template.params)
+            | set(last.get("values_query") or {})
+            | set(last.get("values_params") or {}),
         )
         fresh = _select_tokens(
             [c for c in candidates if (c.name, c.value) not in tried],
@@ -530,6 +608,9 @@ async def send_request(
             notes=notes,
             token_override=fresh,
         )
+        last["page_forms"] = forms
+        last["observed_form"] = matched[:5] or ([seen_form] if seen_form else [])
+        last["matched_forms"] = matched
         last["link_token_retry"] = {
             "tokens": sorted(fresh),
             "first_status": response.get("status"),
@@ -692,12 +773,14 @@ async def _send_once(
     params = dict(template.params)
     tokens_added: list[str] = []
     seen_form: dict[str, Any] = {}
-    attribute_tokens: list[str] = []
+    page_forms: list[dict[str, Any]] = []
+    matched_forms: list[dict[str, Any]] = []
     for bucket in (query, params):
         for name in list(bucket):
-            if is_token(name) and _unset_token(bucket.get(name)):
-                # A field name, a placeholder or a description of a token is
-                # not a token; treat it as missing so a real value can replace it.
+            if is_token(name):
+                # A token is observed at run time, never known to the model: a
+                # placeholder or guessed value would be sent as a wrong token.
+                # Clear it; a matching form fills the real value below.
                 bucket[name] = ""
     if token_override is not None:
         # A retry with a freshly fetched set of tokens: replace the token fields
@@ -715,7 +798,7 @@ async def _send_once(
                 params[name] = token
             tokens_added.append(name)
     elif fill_tokens and template.form_page:
-        tokens, seen_form, attribute_tokens = await page_tokens(
+        tokens, seen_form, _attribute_tokens, page_forms, matched_forms = await page_tokens(
             kernel,
             url=template.form_page,
             account=template.account,
@@ -738,55 +821,8 @@ async def _send_once(
             else:
                 params[name] = token
             tokens_added.append(name)
-        if attribute_tokens:
-            for bucket in (query, params):
-                for name in list(bucket):
-                    if not is_token(name) or name in tokens:
-                        continue
-                    if _carries_a_value(bucket.get(name)):
-                        continue
-                    bucket[name] = attribute_tokens[0]
-                    tokens_added.append(name)
     fields_added: list[str] = []
-    values = {**query, **params}
-    identity: dict[str, str] = {}
-    for key in ("option_page", "action"):
-        value = str(values.get(key) or "")
-        if value and "{{PAYLOAD" not in value:
-            identity = {key: value}
-            break
-    fields: dict[str, str] = {}
     pages: list[dict[str, Any]] = []
-    candidates = [template.form_page] if template.form_page else []
-    for page_url in candidates:
-        status, body = await fetch_page(
-            kernel, url=page_url, account=template.account
-        )
-        found = (
-            hidden_fields(
-                body,
-                match=identity or None,
-                page_url=page_url,
-                target_url=template.url,
-            )
-            if status < 400
-            else {}
-        )
-        pages.append({"url": page_url, "status": status, "fields": len(found)})
-        if found:
-            fields = found
-            break
-    if fields:
-        for name, value in fields.items():
-            if _carries_a_value(query.get(name)) or _carries_a_value(params.get(name)):
-                continue
-            if "{{PAYLOAD" in value:
-                continue
-            if template.method == "GET":
-                query[name] = value
-            else:
-                params[name] = value
-            fields_added.append(name)
     tag = ""
     marked = ""
     if payload is not None:
@@ -843,7 +879,9 @@ async def _send_once(
         "tokens_added": tokens_added,
         "fields_added": fields_added,
         "form_pages": pages,
-        "observed_form": seen_form,
+        "page_forms": page_forms,
+        "matched_forms": matched_forms,
+        "observed_form": matched_forms[:5] or ([seen_form] if seen_form else []),
         "response": {},
         "queries": [],
         "executed": False,
